@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "currentVersion": "0.7.14",
-  "recordedAt": "2026-11-08",
+  "currentVersion": "0.7.15",
+  "recordedAt": "2026-11-09",
   "historyPolicy": {
     "documentationOnlyTagPrefix": "m0/history/v",
     "sourceTagPrefix": "m0/v",
@@ -371,6 +371,23 @@
         "Open selected verified files through the existing real Design workspace on desktop and web."
       ],
       "uiFeatureChanges": true
+    },
+    {
+      "version": "0.7.15",
+      "date": "2026-11-09",
+      "recordType": "source-release",
+      "sourceSnapshotAvailable": true,
+      "tag": "m0/v0.7.15",
+      "record": "versions/v0.7.15.md",
+      "evidence": [
+        "versions/evidence/v0.7.15.json"
+      ],
+      "changes": [
+        "Route desktop development launches through a repeatable fixed Astrix macOS launcher.",
+        "Replace the identified stale generic Electron Dock entry on this machine while preserving unrelated Dock items.",
+        "Keep business UI, Figma authorization, model configuration and user project/session data outside this startup repair."
+      ],
+      "uiFeatureChanges": false
     }
   ],
   "repository": "https://github.com/jinny-wj/astrix-agent",

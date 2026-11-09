@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 1,
+  "version": "0.7.15",
+  "recordedAt": "2026-11-09",
+  "recordType": "source-release",
+  "status": "local-validated-awaiting-current-publication-confirmation",
+  "sources": [
+    {
+      "cwd": "packages/astrix-workbench",
+      "command": "npm test",
+      "result": "296 Node tests; Figma host policy 20, marketplace 3, navigation 3; generator/canvas scripts passed"
+    },
+    {
+      "cwd": "客户端",
+      "command": "npm test; npm run build; npm run desktop:typecheck; npm run desktop:bundle",
+      "result": "148 Node tests, production build, desktop typecheck and bootstrap bundle passed"
+    },
+    {
+      "cwd": "客户端",
+      "command": "node scripts/build-local-launcher.mjs; node scripts/start-local-launcher.mjs",
+      "result": "Real 0.7.15 launcher generated and signed; installed matching application selected and opened without arguments"
+    }
+  ],
+  "scope": {
+    "surface": "desktop",
+    "problem": "A stale Dock item starts generic Electron without Astrix application arguments.",
+    "fixedEntry": "~/Applications/Astrix.app",
+    "entryType": "local development launcher requiring the source checkout and installed runtime",
+    "repeatableSourceLauncherHelper": true,
+    "desktopDevUsesFixedEntry": true,
+    "dockRepair": "replace the identified stale Electron item and remove its stale bookmark, preserving unrelated items",
+    "businessUiChanged": false,
+    "figmaAuthorizationChanged": false,
+    "modelConfigurationChanged": false,
+    "projectOrSessionDataChanged": false,
+    "dependenciesChanged": false
+  },
+  "validation": {
+    "allNodeTests": 470,
+    "launcherIsolationTests": 7,
+    "automatedTests": "passed",
+    "desktopBuild": "passed",
+    "desktopTypecheck": "passed",
+    "bootstrapBundle": "passed",
+    "repeatableLauncherGeneration": "passed",
+    "fixedApplicationArguments": "fixed current project argv and cwd precede default Electron parsing",
+    "copiedAsarHeaderIntegrityVerified": true,
+    "generatedAndInstalledSignaturesVerified": true,
+    "originalRuntimeUnmodified": true,
+    "unknownAppAndSymlinkOverwriteRejected": true,
+    "failedSigningPreservesPreviousApp": true,
+    "matchingInstalledAppPreferred": true,
+    "installedVersion": "0.7.15",
+    "dockTargetPointsToFixedEntry": true,
+    "obsoleteRuntimeEntriesRemaining": 0,
+    "oldDockBookmarkRemoved": true,
+    "dockRestarted": true,
+    "dockLaunchAfterQuitShowsAstrix": true,
+    "dockVerificationMethod": "Verified the exact persisted Dock file URL, restarted Dock, and performed a no-argument LaunchServices reopen from that URL after quitting; observed the actual native home UI.",
+    "directDockUiClickVerified": false,
+    "unrelatedDockItemsPreserved": true,
+    "dockBackupCreated": true,
+    "sourceShortcutPointsToInstalledEntry": true,
+    "userDataPreserved": true,
+    "existingOAuthStatusPreserved": true,
+    "existingRealFileCatalogPreserved": true,
+    "homeFigmaAndApiButtonsVisible": true,
+    "modelMode": "demo",
+    "newAccountAccessGranted": false
+  },
+  "privacy": {
+    "credentialsIncluded": false,
+    "personalDockConfigurationIncluded": false,
+    "accountIdentifiersIncluded": false,
+    "personalSessionDataIncluded": false,
+    "rawReceiptsOrScreenshotsIncluded": false,
+    "absoluteUserPathsIncluded": false
+  },
+  "publication": {
+    "status": "awaiting-current-github-target-confirmation",
+    "remoteCommitAndTagVerified": false,
+    "githubReleaseVerified": false,
+    "runtimeAssetsPlanned": false
+  },
+  "limits": [
+    "The fixed entry is a local development launcher and still requires the source checkout, Electron dependency and prepared runtime resources.",
+    "This version does not create a self-contained, Developer ID signed or notarized public installer.",
+    "The local Dock configuration and user account/session data must not enter Git or release attachments.",
+    "Existing source commits and version tags are immutable; publishing this version needs confirmation of the target account and repository.",
+    "Only desktop startup behavior changed. Web package/version records were synchronized; web business code was not changed."
+  ]
+}

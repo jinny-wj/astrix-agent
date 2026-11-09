@@ -3,7 +3,7 @@
   "description": "Astrix macOS 工作台：真实 Figma、Agent、原生编辑器、终端与扩展",
   "author": "Design Studio WJ",
   "private": true,
-  "version": "0.7.14",
+  "version": "0.7.15",
   "type": "module",
   "main": "dist-electron/main.mjs",
   "scripts": {
@@ -17,7 +17,7 @@
     "preview": "vite preview",
     "desktop:typecheck": "tsc -p tsconfig.desktop.json",
     "desktop:bundle": "node scripts/build-desktop.mjs",
-    "desktop:dev": "pnpm run build && pnpm run desktop:typecheck && pnpm run desktop:bundle && electron .",
+    "desktop:dev": "pnpm run build && pnpm run desktop:typecheck && pnpm run desktop:bundle && node scripts/start-local-launcher.mjs",
     "desktop:sign:mac": "node scripts/sign-mac-local.mjs",
     "desktop:pack:mac": "pnpm run build && pnpm run desktop:typecheck && pnpm run desktop:bundle && pnpm run desktop:prepare:resources && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir --arm64 --publish never -c.electronDist=node_modules/electron/dist && pnpm run desktop:sign:mac && pnpm run desktop:verify:mac:local",
     "desktop:dist:mac:local": "pnpm run desktop:dist:mac:private",
