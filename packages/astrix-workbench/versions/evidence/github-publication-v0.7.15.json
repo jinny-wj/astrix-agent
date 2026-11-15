@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "version": "0.7.15",
+  "recordedAt": "2026-11-16",
+  "repository": "jinny-wj/astrix-agent",
+  "visibility": "public",
+  "status": "published",
+  "source": {
+    "branch": "main",
+    "commit": "43ba7f7da6c20a6e369a755164d29a3912723b75",
+    "tag": "m0/v0.7.15",
+    "tagObject": "fa331569407b8c12fc633f639ac9cdad5780333c",
+    "annotatedTagVerified": true,
+    "remoteBranchContainedSourceAtPublication": true,
+    "remoteTagPeeledCommitVerified": true
+  },
+  "release": {
+    "url": "https://github.com/jinny-wj/astrix-agent/releases/tag/m0/v0.7.15",
+    "name": "Astrix v0.7.15",
+    "publishedAt": "2026-11-15T16:30:36Z",
+    "isDraft": false,
+    "isPrerelease": false,
+    "attachmentCount": 0,
+    "notesMatchTaggedSourceWithResolvedLinks": true,
+    "explicitLatestFlag": false
+  },
+  "workflow": {
+    "name": "Publish Astrix workspace source version notes",
+    "url": "https://github.com/jinny-wj/astrix-agent/actions/runs/43735856375",
+    "headSha": "43ba7f7da6c20a6e369a755164d29a3912723b75",
+    "status": "completed",
+    "conclusion": "success"
+  },
+  "verification": {
+    "publicationAllowlistAndVersionValidation": "passed",
+    "sharedNodeTests": 296,
+    "figmaHostPolicyTests": 20,
+    "marketplacePolicyTests": 3,
+    "localNavigationTests": 3,
+    "desktopNodeTests": 148,
+    "totalNodeTests": 470,
+    "generatorAndCanvasScripts": "passed"
+  },
+  "historyPolicy": {
+    "originalVersionNoteAndValidationEvidencePreserved": true,
+    "existingCommitAndTagNotRewritten": true,
+    "notice": "Original v0.7.15 notes and evidence record the state before upload approval. This separate receipt records the subsequently confirmed GitHub publication."
+  },
+  "scope": {
+    "sourceAndVersionRecordsOnly": true,
+    "runtimeAssetsUploaded": false,
+    "publicInstallerPublished": false,
+    "credentialsOrUserStateIncluded": false
+  }
+}

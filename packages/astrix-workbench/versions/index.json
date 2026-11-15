@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "currentVersion": "0.7.15",
-  "recordedAt": "2026-11-09",
+  "recordedAt": "2026-11-16",
   "historyPolicy": {
     "documentationOnlyTagPrefix": "m0/history/v",
     "sourceTagPrefix": "m0/v",
@@ -380,8 +380,15 @@
       "tag": "m0/v0.7.15",
       "record": "versions/v0.7.15.md",
       "evidence": [
-        "versions/evidence/v0.7.15.json"
+        "versions/evidence/v0.7.15.json",
+        "versions/evidence/github-publication-v0.7.15.json"
       ],
+      "publication": {
+        "status": "published",
+        "sourceCommit": "43ba7f7da6c20a6e369a755164d29a3912723b75",
+        "publishedAt": "2026-11-15T16:30:36Z",
+        "releaseUrl": "https://github.com/jinny-wj/astrix-agent/releases/tag/m0/v0.7.15"
+      },
       "changes": [
         "Route desktop development launches through a repeatable fixed Astrix macOS launcher.",
         "Replace the identified stale generic Electron Dock entry on this machine while preserving unrelated Dock items.",

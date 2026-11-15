@@ -6,7 +6,7 @@
 - 客户端源码增加可重复生成和启动固定本机入口的 helper，`desktop:dev` 改用固定 Astrix 启动器。
 - 本机修复范围为替换那一项旧 Dock 入口及旧 bookmark，保留其他 Dock 项目；客户端业务界面、Figma 授权及模型配置不属于本次改动。
 - 三包版本及共享锁同步为 0.7.15，依赖未变；470 项检查、客户端构建与同一 Dock 目标路径的退出重开验收通过，见 [0.7.15 记录](versions/v0.7.15.md)。
-- 本次源码上传与发布需确认目标账号和仓库；旧版本标签保持原样，不发布公开安装包。
+- 2026-11-16 已同步源码与原 annotated 标签至 `jinny-wj/astrix-agent`，并发布 [Astrix v0.7.15](https://github.com/jinny-wj/astrix-agent/releases/tag/m0/v0.7.15)；470 项检查复跑通过，远端提交、标签与发布流程均已核验，见[发布核验记录](versions/evidence/github-publication-v0.7.15.json)。原版本笔记、验证证据及旧标签保留，不发布公开安装包。
 
 ## 0.7.14（2026-11-08）
 
