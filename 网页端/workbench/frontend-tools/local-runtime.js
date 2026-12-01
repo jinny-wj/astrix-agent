@@ -46,6 +46,10 @@
     url.protocol = url.protocol.startsWith('ws') ? (location.protocol === 'https:' ? 'wss:' : 'ws:') : location.protocol;
     return url.href;
   }
+  window.__astrixLocalChatRoute=input=>{
+    const target=new URL(remap(input));
+    return target.origin===localOrigin&&['/__local/chat','/__local/workflow/run'].includes(target.pathname)?target.pathname:'';
+  };
 
   let figmaContextFrame=null,figmaContextValue=null,figmaChatStatus=null;
   function visibleFigmaFrame() {
@@ -447,6 +451,42 @@
   function installDesktopServiceStatus(){
     const desktop=window.m0LocalDesktop;
     if(typeof desktop?.getServiceStatus!=='function'||typeof desktop.onServiceStatus!=='function')return;
+    const workspaceFrameSelector='[data-m0-figma-workspace-frame]';
+    const completedWorkspaceLoads=new WeakMap(),workspaceRepairs=new WeakMap();
+    const workspaceURL=frame=>{
+      if(!frame?.isConnected||!frame.matches?.(workspaceFrameSelector)||!frame.src)return '';
+      const projectId=new URLSearchParams(location.search).get('id');
+      if(!projectId)return '';
+      try{
+        const url=new URL(frame.src);
+        return url.origin===localOrigin&&url.pathname==='/figma-workspace.html'&&url.searchParams.size===1&&
+          url.searchParams.get('projectId')===projectId&&!url.hash?url.href:'';
+      }catch{return '';}
+    };
+    function retryWorkspaceStartup(frame,loaded=false){
+      const repair=workspaceRepairs.get(frame);
+      if(!repair||Date.now()>repair.expires||latestDesktopServiceState!=='ready'||workspaceURL(frame)!==repair.url)return;
+      const workspaceDocument=frame.contentDocument;
+      if(workspaceDocument){
+        if(workspaceDocument.URL!==repair.url||workspaceDocument.readyState!=='complete')return;
+        if(frame.contentWindow?.m0FigmaWorkspace){
+          if(loaded)workspaceRepairs.delete(frame);
+          return;
+        }
+      }else if(completedWorkspaceLoads.get(frame)!==repair.url)return;
+      // A missing module cannot receive the ready notification. Retry only its
+      // current iframe once, preserving the composer and the native Figma view.
+      workspaceRepairs.delete(frame);
+      if(workspaceDocument)frame.contentWindow.location.reload();
+      else frame.setAttribute('src',frame.getAttribute('src'));
+    }
+    function workspaceLoaded(event){
+      const frame=event.target,url=workspaceURL(frame);
+      if(!url)return;
+      completedWorkspaceLoads.set(frame,url);
+      retryWorkspaceStartup(frame,true);
+    }
+    document.addEventListener('load',workspaceLoaded,true);
     const banner=document.createElement('div');
     banner.className='astrix-service-status';
     banner.setAttribute('role','status');
@@ -463,14 +503,21 @@
       banner.hidden=!banner.textContent;
       if(latest==='ready'&&!banner.hidden)timer=setTimeout(()=>{banner.hidden=true;},3500);
       if(previous===latest||latest==='starting')return;
-      for(const frame of document.querySelectorAll('[data-m0-figma-workspace-frame]')){
+      const recoverWorkspace=latest==='ready'&&['recovering','failed'].includes(previous);
+      for(const frame of document.querySelectorAll(workspaceFrameSelector)){
         frame.contentWindow?.postMessage({source:'m0-local-figma-parent',type:'service-status',payload:{state:latest}},localOrigin);
+        const url=recoverWorkspace&&workspaceURL(frame);
+        if(url){
+          workspaceRepairs.set(frame,{url,expires:Date.now()+5000});
+          retryWorkspaceStartup(frame);
+        }
       }
     }
     const unsubscribe=desktop.onServiceStatus(status=>{received=true;display(status);});
     void desktop.getServiceStatus().then(status=>{if(!received)display(status);}).catch(()=>{});
     addEventListener('pagehide',()=>{
       clearTimeout(timer);
+      document.removeEventListener('load',workspaceLoaded,true);
       if(typeof unsubscribe==='function')unsubscribe();
     },{once:true});
   }

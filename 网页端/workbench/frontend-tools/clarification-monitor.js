@@ -19,6 +19,7 @@
   const scope = () => project() || 'unbound:' + new URL(location.href).pathname;
   const sameProject = value => !value?.projectId || String(value.projectId) === project();
   const session = value => typeof value === 'string' && value.length > 0 && value.length <= 200 ? value : '';
+  const receiptToken = value => typeof value === 'string' && /^[-a-zA-Z0-9_]{1,128}$/.test(value) ? value : '';
   const isFigmaSelection = question => question.id === 'selection' && /Figma/i.test(question.prompt);
   const requestId = () => window.crypto?.randomUUID?.() || 'answer-' + Date.now() + '-' + Math.random().toString(36).slice(2);
   function remember(snapshot) {
@@ -230,7 +231,8 @@
     const consume = chunk => { try { buffer += decoder.decode(chunk,{stream:true}); let index; while((index = buffer.indexOf('\n')) >= 0){const line = buffer.slice(0,index).replace(/\r$/,'');buffer = buffer.slice(index+1);if(line.startsWith('data:'))try{receive(JSON.parse(line.slice(5).trim()),requestContext);}catch{}} if(buffer.length > 1024*1024)buffer = ''; }catch{} };
     function disconnected() {
       closeFigmaApproval(null,requestContext);
-      if (requestContext.trackedChat && !requestContext.direct && requestContext.started && !requestContext.finished) {
+      if (requestContext.trackedChat && !requestContext.direct &&
+          (requestContext.requestId || requestContext.started) && !requestContext.finished) {
         void reconcile(requestContext);
       }
     }
@@ -300,12 +302,14 @@
     catch(error){if(token === generation && current){current.error = error.message;render();}}
     finally{busy = false;if(token === generation)render();}
   }
-  async function readConversation(id,projectId,signal) {
-    const query = projectId ? '?projectId=' + encodeURIComponent(projectId) : '';
+  async function readConversation(id,projectId,signal,receiptId) {
+    let query = projectId ? '?projectId=' + encodeURIComponent(projectId) : '';
+    if (receiptId) query += '&requestId=' + encodeURIComponent(receiptId);
     const response = await sourceFetch('/__local/conversations/' + encodeURIComponent(id) + query,{signal});
     if (!response.ok) return null;
     const snapshot = await response.json();
-    return snapshot?.sessionId === id && (!projectId || String(snapshot.projectId) === String(projectId)) ? snapshot : null;
+    return snapshot?.sessionId === id && (!projectId || String(snapshot.projectId) === String(projectId)) &&
+      (!receiptId || snapshot.requestId === receiptId) ? snapshot : null;
   }
   async function reconcile(requestContext,rejection = '') {
     const id = session(requestContext?.sessionId);
@@ -313,7 +317,8 @@
     if (!isCurrent() || requestContext.recovering) return;
     requestContext.recovering = true;
     ++restoring;
-    const existing = current?.sessionId === id ? current : {};
+    const existing = current?.sessionId === id &&
+      (!requestContext.requestId || requestContext.taskId && current.taskId === requestContext.taskId) ? current : {};
     current = {...existing,sessionId:id,projectId:requestContext.projectId,status:'checking',pending:null,error:'',display:true};
     render();
     try {
@@ -321,7 +326,7 @@
       for (const [index,delay] of recoveryDelays.entries()) {
         if (delay) await new Promise(resolve => setTimeout(resolve,delay));
         if (!isCurrent()) return;
-        const snapshot = await readConversation(id,requestContext.projectId,AbortSignal.timeout(1200)).catch(() => null);
+        const snapshot = await readConversation(id,requestContext.projectId,AbortSignal.timeout(1200),requestContext.requestId).catch(() => null);
         if (!isCurrent()) return;
         if (!snapshot || snapshot.status === 'running' || requestContext.taskId && snapshot.taskId !== requestContext.taskId) continue;
         const wasPending = requestContext.pendingId && snapshot.pending?.id === requestContext.pendingId;
@@ -362,16 +367,40 @@
     try {
       const url = new URL(input instanceof Request ? input.url : String(input),location.href);
       const method = String(init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
-      if(method === 'POST' && /(?:\/agent\/chat|\/__local\/chat|\/__local\/workflow\/run)$/.test(url.pathname)){
-        routeChanged();const raw = init?.body ?? (input instanceof Request ? await input.clone().text() : null);let body = {};
+      const pathname = url.origin === location.origin ? url.pathname : window.__astrixLocalChatRoute?.(input) || '';
+      if(method === 'POST' && /(?:\/agent\/chat|\/__local\/chat|\/__local\/workflow\/run)$/.test(pathname)){
+        routeChanged();const raw = init?.body ?? (input instanceof Request ? await input.clone().text() : null);let body;
         if(typeof raw === 'string')try{body = JSON.parse(raw);}catch{}
-        requestContext = {sessionId:session(body.sessionId || body.threadId),projectId:body.projectId ?? project(),direct:false,trackedChat:!url.pathname.endsWith('/workflow/run'),generation:++generation};context = requestContext;busy = false;
+        if(!body || typeof body !== 'object' || Array.isArray(body))body = null;
+        const sessionId = session(body?.sessionId || body?.threadId || body?.context?.sessionId);
+        const projectId = body?.projectId ?? project();
+        const supportedChat = ['/api/agent/chat','/__local/chat'].includes(pathname);
+        let receiptId = '';
+        if(body && supportedChat && projectId && receiptToken(sessionId)){
+          receiptId = body.requestId===undefined ? requestId() : receiptToken(body.requestId);
+          if(receiptId)body.requestId = receiptId;
+        }
+        requestContext = {sessionId,projectId,requestId:receiptId,direct:false,trackedChat:!pathname.endsWith('/workflow/run'),generation:++generation};context = requestContext;busy = false;
         rejectOtherSessionApproval(requestContext.sessionId);
-        if(nextNewTask && typeof raw === 'string'){init = {...init,body:JSON.stringify({...body,newTask:true})};nextNewTask = false;}
+        if(nextNewTask && body){body.newTask = true;nextNewTask = false;init = {...init,body:JSON.stringify(body)};}
+        else if(receiptId)init = {...init,body:JSON.stringify(body)};
         if(current?.sessionId === requestContext.sessionId){current.output = '';current.error = '';}
       }
     } catch{}
-    const response = await sourceFetch(input,init);return requestContext ? observe(response,requestContext) : response;
+    let response;
+    try{
+      response = await sourceFetch(input,init);
+    }catch(error){
+      const signal = init?.signal ?? (input instanceof Request ? input.signal : null);
+      if(requestContext?.requestId && error?.name!=='AbortError' && (!signal?.aborted || signal.reason?.name==='TimeoutError')){
+        void reconcile(requestContext);
+      }
+      throw error;
+    }
+    if(requestContext?.requestId && (response.status===408 || response.status>=500)){
+      void reconcile(requestContext);
+    }
+    return requestContext ? observe(response,requestContext) : response;
   };
   window.fetch = monitored;window.nativeFetch = monitored;
   window.astrixClarification = Object.freeze({restore:()=>{const id = current?.sessionId;if(current?.status === 'unverified')return reconcile(context);if(id&&!context?.recovering)return restore(id,current.projectId);},getState:()=>current ? structuredClone(current) : null});

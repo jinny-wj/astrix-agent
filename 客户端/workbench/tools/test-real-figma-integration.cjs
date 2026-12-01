@@ -10,6 +10,7 @@ const checkDraftOpenRecovery=process.argv.includes('--draft-open-recovery');
 const checkDraftHandoff=checkDraftOpenRecovery||process.argv.includes('--draft-handoff');
 const root=path.resolve(__dirname,'..'),port=checkDraftHandoff?4362:4361,origin='http://127.0.0.1:'+port;
 const checkDesignPanelsOnly=process.argv.includes('--design-panels');
+const checkStartupRecoveryOnly=process.argv.includes('--workspace-startup-recovery');
 const captureScreenshots=!checkDraftHandoff&&!process.argv.includes('--skip-screenshots');
 const checkWebCaptureRegion=process.argv.includes('--web-capture-region');
 const checkWebCaptureBackground=process.argv.includes('--web-capture-background');
@@ -650,16 +651,16 @@ async function checkAssetAndPrototype() {
   await frame("document.getElementById('edit-dialog').close()");
   console.log('Step: paired fixture received navigation, overlay, back and native annotation');
 }
-async function checkDesktopRecovery(){
+function findOwnWorker(){
   const {execFileSync}=require('node:child_process');
-  const findWorker=()=>{
-    const serverEntry=path.join(layout.webRoot,'server','index.mjs');
-    const rows=execFileSync('/bin/ps',['-axww','-o','pid=,ppid=,command='],{encoding:'utf8'}).split('\n');
-    const candidates=rows.map(line=>line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter(row=>
-      row&&Number(row[2])===process.pid&&row[3].endsWith(' '+serverEntry));
-    return candidates.length===1?Number(candidates[0][1]):null;
-  };
-  const backend=findWorker();
+  const serverEntry=path.join(layout.webRoot,'server','index.mjs');
+  const rows=execFileSync('/bin/ps',['-axww','-o','pid=,ppid=,command='],{encoding:'utf8'}).split('\n');
+  const candidates=rows.map(line=>line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter(row=>
+    row&&Number(row[2])===process.pid&&row[3].endsWith(' '+serverEntry));
+  return candidates.length===1?Number(candidates[0][1]):null;
+}
+async function checkDesktopRecovery(){
+  const backend=findOwnWorker();
   if(!backend)throw Error('Could not identify this isolated Electron process’s own API worker');
   const owner=win.webContents,host=win.figmaHost;
   const before=await request('/__local/health');
@@ -686,7 +687,7 @@ async function checkDesktopRecovery(){
   process.kill(backend,'SIGTERM');
   await until(()=>main("window.fixtureServicePhases.includes('recovering')"),'The desktop notifies the current renderer of backend recovery');
   await until(async()=>{
-    const worker=findWorker();
+    const worker=findOwnWorker();
     return worker&&worker!==backend&&await main("window.fixtureServicePhases.at(-1)==='ready'");
   },'The same desktop session gets a new API worker');
   const after=await request('/__local/health');
@@ -707,8 +708,47 @@ async function checkDesktopRecovery(){
     const currentSetting=await request('/__local/model').then(model=>model.allowFigmaWriteTools);
     throw Error(error.message+' '+JSON.stringify({...diagnostics,currentSetting}),{cause:error});
   }
-  report.assertions.backendRecoveryRefreshesWriteSettings=await frame('window.m0FigmaWorkspace.getStatus().aiWrite===false');
+  report.assertions.backendRecoveryRefreshesWriteSettings=await frame(`window.m0FigmaWorkspace.getStatus().aiWrite===false&&
+    window.fixtureWorkspaceServicePhases?.includes('recovering')&&window.fixtureWorkspaceServicePhases.at(-1)==='ready'`);
   console.log('Step: owned backend recovered with its window, unsent input and paired selection');
+}
+async function checkWorkspaceStartupRecovery(){
+  const worker=findOwnWorker();
+  if(!worker)throw Error('Could not identify the isolated API worker for the startup test');
+  const owner=win.webContents,host=win.figmaHost,guest=host.view?.webContents;
+  const target=host.status();
+  if(!guest||target.fileKey!==plugin.figma.fileKey||target.loading||target.error)throw Error('The test draft is not ready');
+  const draft='画布模块断开期间保留的输入';
+  const filter={urls:[origin+'/figma-workspace.js']};
+  const network=owner.session.webRequest;
+  let moduleRequests=0;
+  network.onBeforeRequest(filter,(_details,callback)=>callback({cancel:++moduleRequests===1}));
+  try{
+    await main(`(() => {
+      window.fixtureStartupFrame=document.querySelector('[data-m0-figma-workspace-frame]');
+      window.fixtureStartupPhases=[];
+      window.m0LocalDesktop.onServiceStatus(status=>window.fixtureStartupPhases.push(status.state));
+      document.querySelector('.input-box[contenteditable]').textContent=${JSON.stringify(draft)};
+    })()`);
+    await frame('location.reload()');
+    await until(async()=>moduleRequests===1&&await frame(`document.readyState==='complete'&&
+      Boolean(document.getElementById('figma-native-host'))&&!window.m0FigmaWorkspace`),
+      'Workspace HTML loads but startup JavaScript fails');
+    process.kill(worker,'SIGTERM');
+    await until(()=>main(`window.fixtureStartupPhases.includes('recovering')&&
+      window.fixtureStartupPhases.at(-1)==='ready'`),'API recovers after the isolated module load failure');
+    await until(()=>frame(`window.m0FigmaWorkspace?.getStatus().phase==='ready'&&
+      window.m0FigmaWorkspace.getStatus().online`),'Incomplete workspace reloads and restores its Bridge selection',8000);
+    await until(()=>host.status().visible&&host.status().fileKey===target.fileKey,'Same native Figma document is displayed');
+    report.assertions.workspaceStartupRecoversOnce=moduleRequests===2;
+    report.assertions.workspaceStartupPreservesEditor=win.webContents===owner&&host.view?.webContents===guest&&
+      host.status().url===target.url&&await main(`window.fixtureStartupFrame===document.querySelector('[data-m0-figma-workspace-frame]')&&
+        document.querySelector('.input-box[contenteditable]').textContent===${JSON.stringify(draft)}`);
+    await main("document.querySelector('.input-box[contenteditable]').textContent=''");
+    console.log('Step: incomplete workspace restarted once, preserving the draft and the open Figma editor');
+  }finally{
+    network.onBeforeRequest(filter,null);
+  }
 }
 async function checkFigmaRendererRecovery(host){
   await until(()=>host.visible&&host.view?.webContents&&!host.loading,'Figma workspace is ready for the isolated renderer recovery test');
@@ -984,6 +1024,16 @@ async function checkChatWrite(sessionId) {
     const original = plugin.text.characters;
     await send('deny','ASTRIX READ ONLY');
     await until(()=>chatHas('当前模式只读。'),'Chat returns a read-only response');
+    const recordPath=path.join(process.env.M0_LOCAL_DATA_DIR,'conversation-tasks',sessionId+'.json');
+    await until(async()=>{
+      const record=JSON.parse(await fs.readFile(recordPath,'utf8'));
+      const id=record.latestRequestId;
+      if(!id||!record.requests.some(item=>item.id===id&&item.state==='finished'))return false;
+      const verified=await request('/__local/conversations/'+encodeURIComponent(sessionId)+'?'+
+        new URLSearchParams({projectId:record.projectId,requestId:id}));
+      return verified.status==='completed'&&verified.requestId===id;
+    },'Real right chat gets a verifiable request identity',6000);
+    report.assertions.chatStoresVerifiedRequestIdentity=true;
     report.assertions.chatDenyExposesNoWrite = plugin.text.characters===original && !(await consent());
     await send('ask_each_time','ASTRIX REJECTED');
     await until(consent,'Explicit Figma write confirmation is offered');
@@ -1193,6 +1243,11 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   report.assertions.realSelectionContext=await main(`window.__M0_FIGMA_CONTEXT__?.fileKey===${JSON.stringify(plugin.figma.fileKey)}&&window.__M0_FIGMA_CONTEXT__.targetNodeIds.includes('1:1')`);
   await checkChatSelection();
   await checkDesignPanelSwitch(host,remote);
+  if(checkStartupRecoveryOnly){
+    await checkWorkspaceStartupRecovery();
+    if(!Object.values(report.assertions).every(Boolean))throw Error('A workspace startup recovery assertion failed');
+    return await finish(true);
+  }
   if(checkPublicWebCapture){
     if(checkWebCaptureWebp){
       await checkResponsiveWebpCapture();

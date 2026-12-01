@@ -13,6 +13,7 @@ const nodeId='1:2';
 const fileKey='FixtureMotionFile';
 const url=`https://www.figma.com/design/${fileKey}/Test?node-id=1-2`;
 const target={fileKey,nodeId};
+const preview={contentType:'image/png',base64:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC'};
 
 async function fixture(t){
   const dataDir=await fs.mkdtemp(path.join(os.tmpdir(),'astrix-motion-'));
@@ -36,18 +37,20 @@ async function fixture(t){
     },
     setTimelineDuration(id,duration){assert.equal(this.timelines[0].id,id);this.timelines[0].duration=duration;},
   };
+  const secondNode=Object.assign(Object.create(node),{id:'1:3',name:'第二个图层',tracks:{},timelines:[{id:'1:1',duration:0.2}]});
+  const nodes=new Map([[node.id,node],[secondNode.id,secondNode]]);
   const mcp={async use(request){
     await beforeDispatch(request);
     await request.beforeCall();
     requests.push(request);
     const output=await runInNewContext('(async()=>{'+request.code+'})()',{
-      figma:{getNodeByIdAsync:async id=>id===node.id?node:null},
+      figma:{getNodeByIdAsync:async id=>nodes.get(id)||null},
     });
     return JSON.parse(JSON.stringify(output,(_key,value)=>value&&typeof value==='object'&&!Array.isArray(value)
       ? Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])) : value));
   }};
   const manager=()=>createFigmaMotion({workspaceService,mcp,dataDir});
-  return {dataDir,binding,node,mcp,requests,manager,service:manager(),
+  return {dataDir,binding,node,secondNode,mcp,requests,manager,service:manager(),
     get writes(){return writes;},
     beforeDispatch(callback){beforeDispatch=callback;},
     ignoreWrite(){ignoreWrite=true;},
@@ -139,6 +142,31 @@ test('saves complete selected tracks per project and serializes concurrent libra
   await assert.rejects(f.service.perform(projectId,{action:'save',...target,revision:complex.revision,name:'复杂动画'}),/无法完整收录/);
 });
 
+test('stores only recognized bounded preview images and keeps legacy presets usable',async t=>{
+  const f=await fixture(t);
+  f.node.tracks.OPACITY=animated(0.4);
+  const state=await inspect(f);
+  const input={action:'save',...target,revision:state.revision,name:'本地预设'};
+  const external={contentType:'image/png',base64:'https://outside.test/a.png'};
+  const wronglyTyped={contentType:'image/jpeg',base64:preview.base64};
+  const oversized={contentType:'image/png',base64:Buffer.alloc(128*1024+1).toString('base64')};
+  const svg={contentType:'image/svg+xml',base64:Buffer.from('<svg/>').toString('base64')};
+  for(const [sample,status] of [[external,400],[wronglyTyped,415],[oversized,413],[svg,415]]){
+    await assert.rejects(f.service.perform(projectId,{...input,preview:sample}),error=>error.status===status);
+  }
+  assert.equal(f.requests.length,1);
+  const legacy=await f.service.perform(projectId,input);
+  const saved=await f.service.perform(projectId,{...input,preview:{...preview,path:'/tmp/private.png'}});
+  assert.deepEqual(saved.preset.preview,preview);
+  const retry=await f.service.perform(projectId,{...input,preview});
+  assert.equal(saved.preset.id,retry.preset.id);
+  const loaded=await f.manager().list(projectId);
+  assert.deepEqual(loaded.presets.filter(item=>item.source==='saved'),[legacy.preset,saved.preset]);
+  assert.equal((await f.manager().list('2')).presets.some(item=>item.preview),false);
+  assert.equal(f.requests.some(request=>request.code.includes(preview.base64)),false);
+  assert.equal(f.writes,0);
+});
+
 test('handles branches, locked targets and a Figma account without Motion beta',async t=>{
   const f=await fixture(t);
   f.binding.fileKey='FixtureMotionBranch';
@@ -207,4 +235,18 @@ test('the desktop HTTP entry point binds inspect and apply to the selected proje
   const result=await (await send('/__local/figma/motion','POST',applicationRequest)).json();
   assert.equal(result.applied,true);
   assert.deepEqual(result.mutatedNodeIds,[nodeId,'1:1']);
+
+  const save=await (await send('/__local/figma/motion','POST',{action:'save',...target,
+    revision:result.revision,name:'带预览的渐显',preview})).json();
+  const reopened=await (await send('/__local/figma/motion','GET')).json();
+  assert.deepEqual(reopened.presets.find(item=>item.id===save.preset.id)?.preview,preview);
+  const second={fileKey,nodeId:f.secondNode.id};
+  assert.equal((await send('/__local/figma/workspace','PUT',{url:url.replace('1-2','1-3')})).status,200);
+  const secondState=await (await send('/__local/figma/motion','POST',{action:'inspect',...second})).json();
+  const reused=await (await send('/__local/figma/motion','POST',{action:'apply',...second,
+    revision:secondState.revision,presetId:save.preset.id})).json();
+  assert.equal(reused.applied,true);
+  assert.deepEqual(reused.mutatedNodeIds,[f.secondNode.id,'1:1']);
+  assert.deepEqual(reused.tracks,result.tracks);
+  assert.equal(f.requests.at(-1).code.includes(preview.base64),false);
 });

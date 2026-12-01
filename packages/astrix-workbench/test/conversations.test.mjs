@@ -44,7 +44,11 @@ async function fixture(t,handler,{mode='compatible',figmaIntegration}={}){
   t.after(()=>{chat.close();return new Promise(resolve=>{server.closeAllConnections();server.close(resolve);});});
   const base=`http://127.0.0.1:${server.address().port}`;
   async function post(body){const response=await fetch(base+'/__local/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({sessionId:'session-a',projectId:project.id,...body})});const raw=await response.text();return {status:response.status,raw,events:raw.split('\n\n').filter(line=>line.startsWith('data: ')).map(line=>JSON.parse(line.slice(6)))};}
-  async function get(session='session-a',projectId=project.id){const response=await fetch(base+'/__local/conversations/'+session+'?projectId='+projectId);return {status:response.status,data:await response.json()};}
+  async function get(session='session-a',projectId=project.id,requestId){
+    const query=new URLSearchParams({projectId,...(requestId!==undefined&&{requestId})});
+    const response=await fetch(base+'/__local/conversations/'+session+'?'+query);
+    return {status:response.status,data:await response.json()};
+  }
   return {post,get,requests,restart,directory,workspace,base,project,config,get api(){return api;}};
 }
 const assess=body=>body.messages[0].content.includes('需求预检器');
@@ -341,13 +345,36 @@ test('a disconnected request keeps its original task and cannot replay a reserve
   const f=await fixture(t,async()=>{arrived();await gate;return ready();});
   const body={sessionId:'session-a',projectId:f.project.id,message:'整理活动方案',requestId:'disconnect'};
   const response=await fetch(f.base+'/__local/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
-  await started;await response.body.cancel();release();
+  await started;
+  let accepted,mismatched,unscoped;
+  try {
+    accepted=await f.get('session-a',f.project.id,'disconnect');
+    mismatched=await f.get('session-a',f.project.id,'missing');
+    unscoped=await fetch(f.base+'/__local/conversations/session-a?requestId=disconnect').then(response=>response.status);
+  }finally{
+    await response.body.cancel();release();
+  }
+  assert.equal(accepted.status,200);
+  assert.equal(accepted.data.status,'running');
+  assert.equal(accepted.data.requestId,'disconnect');
+  assert.equal(mismatched.status,404);
+  assert.equal(unscoped,400);
   let snapshot;
   for(let i=0;i<100;i++){snapshot=(await f.get()).data;if(snapshot.status==='interrupted')break;await new Promise(resolve=>setTimeout(resolve,5));}
   assert.equal(snapshot.status,'interrupted');assert.equal(snapshot.originalRequest,'整理活动方案');
+  f.restart();
+  const restored=await f.get('session-a',f.project.id,'disconnect');
+  assert.equal(restored.status,200);
+  assert.equal(restored.data.status,'interrupted');
+  assert.equal(restored.data.taskId,accepted.data.taskId);
+  assert.equal((await f.get('session-a','other-project','disconnect')).status,409);
   const count=f.requests.length;await f.post(body);assert.equal(f.requests.length,count);
   f.config.mode='demo';await f.post({message:'继续',requestId:'resume-after-disconnect'});
   const resumed=(await f.get()).data;assert.equal(resumed.originalRequest,'整理活动方案');assert.equal(resumed.taskId,snapshot.taskId);assert.equal(resumed.status,'ready');
+  assert.equal((await f.get('session-a',f.project.id,'disconnect')).status,404);
+  assert.equal((await f.get('session-a',f.project.id,'resume-after-disconnect')).status,200);
+  await f.post({message:'另一个任务'});
+  assert.equal((await f.get('session-a',f.project.id,'resume-after-disconnect')).status,404);
 });
 
 test('a confirmed Figma receipt remains in the task and chat even if the stream ends before the model replies',async t=>{

@@ -131,7 +131,8 @@
 }
 
 .motion-target p, #figma-motion-preset-info, #figma-motion-feedback { margin: 5px 0 0; }
-#figma-motion-preset { display: block; width: 100%; }
+.motion-library { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.motion-library input, #figma-motion-preset { width: 100%; min-width: 0; }
 .motion-preview { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: center; margin-top: 9px; }
 .motion-preview-stage {
   display: grid;
@@ -142,10 +143,14 @@
   background: repeating-linear-gradient(90deg, #ecf3f1 0 1px, #f7faf9 1px 16px);
 }
 #figma-motion-sample { width: 32px; height: 32px; border-radius: 6px; background: #237f72; }
+#figma-motion-sample[data-image='true'] { width: auto; height: auto; background: transparent; }
+#figma-motion-preview-image:not([hidden]) { display: block; max-width: 132px; max-height: 88px; border-radius: 6px; }
 .motion-save { margin-top: 17px; border-top: 1px solid #e3e8ee; padding-top: 12px; }
 .motion-save summary { cursor: pointer; font-weight: 600; }
 .motion-save-row { display: flex; gap: 8px; }
 .motion-save-row input { flex: 1; }
+#figma-motion-preview-file { width: 100%; padding: 6px 0; }
+#figma-motion-preview-hint { margin: 0; }
 #figma-motion-feedback { min-height: 1.8em; overflow-wrap: anywhere; }
 #figma-motion-feedback[data-error='true'] { color: #9d342d; }
 

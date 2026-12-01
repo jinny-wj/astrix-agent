@@ -3,11 +3,16 @@ import {constants} from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {parseFigmaFilePath,parseFigmaTarget} from '../frontend-tools/figma-file-path.mjs';
+import {staticWebpDimensions} from './figma-webp.mjs';
+import {captureImageAssetFromBytes} from './web-capture-images.mjs';
 
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
 const object=value=>Boolean(value)&&typeof value==='object'&&!Array.isArray(value);
 const recordsLimit=64;
 const recordBytes=1024*1024;
+const previewBytes=128*1024;
+const previewEdge=1024;
+const previewTypes=new Set(['image/png','image/jpeg','image/webp']);
 const keyframeLimit=64;
 const maxDuration=120;
 const rules={OPACITY:[0,1],TRANSLATION_X:[-10000,10000],TRANSLATION_Y:[-10000,10000],ROTATION:[-3600,3600],SCALE_XY:[0.01,10]};
@@ -46,6 +51,24 @@ function presetTracks(value){
     output.push({field,keyframes:track.keyframes.map(({time,value,easing})=>({time,value,easing}))});
   }
   return output;
+}
+
+function presetPreview(value){
+  if(!object(value)||!previewTypes.has(value.contentType)||typeof value.base64!=='string')
+    throw fail('请选择有效的 PNG、JPEG 或静态 WebP 预览图',415);
+  if(value.base64.length>Math.ceil(previewBytes/3)*4)throw fail('预览图不能超过 128 KB',413);
+  const bytes=Buffer.from(value.base64,'base64');
+  if(bytes.length>previewBytes)throw fail('预览图不能超过 128 KB',413);
+  if(!bytes.length||bytes.toString('base64')!==value.base64)throw fail('预览图编码无效');
+  let dimensions;
+  try{
+    dimensions=value.contentType==='image/webp'?staticWebpDimensions(bytes):captureImageAssetFromBytes(bytes,value.contentType);
+  }catch{
+    throw fail('请选择有效的 PNG、JPEG 或静态 WebP 预览图',415);
+  }
+  if(!dimensions)throw fail('请选择有效的 PNG、JPEG 或静态 WebP 预览图',415);
+  if(dimensions.width>previewEdge||dimensions.height>previewEdge)throw fail('预览图宽高不能超过 1024 像素',413);
+  return {contentType:value.contentType,base64:value.base64};
 }
 
 // This function and its fixed arguments run inside the official Figma tool.
@@ -174,7 +197,12 @@ function projectStore(dataDir){
         const tracks=presetTracks(item?.tracks);
         if(typeof item?.id!=='string'||!/^[a-f0-9-]{36}$/.test(item.id)||typeof item.name!=='string'||
             !item.name.trim()||item.name.length>100||!tracks)throw fail('本地动效预设记录有误',409);
-        return {id:item.id,name:item.name,source:'saved',tracks};
+        let preview;
+        if(item.preview!==undefined){
+          try{preview=presetPreview(item.preview);}
+          catch{throw fail('本地动效预设的预览图无效',409);}
+        }
+        return {id:item.id,name:item.name,source:'saved',tracks,...(preview&&{preview})};
       });
     }catch(error){
       if(error.code==='ENOENT')return [];
@@ -183,14 +211,15 @@ function projectStore(dataDir){
     }finally{await file?.close();}
   }
 
-  async function save(projectId,name,tracks,verify){
+  async function save(projectId,name,tracks,preview,verify){
     const previous=writes.get(projectId)||Promise.resolve();
     const operation=previous.catch(()=>{}).then(async()=>{
       const presets=await load(projectId);
       await verify();
-      const duplicate=presets.find(item=>item.name===name&&JSON.stringify(item.tracks)===JSON.stringify(tracks));
+      const duplicate=presets.find(item=>item.name===name&&JSON.stringify(item.tracks)===JSON.stringify(tracks)&&
+        item.preview?.contentType===preview?.contentType&&item.preview?.base64===preview?.base64);
       if(duplicate)return duplicate;
-      const result={id:randomUUID(),name,source:'saved',tracks};
+      const result={id:randomUUID(),name,source:'saved',tracks,...(preview&&{preview})};
       const content=JSON.stringify({version:1,presets:[...presets,result]});
       if(presets.length>=recordsLimit||Buffer.byteLength(content)>recordBytes)throw fail('此项目的本地动效库已达到容量上限',409);
       const target=filename(projectId),temporary=`${target}.${randomUUID()}.tmp`;
@@ -295,11 +324,12 @@ export function createFigmaMotion({workspaceService,mcp,dataDir}){
     }
     const name=typeof input.name==='string'?input.name.trim():'';
     if(!name||name.length>100)throw fail('请输入 1 至 100 个字符的动效名称');
+    const preview=input.preview===undefined?undefined:presetPreview(input.preview);
     const state=await run(projectId,input,{signal});
     if(previous.basis!==identity(state))throw fail('Figma 动效轨道已变化，请重新读取。',409);
     const snapshot=summarize(projectId,input.fileKey,state);
     if(!snapshot.canSave)throw fail(snapshot.saveReason,409);
-    return {preset:await store.save(projectId,name,snapshot.tracks,()=>current(projectId,input,signal))};
+    return {preset:await store.save(projectId,name,snapshot.tracks,preview,()=>current(projectId,input,signal))};
   }
 
   return {list,perform};

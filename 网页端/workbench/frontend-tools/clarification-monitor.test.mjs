@@ -8,6 +8,7 @@ const events = values => values.map(event => 'data: ' + JSON.stringify(event) + 
 const sse = values => new Response(events(values),{headers:{'content-type':'text/event-stream'}});
 const pending = (sessionId = 'session-one',projectId = '1') => ({id:'question-one',taskId:'task-one',sessionId,projectId,status:'awaiting_user',originalRequest:'把原标题改成新标题',questions:[{id:'title',prompt:'新标题改成什么？',required:true,options:['秋日活动','本周战报']}]});
 const snapshot = (status = 'awaiting_user',sessionId = 'session-one',projectId = '1') => ({sessionId,projectId,taskId:'task-one',status,originalRequest:'把原标题改成新标题',pending:status === 'awaiting_user' ? pending(sessionId,projectId) : null,messages:[{id:'original',role:'user',content:'把原标题改成新标题'}]});
+const exactSnapshot = (call,value) => Response.json({...value,requestId:call.url.searchParams.get('requestId')});
 function harness({stored = new Map(),url = 'http://127.0.0.1:5273/aicode-v2?id=1',responder} = {}) {
   const elements = [], calls = [], listeners = new Map();
   function element(tag) {
@@ -15,7 +16,7 @@ function harness({stored = new Map(),url = 'http://127.0.0.1:5273/aicode-v2?id=1
       setAttribute(name,value){this.attributes[name] = value;},append(...items){this.children.push(...items);},replaceChildren(...items){this.children = [...items];},remove(){this.removed = true;},focus(){this.focused = true;}};
     elements.push(item); return item;
   }
-  const location = {href:url}, document = {head:element('head'),body:element('body'),createElement:element,readyState:'complete'};
+  const location = {href:url,get origin(){return new URL(this.href).origin;}}, document = {head:element('head'),body:element('body'),createElement:element,readyState:'complete'};
   const history = {pushState(_state,_title,next){if(next)location.href = new URL(next,location.href).href;},replaceState(_state,_title,next){if(next)location.href = new URL(next,location.href).href;}};
   let handler = responder || (() => sse([]));
   const window = {ReadableStream,crypto:{randomUUID:()=> 'request-proof'},fetch:async(input,init) => {const target = new URL(input instanceof Request ? input.url : String(input),location.href);const call = {url:target,pathname:target.pathname,init,body:typeof init?.body === 'string' ? JSON.parse(init.body) : null};calls.push(call);return handler(call);}};
@@ -217,10 +218,11 @@ test('right chat with an incomplete stream reads through backend recovery and sh
     if(call.pathname==='/__local/chat')return sse(received);
     assert.equal(call.pathname,'/__local/conversations/session-one');
     assert.equal(call.url.searchParams.get('projectId'),'1');
+    assert.equal(call.url.searchParams.get('requestId'),'request-proof');
     assert.notEqual(call.init?.method,'POST');
     if(++reads===1)return new Response('{}',{status:503});
-    if(reads===2)return Response.json(snapshot('running'));
-    return Response.json({...snapshot('interrupted'),error:receipt,messages:[{id:'saved-result',role:'assistant',content:receipt}]});
+    if(reads===2)return exactSnapshot(call,snapshot('running'));
+    return exactSnapshot(call,{...snapshot('interrupted'),error:receipt,messages:[{id:'saved-result',role:'assistant',content:receipt}]});
   }});
   const response=await h.window.fetch('/__local/chat',{method:'POST',body:JSON.stringify({sessionId:'session-one',projectId:'1'})});
   assert.equal(await response.text(),events(received));
@@ -230,6 +232,86 @@ test('right chat with an incomplete stream reads through backend recovery and sh
   assert.equal(h.state().status,'interrupted');
   assert.equal(h.state().messages[0].content,receipt);
   assert.equal(h.panel().hidden,false);
+});
+
+test('normal chat verifies the exact submitted request when the response headers are lost',async()=>{
+  const h=harness({responder:call=>{
+    if(call.pathname==='/api/agent/chat'){
+      assert.equal(call.body.requestId,'request-proof');
+      assert.equal(call.body.context.sessionId,'session-one');
+      throw TypeError('Failed to fetch');
+    }
+    assert.equal(call.pathname,'/__local/conversations/session-one');
+    assert.equal(call.url.searchParams.get('requestId'),'request-proof');
+    return exactSnapshot(call,snapshot('completed'));
+  }});
+  const request=new Request('http://127.0.0.1:5273/api/agent/chat',{
+    method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({context:{sessionId:'session-one'},projectId:1,message:'改标题'}),
+  });
+  await assert.rejects(h.window.fetch(request),/Failed to fetch/);
+  await h.settle();
+  assert.equal(h.state().status,'completed');
+  assert.equal(h.calls.length,2);
+});
+
+test('a different origin is outside local chat recovery',async()=>{
+  const h=harness({responder:()=>new Response('{}',{status:503})});
+  const body={sessionId:'session-one',projectId:'1',message:'测试'};
+  await h.window.fetch('https://example.com/api/agent/chat',{method:'POST',body:JSON.stringify(body)});
+  await h.settle();
+  assert.deepEqual(h.calls.map(call=>call.body),[body]);
+  assert.equal(h.state(),null);
+});
+
+test('chat submitted through the desktop route adapter retains request verification',async()=>{
+  const h=harness({responder:call=>call.url.origin==='https://example.com'
+    ? sse([]) : exactSnapshot(call,snapshot('interrupted'))});
+  h.window.__astrixLocalChatRoute=()=>'/__local/chat';
+  const body={sessionId:'session-one',projectId:'1',message:'测试'};
+  await(await h.window.fetch('https://example.com/api/agent/chat',{method:'POST',body:JSON.stringify(body)})).text();
+  await h.settle();
+  assert.equal(h.calls[0].body.requestId,'request-proof');
+  assert.equal(h.calls[1].url.searchParams.get('requestId'),'request-proof');
+  assert.equal(h.state().status,'interrupted');
+});
+
+test('an unacknowledged stream ignores snapshots from another request until the exact request exists',async()=>{
+  let checks=0;
+  const h=harness({responder:call=>{
+    if(call.pathname==='/__local/chat'){
+      assert.equal(call.body.requestId,'caller-request');
+      return sse([]);
+    }
+    assert.equal(call.url.searchParams.get('requestId'),'caller-request');
+    if(++checks===1)return Response.json({...snapshot(),requestId:'other-request'});
+    return exactSnapshot(call,snapshot('interrupted'));
+  }});
+  const response=await h.window.fetch('/__local/chat',{method:'POST',body:JSON.stringify({
+    sessionId:'session-one',projectId:1,requestId:'caller-request',message:'改标题',
+  })});
+  assert.equal(await response.text(),'');
+  await h.settle();
+  assert.equal(checks,2);
+  assert.equal(h.state().status,'interrupted');
+  assert.equal(h.state().pending,null);
+  assert.equal(h.calls.filter(call=>call.init?.method==='POST').length,1);
+});
+
+test('an unreserved chat never restores a previous task in the same session',async()=>{
+  const h=harness();
+  await openPending(h);
+  h.setResponder(call=>call.pathname==='/__local/chat'
+    ? new Response('{}',{status:503}) : new Response('{}',{status:404}));
+  const response=await h.window.fetch('/__local/chat',{method:'POST',body:JSON.stringify({
+    sessionId:'session-one',projectId:1,requestId:'never-reserved',message:'另一个任务',
+  })});
+  assert.equal(response.status,503);
+  await h.settle();
+  assert.equal(h.state().status,'unverified');
+  assert.equal(h.state().originalRequest,undefined);
+  assert.equal(h.state().pending,null);
+  assert.equal(h.calls.filter(call=>call.url.searchParams.get('requestId')==='never-reserved').length,4);
 });
 
 test('an accepted clarification with a reset stream recovers completion without restoring the old question',async()=>{
@@ -287,7 +369,7 @@ test('a task status read after disconnect cannot take over a newly opened conver
   assert.equal(h.state().status,'checking');
   h.history.pushState({},'','/aicode-v2?id=2&sessionId=session-two');
   await h.settle();
-  finishOld(Response.json(snapshot('interrupted')));
+  finishOld(Response.json({...snapshot('interrupted'),requestId:'request-proof'}));
   await h.settle();
   assert.equal(h.state().status,'awaiting_user');
   assert.equal(h.state().sessionId,'session-two');
@@ -296,7 +378,7 @@ test('a task status read after disconnect cannot take over a newly opened conver
 test('recovery does not show another window’s newer task as the disconnected task',async()=>{
   const h=harness({responder:call=>call.pathname==='/__local/chat'
     ? sse([{type:'RUN_STARTED',threadId:'session-one'},{type:'CUSTOM',name:'local-conversation',value:snapshot('running')}])
-    : Response.json({...snapshot('completed'),taskId:'task-two',originalRequest:'另外打开的新任务'})});
+    : exactSnapshot(call,{...snapshot('completed'),taskId:'task-two',originalRequest:'另外打开的新任务'})});
   await (await h.window.fetch('/__local/chat',{method:'POST',body:JSON.stringify({sessionId:'session-one',projectId:'1'})})).text();
   await h.settle();
   assert.equal(h.state().status,'unverified');

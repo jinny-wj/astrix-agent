@@ -76,6 +76,13 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
     if(!api.findSession(match[1])||!record)return send({error:'会话不存在'},404);
     const projectId=body.projectId??url.searchParams.get('projectId');
     if(projectId!==null&&projectId!==undefined&&String(record.projectId??'')!==String(projectId))return send({error:'会话不属于指定项目'},409);
+    const receiptId=!match[2]?url.searchParams.get('requestId'):null;
+    if(receiptId!==null){
+      if(!/^[-a-zA-Z0-9_]{1,128}$/.test(receiptId)||url.searchParams.getAll('requestId').length!==1||projectId==null||projectId===''){
+        return send({error:'请指定当前项目和有效的请求 ID'},400);
+      }
+      if(record.latestRequestId!==receiptId)return send({error:'当前会话没有匹配的请求'},404);
+    }
     if(match[2]==='figma-approval'){
       const pending=figmaApprovals.get(body.id);
       if(!pending||pending.sessionId!==match[1]||String(pending.projectId)!==String(projectId))return send({error:'该写入确认已结束或不在当前会话'},409);
@@ -84,7 +91,8 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
       return send({ok:true});
     }
     if(match[2]==='cancel'){active.get(match[1])?.abort({code:'USER_CANCELLED'});record.status='cancelled';record.pending=null;conversations.write(record);}
-    return send(conversationSnapshot(record,api.state.messages[record.sessionId]||[]));
+    const snapshot=conversationSnapshot(record,api.state.messages[record.sessionId]||[]);
+    return send(receiptId===null?snapshot:{...snapshot,requestId:receiptId});
   }
   async function respond(prompt,history=[],onTool=()=>{},signal,options={}) {
     const config=getModelConfig();
@@ -203,6 +211,7 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
         if(res.destroyed){active.delete(sessionId);return;}
       }
       if(turn.requestId){request={id:turn.requestId,fingerprint:turn.fingerprint,state:'running',events:[]};record.requests.push(request);record.requests=record.requests.slice(-32);}
+      record.latestRequestId=turn.requestId??null;
       conversations.write(record);
     }catch(error){
       active.delete(sessionId);

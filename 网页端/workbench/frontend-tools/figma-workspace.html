@@ -79,11 +79,16 @@
     <div><strong id="figma-motion-target"></strong><p id="figma-motion-tracks"></p></div>
     <button id="figma-motion-refresh" type="button">读取轨道</button>
   </div>
-  <label for="figma-motion-preset">选择动效预设</label>
-  <select id="figma-motion-preset"></select>
+  <label for="figma-motion-search">动效预设</label>
+  <div class="motion-library">
+    <input id="figma-motion-search" type="search" placeholder="搜索预设名称" maxlength="100" autocomplete="off">
+    <select id="figma-motion-preset" aria-label="选择动效预设"></select>
+  </div>
   <p id="figma-motion-preset-info" class="subtle"></p>
   <div class="motion-preview">
-    <div class="motion-preview-stage" aria-hidden="true"><div id="figma-motion-sample"></div></div>
+    <div class="motion-preview-stage"><div id="figma-motion-sample">
+      <img id="figma-motion-preview-image" alt="预设预览图" hidden>
+    </div></div>
     <button id="figma-motion-play" type="button">示意预览</button>
   </div>
   <p id="figma-motion-apply-hint" class="subtle"></p>
@@ -95,6 +100,9 @@
       <input id="figma-motion-name" maxlength="80" autocomplete="off">
       <button id="figma-motion-save" type="button">保存预设</button>
     </div>
+    <label for="figma-motion-preview-file">预览图（可选）</label>
+    <input id="figma-motion-preview-file" type="file" accept="image/png,image/jpeg,image/webp" aria-describedby="figma-motion-preview-hint">
+    <p id="figma-motion-preview-hint" class="subtle">PNG、JPEG 或静态 WebP，最大 8 MB。较大的图片会在本机缩小。</p>
     <p id="figma-motion-save-hint" class="subtle"></p>
   </details>
   <p id="figma-motion-feedback" role="status"></p>
