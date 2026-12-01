@@ -44,7 +44,7 @@ export function createConversationStore(dataDir){
   return {read,write};
 }
 export function requestFingerprint(body){
-  return createHash('sha256').update(JSON.stringify({message:body.humanMessage??body.message??body.content??body.messageContent??body.prompt,answer:body.clarificationAnswer,newTask:body.newTask===true,projectId:body.projectId,figmaWriteMode:body.figmaWriteMode,context:body.figmaContext??body.attachmentContext?.figma})).digest('hex');
+  return createHash('sha256').update(JSON.stringify({message:body.humanMessage??body.message??body.content??body.messageContent??body.prompt,answer:body.clarificationAnswer,newTask:body.newTask===true,projectId:body.projectId,figmaWriteMode:body.figmaWriteMode,context:body.figmaContext??body.attachmentContext?.figma,figmaImageIds:body.figmaImageIds})).digest('hex');
 }
 export function sameFigmaTarget(left,right){
   if(!left||!right)return false;
@@ -94,6 +94,9 @@ export function beginConversationTurn(previous,{sessionId,projectId,workspace,pr
       record.task.context.figmaContext.readOnly=true;
     }
     if(body.attachmentContext)record.task.context.attachmentContext=mergeAttachments(record.task.context.attachmentContext,clone(body.attachmentContext));
+    if(body.figmaImageIds?.length){
+      record.task.context.figmaImageIds=[...new Set([...(record.task.context.figmaImageIds||[]),...body.figmaImageIds])].slice(-8);
+    }
     let answers;
     if(body.clarificationAnswer){
       if(body.clarificationAnswer.id!==pending.id)throw conversationError('澄清问题已更新，请刷新后回答当前问题');
@@ -108,7 +111,7 @@ export function beginConversationTurn(previous,{sessionId,projectId,workspace,pr
     record.task.answers.push({message:prompt,questions:pending?.questions||[],answers,at:new Date().toISOString()});
   }else{
     const attachments=body.newTask?clone(body.attachmentContext||{}):mergeAttachments(record.task?.context?.attachmentContext,clone(body.attachmentContext||{}));
-    record.task={id:randomUUID(),originalRequest:prompt,answers:[],context:{figmaContext:withFigmaWriteMode(clone(incoming),body.figmaWriteMode),attachmentContext:attachments,workflow:body.workflow},history:clone(history)};
+    record.task={id:randomUUID(),originalRequest:prompt,answers:[],context:{figmaContext:withFigmaWriteMode(clone(incoming),body.figmaWriteMode),attachmentContext:attachments,...(body.figmaImageIds?.length&&{figmaImageIds:body.figmaImageIds}),workflow:body.workflow},history:clone(history)};
   }
   record.pending=null;record.error=undefined;record.status='running';
   return {record,requestId,fingerprint:requestFingerprint(body)};
@@ -124,10 +127,10 @@ export function knownMissingQuestions(task){
     if(typeof value==='object')return ((value.kind==='image'||/^image\//.test(value.mime||''))&&Boolean(value.path||value.url||value.id))||Object.values(value).some(item=>containsImage(item,depth+1));
     return isImage(value);
   };
-  const hasSource=hasSelection||containsImage(context.attachmentContext)||/https?:\/\/|\.(png|jpe?g|webp|svg)\b/.test(source+'\n'+answers);
+  const hasSource=hasSelection||Boolean(context.figmaImageIds?.length)||containsImage(context.attachmentContext)||/https?:\/\/|\.(png|jpe?g|webp|svg)\b/.test(source+'\n'+answers);
   // Defaults are sufficient for resource sizes; do not ask for optional preferences.
   if(/资源位|主视觉.*延展|KV.*延展/i.test(source)&&!hasSource)return [{id:'source',prompt:'请提供要延展的原始主视觉图片，或在 Figma 中选中源画板。',required:true}];
-  const creatingOnPage=context.figmaContext?.targetKind==='page'&&/(新建|创建|新增|生成|制作|绘制)/.test(source)&&
+  const creatingOnPage=context.figmaContext?.targetKind==='page'&&/(新建|创建|新增|生成|制作|绘制|放入|放到|放置|导入|插入|加到)/.test(source)&&
     !/(所选|选中|已有|现有|这个画框|这个图层)/.test(source);
   if(/(?:把|将|修改|更改|改成|设为|调整)/.test(source)&&/Figma|图层|选中/.test(source)&&!hasSelection&&!creatingOnPage)return [{id:'selection',prompt:'请在已连接的 Figma 中选中要操作的图层，再回答“已选中”。',required:true}];
   if(/战报/.test(source)&&!/\b(?:302[6-9]|303[0-5]|303[78]|000[1-8])\b/.test(source+'\n'+answers)&&!hasSource)return [{id:'template',prompt:'请提供战报模板编号、模板图片，或选中已有战报画板。',required:true}];

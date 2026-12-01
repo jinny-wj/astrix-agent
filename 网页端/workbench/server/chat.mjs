@@ -3,6 +3,7 @@ import {modelCompletion} from './model.mjs';
 import {createOriginalOpenCode} from './opencode.mjs';
 import {createFiles} from './files.mjs';
 import {createFigmaAgentScope,createFigmaMcpGateway} from './figma-agent.mjs';
+import {chatImageIdPattern} from './chat-images.mjs';
 import {createConversationStore,conversationId,conversationError,clarificationQuestions,beginConversationTurn,knownMissingQuestions,pauseConversation,conversationSnapshot,resolvedTaskPrompt} from './conversations.mjs';
 
 const tools = [
@@ -22,7 +23,7 @@ export function extractPrompt(body) {
   return typeof content==='string'?content:JSON.stringify(content);
 }
 
-export function createChatService({getModelConfig,files,getWorkspace,dataDir,getFigmaIntegration}) {
+export function createChatService({getModelConfig,files,getWorkspace,dataDir,getFigmaIntegration,readChatImage}) {
   const active=new Map(),figmaApprovals=new Map();
   function waitForFigmaApproval({sessionId,projectId,change,signal,send}){
     signal.throwIfAborted();
@@ -98,7 +99,15 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
         allowWrite,confirmWrite:confirm,canWrite:()=>getModelConfig().allowFigmaWriteTools===true,onWrite:options.onFigmaWrite,signal};
       if(options.figmaContext.source==='native-link'){
         if(!integration.nativeAgent)throw new Error('当前工作区无法使用 Figma 图层链接写入');
-        figmaScope=await integration.nativeAgent.createScope(scopeOptions);
+        const imageIds=options.figmaImageIds||[];
+        const images=[];
+        for(const imageId of imageIds){
+          signal?.throwIfAborted();
+          const image=await readChatImage?.(options.projectId,imageId);
+          if(!image)throw conversationError('当前项目中的聊天图片已不可用，请重新上传',409);
+          images.push(image);
+        }
+        figmaScope=await integration.nativeAgent.createScope({...scopeOptions,images});
       }else figmaScope=await createFigmaAgentScope({...integration,...scopeOptions});
     }
     if(options.workflow==='multi'||config.workflow==='multi')return (await getWorkflow()).respond({prompt,history,onTool,signal,...options,figmaScope});
@@ -151,8 +160,17 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
     const history=(api?.state.messages[sessionId]||[]).map(message=>({role:message.messageRole,content:message.messageContent}));
     if(active.has(sessionId))throw new Error('该会话已有正在执行的任务');
     const session=api?.findSession(sessionId);
+    const projectId=session?.projectId??body.projectId;
+    const imageRows=Array.isArray(body.attachmentContext?.fileList)?body.attachmentContext.fileList:[];
+    const imageIds=[...new Set(imageRows.filter(row=>{
+      const id=row?.id;
+      return typeof id==='string'&&chatImageIdPattern.test(id)&&
+        row.url==='/__local/chat-images/'+id+'?projectId='+encodeURIComponent(projectId??'');
+    }).map(row=>row.id))];
+    if(imageIds.length>8)throw conversationError('一条消息最多附加 8 张图片',400);
+    body={...body,figmaImageIds:imageIds.length?imageIds:undefined};
     const workspace=api?.findProject(session?.projectId)?.projectPath||getWorkspace?.();
-    const turn=beginConversationTurn(conversations.read(sessionId),{sessionId,projectId:session?.projectId??body.projectId,workspace,prompt,body,history});
+    const turn=beginConversationTurn(conversations.read(sessionId),{sessionId,projectId,workspace,prompt,body,history});
     const record=turn.record;
     if(turn.replay){
       res.writeHead(200,{'content-type':'text/event-stream; charset=utf-8','cache-control':'no-cache'});
@@ -167,7 +185,7 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
     res.on('close',()=>{if(!res.writableEnded)controller.abort({code:'TRANSPORT_CLOSED'});});
     try{
       if(capturedFigma?.source==='native-link'&&capturedFigma.readOnly===true){
-        figmaReadPreview=await getFigmaIntegration?.().readPreview?.(req,res,record.projectId,capturedFigma.targetNodeIds?.[0],controller.signal);
+        figmaReadPreview=await getFigmaIntegration?.().readPreview?.(req,res,record.projectId,capturedFigma.targetNodeIds?.[0]||capturedFigma.pageId,controller.signal);
         if(!figmaReadPreview)throw conversationError('当前 Figma 图层引用无法验证，请重新选择',409);
         if(res.destroyed){active.delete(sessionId);return;}
       }
@@ -224,7 +242,8 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
           return confirmation;
         };
         text=await respond(resolvedTaskPrompt(record.task),history,tool=>send({type:'CUSTOM',name:'local-tool',value:tool}),controller.signal,{
-          sessionId,workspace,projectId:record.projectId,figmaContext:record.task.context.figmaContext,figmaReadPreview,confirmFigmaWrite,onText,
+          sessionId,workspace,projectId:record.projectId,figmaContext:record.task.context.figmaContext,figmaReadPreview,
+          figmaImageIds:record.task.context.figmaImageIds,confirmFigmaWrite,onText,
           onFigmaWrite:value=>send({type:'CUSTOM',name:'local-figma-written',value}),
           workflow:record.task.context.workflow,onStep:step=>send({type:'CUSTOM',name:'local-workflow',value:step}),
         });

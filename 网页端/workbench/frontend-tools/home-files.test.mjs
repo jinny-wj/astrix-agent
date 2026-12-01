@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import {figmaCatalogInput,figmaThumbnailUrl,normalizeFigmaCatalog,figmaCatalogError,figmaCatalogWarnings,createFigmaCatalog,figmaCatalogDesignRoute,requestFigmaCatalogOpen,figmaCatalogReturnNeedsRefresh,desktopFigmaDraftURL} from './figma-catalog-model.mjs';
 import {createHomeFigmaDraft} from './home-figma-catalog.js';
 import {patchHomeFigmaCatalog} from './home-catalog-patch.mjs';
@@ -8,6 +9,61 @@ import {patchHomeFigmaCatalog} from './home-catalog-patch.mjs';
 const file=(key='realFile',name='真实设计稿')=>({key,name,url:'https://www.figma.com/design/'+key+'/Design?node-id=10-20&page-id=1-2&t=tracking',thumbnailUrl:'https://images.example.test/actual-thumbnail.png',lastModified:'2026-11-08T09:12:00Z',source:'saved'});
 const catalog=(files=[file()],id='account-a',extra={})=>({account:{id},files,errors:[],partial:false,team:{configured:false},...extra});
 const settle=async()=>{for(let i=0;i<4;i++)await new Promise(resolve=>setImmediate(resolve));};
+
+test('Design chat can stage an original image while checking a draft and send only its local reference',async()=>{
+  const location=new URL('http://127.0.0.1:4317/aicode-v2?id=12');
+  const imageUrl='/__local/chat-images/local_demo-123?projectId=12';
+  const calls=[];
+  const window={
+    open(){},
+    XMLHttpRequest:class {},
+    fetch:async(url,options)=>{
+      calls.push({url,options});
+      return url==='/__local/chat-images?projectId=12'
+        ? Response.json({id:'local_demo-123',url:imageUrl,name:'照片.png',contentType:'image/png',size:3})
+        : Response.json({});
+    },
+  };
+  const storage=new Map();
+  const frame={getBoundingClientRect:()=>({width:50,height:50})};
+  const source=fs.readFileSync(new URL('./local-runtime.js',import.meta.url),'utf8');
+  const instrumentation='  window.__M0_LOCAL_RUNTIME__ = Object.freeze';
+  assert.ok(source.includes(instrumentation));
+  runInNewContext(source.replace(instrumentation,'  window.setTestFigmaContext=setFigmaContext;\n'+instrumentation),{
+    window,location,URL,URLSearchParams,Blob,Request,Headers,structuredClone,navigator:{},
+    addEventListener(){},dispatchEvent(){},CustomEvent:class {},
+    document:{addEventListener(){},querySelectorAll:()=>[frame]},
+    getComputedStyle:()=>({visibility:'visible'}),
+    localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)},
+  });
+  const file=new Blob([new Uint8Array([0,1,2])],{type:'image/png'});
+  await assert.rejects(window.__astrixUploadChatImage('照片.png',file,file.type),/请先打开/);
+  window.setTestFigmaContext(null,frame,{fileOpen:true,checkingNative:true});
+  assert.equal(window.__astrixFigmaChatView().canAttachImage,true);
+  await assert.rejects(window.__astrixUploadChatImage('不支持.webp',file,'image/webp'),/JPG 或 PNG/);
+  assert.equal(await window.__astrixUploadChatImage('照片.png',file,file.type),imageUrl);
+  const upload=calls.at(-1);
+  assert.equal(upload.url,'/__local/chat-images?projectId=12');
+  assert.equal(upload.options.body,file);
+  assert.equal(upload.options.headers['content-type'],'image/png');
+  assert.equal(decodeURIComponent(upload.options.headers['x-astrix-file-name']),'照片.png');
+
+  window.setTestFigmaContext({
+    source:'native-link',projectId:12,fileKey:'realFile',url:'https://www.figma.com/design/realFile/Draft?node-id=0-1',
+    targetKind:'page',pageId:'0:1',targetNodeIds:[],nodes:[],
+  },frame,{fileOpen:true,writeState:'allowed'});
+  assert.equal(window.__astrixFigmaChatView().targetKind,'page');
+  const external={url:'https://example.test/__local/chat-images/other?projectId=12',fileName:'external.png',contentType:'image/png'};
+  await window.fetch('/api/agent/chat',{method:'POST',body:JSON.stringify({humanMessage:'放入图片',attachmentContext:{
+    fileList:[{url:imageUrl,fileName:'照片.png',contentType:'image/png',file:{privatePath:'/local-only'}},external],
+  }})});
+  const request=JSON.parse(calls.at(-1).options.body);
+  assert.equal(request.figmaContext.pageId,'0:1');
+  assert.equal(request.figmaContext.targetKind,'page');
+  assert.deepEqual(request.attachmentContext.fileList,[
+    {id:'local_demo-123',url:imageUrl,fileName:'照片.png',contentType:'image/png'},external,
+  ]);
+});
 
 test('catalog normalization uses only real well-formed rows and retains safe node/page targeting',()=>{
   const result=normalizeFigmaCatalog(catalog([file(),file(),{...file('missingName'),name:''},{...file('wrongKey'),url:'https://www.figma.com/design/other'},{...file('unsafe'),url:'javascript:alert(1)'},{...file('badDate'),lastModified:'not-a-date',thumbnailUrl:'data:image/png;base64,fake'}]));

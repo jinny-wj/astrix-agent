@@ -101,6 +101,40 @@ test('a REST preview never unlocks a write tool and must be verified again in ch
   assert.equal(f.requests.length,0);
 });
 
+test('an empty official Figma page exposes image placement only for current attachments',async()=>{
+  const f=fixture();
+  f.node.type='PAGE';
+  f.mcp.prepareAssetUpload=()=>assert.fail('an unverified image may not reach Figma');
+  const context=await f.agent.inspect(1,'1:2');
+  assert.equal(context.targetKind,'page');
+  assert.deepEqual(context.targetNodeIds,[]);
+  assert.equal(context.pageId,'1:2');
+  const options={projectId:1,context,allowWrite:true,canWrite:()=>true};
+  const noImage=await f.agent.createScope(options);
+  assert.deepEqual(noImage.tools.map(tool=>tool.function.name),['figma_get_context']);
+  const attached=[{id:'fixture-image',name:'Fixture.png',contentType:'image/png'}];
+  const scope=await f.agent.createScope({...options,images:attached});
+  assert.deepEqual(scope.tools.map(tool=>tool.function.name),['figma_get_context','figma_place_image']);
+  assert.deepEqual((await scope.call('figma_get_context')).images,attached);
+  await assert.rejects(scope.call('figma_place_image',{imageId:'another-image'}),/当前任务/);
+  await assert.rejects(scope.forRole(true).call('figma_place_image',{imageId:attached[0].id}),/未授权/);
+  await assert.rejects(f.agent.createScope({...options,context:{...context,targetKind:'selection',targetNodeIds:[context.pageId]}}),/无法验证/);
+});
+
+test('the linked image can resize without re-uploading and keeps its aspect ratio for one dimension',async()=>{
+  const f=fixture();
+  const fills=[{type:'IMAGE',imageHash:'source-fixture-hash'}];
+  Object.assign(f.node,{type:'RECTANGLE',width:400,height:240,x:24,y:48,fills,resize(){}});
+  const context=await f.agent.inspect(1,'1:2');
+  const scope=await f.agent.createScope({projectId:1,context,allowWrite:true,canWrite:()=>true});
+  const first=await scope.call('figma_update_nodes',{updates:[{nodeId:'1:2',width:320}]});
+  assert.deepEqual([first.data.width,first.data.height],[320,192]);
+  const second=await scope.call('figma_update_nodes',{updates:[{nodeId:'1:2',width:640,height:360}]});
+  assert.deepEqual([second.data.width,second.data.height],[640,360]);
+  assert.deepEqual([f.node.x,f.node.y,f.node.fills],[24,48,fills]);
+  await assert.rejects(scope.call('figma_update_nodes',{updates:[{nodeId:'1:2',width:0}]}),/宽高/);
+});
+
 test('the desktop context endpoint accepts only the layer linked in the current project',async t=>{
   const f=fixture();
   const temporary=await fs.mkdtemp(path.join(os.tmpdir(),'astrix-figma-native-'));
@@ -125,4 +159,17 @@ test('the desktop context endpoint accepts only the layer linked in the current 
   assert.equal(accepted.available,true);
   assert.equal(accepted.context.fileKey,'FixtureFigmaKey');
   assert.deepEqual(accepted.context.targetNodeIds,['1:2']);
+
+  const base='http://127.0.0.1:'+server.address().port;
+  const bytes=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jSXYAAAAASUVORK5CYII=','base64');
+  const upload=await fetch(base+'/__local/chat-images?projectId='+project.id,{
+    method:'POST',headers:{'content-type':'image/png','x-astrix-file-name':'fixture.png'},body:bytes,
+  });
+  assert.equal(upload.status,201);
+  const item=await upload.json();
+  const image=await fetch(base+item.url);
+  assert.equal(image.headers.get('content-type'),'image/png');
+  assert.deepEqual(Buffer.from(await image.arrayBuffer()),bytes);
+  const alternate=application.api.createProject({mode:'spark',projectName:'Alternate'});
+  assert.equal((await fetch(base+item.url.replace('projectId='+project.id,'projectId='+alternate.id))).status,404);
 });

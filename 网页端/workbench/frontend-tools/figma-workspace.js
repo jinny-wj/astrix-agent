@@ -87,17 +87,25 @@ function clearNativeLink(){
   return Boolean(previous);
 }
 function verifiedNativeContext(value,target){
-  if(value?.source!=='native-link'||value.targetKind!=='selection'||String(value.projectId)!==String(projectId)||
-     value.fileKey!==target.fileKey||!Array.isArray(value.targetNodeIds)||value.targetNodeIds.length!==1||value.targetNodeIds[0]!==target.nodeId||
-     !Array.isArray(value.nodes)||value.nodes.length!==1||value.nodes[0]?.id!==target.nodeId)return null;
+  if(value?.source!=='native-link'||String(value.projectId)!==String(projectId)||value.fileKey!==target.fileKey||
+     !Array.isArray(value.targetNodeIds)||!Array.isArray(value.nodes))return null;
   const parsed=parseURL(value.url);
   if(parsed.fileKey!==target.fileKey||linkNodeId(new URL(parsed.url).searchParams.get('node-id'))!==target.nodeId)return null;
+  const readOnly=value.readOnly===true?{readOnly:true,writeMessage:typeof value.writeMessage==='string'?value.writeMessage:''}:{};
+  const bound={source:'native-link',projectId,fileKey:target.fileKey,url:parsed.url};
+  if(value.targetKind==='page'){
+    if(value.targetNodeIds.length||value.nodes.length||value.pageId!==target.nodeId)return null;
+    return {...bound,targetKind:'page',pageId:target.nodeId,pageName:String(value.pageName||'当前页面').slice(0,200),
+      targetNodeIds:[],nodes:[],...readOnly};
+  }
+  if(value.targetKind!=='selection'||value.targetNodeIds.length!==1||value.targetNodeIds[0]!==target.nodeId||
+     value.nodes.length!==1||value.nodes[0]?.id!==target.nodeId)return null;
   const node=value.nodes[0];
   if(typeof node.name!=='string'||typeof node.type!=='string')return null;
   return {
-    source:'native-link',projectId,fileKey:target.fileKey,url:parsed.url,targetKind:'selection',targetNodeIds:[target.nodeId],
+    ...bound,targetKind:'selection',pageId:linkNodeId(value.pageId)||undefined,targetNodeIds:[target.nodeId],
     nodes:[{id:node.id,name:node.name,type:node.type,...(typeof node.characters==='string'?{characters:node.characters.slice(0,4000)}:{})}],
-    ...(value.readOnly===true&&{readOnly:true,writeMessage:typeof value.writeMessage==='string'?value.writeMessage:''}),
+    ...readOnly,
   };
 }
 async function syncNativeLink(force=false,{keepCurrent=false}={}){
@@ -149,16 +157,17 @@ function publishContext(){
 }
 function sameSnapshot(){const current=context(),snapshot=state.snapshot;return snapshot&&snapshot.fileKey===current.fileKey&&snapshot.sessionId===current.sessionId&&String(snapshot.selectionRevision)===String(current.selectionRevision)&&JSON.stringify(snapshot.targetNodeIds)===JSON.stringify(current.targetNodeIds);}
 function renderSelection(){
-  const nodes=state.selection?.nodes||[],linkedNode=!state.online&&nativeProbe?.context?.nodes[0];
-  const readOnlyLink=linkedNode&&nativeProbe.context.readOnly===true;
-  $('bridge-status').textContent=state.online?'写入插件已连接':readOnlyLink?'Figma 图层已引用':linkedNode?'Figma 图层联动已连接':'写入插件未连接';
-  $('bridge-status').title=linkedNode?'当前图层已通过 Figma 官方接口验证。':'当前稿件的 Astrix Figma Bridge 连接状态。';
+  const nodes=state.selection?.nodes||[],linkedContext=!state.online&&nativeProbe?.context;
+  const linkedNode=linkedContext?.nodes[0],linkedPage=linkedContext?.targetKind==='page';
+  const readOnlyLink=linkedContext?.readOnly===true;
+  $('bridge-status').textContent=state.online?'写入插件已连接':readOnlyLink?'Figma 图层已引用':linkedContext?'Figma 联动已连接':'写入插件未连接';
+  $('bridge-status').title=linkedContext?'当前页面或图层已通过 Figma 官方接口验证。':'当前稿件的 Astrix Figma Bridge 连接状态。';
   $('ai-status').title='聊天写入设置适用于已验证的连接。';
   $('selection-title').textContent=state.online?(nodes.length?`已选择 ${nodes.length} 个图层`:'写入插件已连接 · 尚未选择图层')
-    :linkedNode?'已引用链接中的 Figma 图层':nativeProbe?.checking?'正在核对 Figma 图层链接':nativeProbe?.error?'当前图层联动未就绪':'当前稿件未连接写入插件';
+    :linkedNode?'已引用链接中的 Figma 图层':linkedPage?'已连接当前 Figma 页面':nativeProbe?.checking?'正在核对 Figma 图层链接':nativeProbe?.error?'当前图层联动未就绪':'当前稿件未连接写入插件';
   $('selection-summary').textContent=state.online?(nodes.map(node=>node.name||node.id||node.nodeId).join(' · ')||'请在真实 Figma 中选择要操作的图层。')
     :linkedNode?[linkedNode.name||linkedNode.id,readOnlyLink&&nativeProbe.context.writeMessage].filter(Boolean).join(' · '):
-      nativeProbe?.checking?'核对后会显示图层名称。':nativeProbe?.error||'在目标文件运行插件并输入一次性配对码。';
+      linkedPage?'在右侧上传图片并发送放置请求。':nativeProbe?.checking?'核对后会显示页面或图层名称。':nativeProbe?.error||'在目标文件运行插件并输入一次性配对码。';
   $('edit-selection').disabled=!state.online||!nodes.length||!projectId;
   $('generate-krn').disabled=!state.online||nodes.length!==1||!projectId||state.commandBusy;
   const sessions=state.sessions.filter(session=>session.fileKey===state.fileKey&&session.online);

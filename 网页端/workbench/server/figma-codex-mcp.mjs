@@ -259,6 +259,24 @@ export function createFigmaCodexMcp({env=process.env}={}) {
       }),signal);
   }
 
+  async function withFileSession({call,tools,tool,fileKey,description,args}){
+    const properties=tool.inputSchema?.properties;
+    if(!object(properties)||!Object.keys(args).every(key=>Object.hasOwn(properties,key)))throw failure('Figma MCP 工具的输入格式已变化。');
+    if(Object.hasOwn(properties,'sessionId')&&tools.some(item=>item?.name==='create_session')){
+      let session=sessions.get(fileKey);
+      if(!session){
+        const created=await call('create_session',{fileKey,description});
+        if(!sessionIdPattern.test(created.sessionId||''))throw failure('Figma MCP 未返回可验证的文件会话。','FIGMA_MCP_INVALID_RESULT');
+        session=created.sessionId;
+        if(sessions.size>=32)sessions.delete(sessions.keys().next().value);
+        sessions.set(fileKey,session);
+      }
+      args.sessionId=session;
+    }
+    if(tool.inputSchema.required?.some(key=>!Object.hasOwn(args,key)))throw failure('本机 Figma MCP 需要当前操作未提供的参数。');
+    return args;
+  }
+
   return {
     async use({fileKey,code,description,skillNames,beforeCall,signal}={}){
       if(typeof fileKey!=='string'||!serverId.test(fileKey)||typeof code!=='string'||!code.trim()||Buffer.byteLength(code)>1048576||typeof description!=='string'||!description.trim()||description.length>1000)throw failure('需要有效的 Figma 文件标识、操作脚本和说明。','FIGMA_MCP_INVALID_INPUT',400);
@@ -267,24 +285,28 @@ export function createFigmaCodexMcp({env=process.env}={}) {
       return runFigma(async({call,tools,useTool})=>{
         const properties=useTool.inputSchema.properties;
         const args={fileKey,code,description};
-        if(!Object.keys(args).every(key=>Object.hasOwn(properties,key)))throw failure('Figma MCP 写入工具的输入格式已变化。');
         if(skills?.length&&Object.hasOwn(properties,'skillNames'))args.skillNames=skills.join(',');
-        if(Object.hasOwn(properties,'sessionId')&&tools.some(tool=>tool?.name==='create_session')){
-          let session=sessions.get(fileKey);
-          if(!session){
-            const created=await call('create_session',{fileKey,description});
-            if(!sessionIdPattern.test(created.sessionId||''))throw failure('Figma MCP 未返回可验证的文件会话。','FIGMA_MCP_INVALID_RESULT');
-            session=created.sessionId;
-            if(sessions.size>=32)sessions.delete(sessions.keys().next().value);
-            sessions.set(fileKey,session);
-          }
-          args.sessionId=session;
-        }
-        if(useTool.inputSchema.required?.some(key=>!Object.hasOwn(args,key)))throw failure('本机 Figma MCP 需要当前操作未提供的参数。');
+        await withFileSession({call,tools,tool:useTool,fileKey,description,args});
         if(signal?.aborted)throw aborted();
         await beforeCall?.();
         if(signal?.aborted)throw aborted();
         return call('use_figma',args);
+      },signal);
+    },
+    async prepareAssetUpload({fileKey,nodeId,currentPageId,scaleMode,signal}={}){
+      const validNodeId=id=>typeof id==='string'&&/^\d+:\d+$/.test(id);
+      if(typeof fileKey!=='string'||!serverId.test(fileKey)||(!nodeId&&!currentPageId)||
+        (nodeId!==undefined&&!validNodeId(nodeId))||(currentPageId!==undefined&&!validNodeId(currentPageId))||
+        (scaleMode!==undefined&&!['FILL','FIT','TILE'].includes(scaleMode))){
+        throw failure('Figma 图片上传需要指定一个有效的图层或页面。','FIGMA_MCP_INVALID_INPUT',400);
+      }
+      return runFigma(async({call,tools})=>{
+        const tool=tools.find(item=>item?.name==='upload_assets');
+        if(!tool)throw failure('当前 Figma MCP 暂未开放图片写入。','FIGMA_MCP_UPLOAD_UNAVAILABLE',409);
+        const args={fileKey,count:1,...(nodeId&&{nodeIds:[nodeId]}),...(currentPageId&&{currentPageId}),...(scaleMode&&{scaleMode})};
+        await withFileSession({call,tools,tool,fileKey,args,description:'上传 Astrix 聊天中的图片到当前稿件'});
+        signal?.throwIfAborted();
+        return call('upload_assets',args);
       },signal);
     },
   };

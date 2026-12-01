@@ -55,13 +55,14 @@
     });
   }
   function validNativeFigmaContext(value) {
-    if(value?.source!=='native-link'||value.targetKind!=='selection'||!Array.isArray(value.targetNodeIds)||
-       value.targetNodeIds.length!==1||!Array.isArray(value.nodes)||value.nodes.length!==1)return false;
-    const [nodeId]=value.targetNodeIds;
-    if(typeof nodeId!=='string'||nodeId.length>200||!/^\d+:\d+$/.test(nodeId)||value.nodes[0]?.id!==nodeId)return false;
+    if(value?.source!=='native-link'||!Array.isArray(value.targetNodeIds)||!Array.isArray(value.nodes))return false;
+    const page=value.targetKind==='page',nodeId=page?value.pageId:value.targetNodeIds[0];
+    if(typeof nodeId!=='string'||nodeId.length>200||!/^\d+:\d+$/.test(nodeId))return false;
+    if(page?(value.targetNodeIds.length!==0||value.nodes.length!==0):
+      (value.targetKind!=='selection'||value.targetNodeIds.length!==1||value.nodes.length!==1||value.nodes[0]?.id!==nodeId))return false;
     try{
       const url=new URL(value.url),fileKey=/^\/(?:design|file)\/([A-Za-z0-9_-]+)(?:\/|$)/.exec(url.pathname)?.[1];
-      return url.protocol==='https:'&&!url.username&&!url.password&&['www.figma.com','figma.com'].includes(url.hostname)&&
+      return url.protocol==='https:'&&!url.username&&!url.password&&!url.port&&['www.figma.com','figma.com'].includes(url.hostname)&&
         value.fileKey===fileKey&&url.searchParams.get('node-id')?.replace('-',':')===nodeId;
     }catch{return false;}
   }
@@ -75,7 +76,7 @@
     if(!frame)return undefined;
     const context=currentFigmaContext(frame);
     if(!context)return null;
-    const emptyPage=context.pageId&&Number.isSafeInteger(context.selectionRevision)&&context.nodes.length===0;
+    const emptyPage=context.pageId&&context.nodes.length===0&&(context.targetKind==='page'||Number.isSafeInteger(context.selectionRevision));
     return context.targetNodeIds.length||emptyPage?context:null;
   }
   addEventListener('m0-local-figma-written',event=>{
@@ -104,6 +105,7 @@
       .map(node=>({id:node.id,name:String(node.name||node.id).slice(0,160)}));
     if(context.source==='native-link'){
       return {source:'native-link',projectId,fileKey,url:context.url,targetKind,targetNodeIds:[...targetNodeIds],writeMode,references,
+        ...(typeof pageId==='string'&&{pageId}),
         ...(context.readOnly===true&&{readOnly:true})};
     }
     return {projectId,fileKey,sessionId,pageId,selectionRevision,targetKind,targetNodeIds:[...targetNodeIds],writeMode,references};
@@ -117,22 +119,25 @@
     const nodes=context?.nodes||[];
     const selected=nodes.slice(0,3).map(node=>({id:node.id,name:String(node.name||node.id).slice(0,160)}));
     if(!status?.fileOpen)return {hint:'打开 Figma 设计稿后即可添加选区',selected};
+    const display={selected,canAttachImage:true};
     const canWrite=status.writeState==='allowed'&&figmaWriteMode()!=='deny';
     if(context?.source==='native-link'){
       const writable=canWrite&&context.readOnly!==true;
-      return {hint:context.readOnly?'Figma 图层引用 · 只读':'Figma 链接 · 单个图层',selected,source:context.source,targetKind:context.targetKind,
+      const page=context.targetKind==='page';
+      return {...display,hint:context.readOnly?'Figma 图层引用 · 只读':page?'当前 Figma 页面':'Figma 链接 · 单个图层',source:context.source,targetKind:context.targetKind,
         canWrite:writable,writeState:context.readOnly?'unavailable':status.writeState,
-        placeholder:writable?'描述你想怎么修改引用的图层…':'询问引用的图层…'};
+        placeholder:page?(writable?'描述你想在当前 Figma 页面添加的内容…':'询问当前 Figma 页面…'):
+          (writable?'描述你想怎么修改引用的图层…':'询问引用的图层…')};
     }
-    if(status.checkingNative)return {hint:'正在核对 Figma 图层链接',checkingNative:true,selected,action:'connect'};
-    if(!status.online)return {hint:'连接写入插件以同步选区',action:'connect',selected};
+    if(status.checkingNative)return {...display,hint:'正在核对 Figma 图层链接',checkingNative:true,action:'connect'};
+    if(!status.online)return {...display,hint:'连接写入插件以同步选区',action:'connect'};
     if(!context?.targetNodeIds.length){
-      if(!context?.pageId)return {hint:'正在同步当前 Figma 页面',selected};
-      return {hint:'当前 Figma 页面',selected,targetKind:'page',canWrite,writeState:status.writeState,
+      if(!context?.pageId)return {...display,hint:'正在同步当前 Figma 页面'};
+      return {...display,hint:'当前 Figma 页面',targetKind:'page',canWrite,writeState:status.writeState,
         placeholder:canWrite?'描述你想在当前页面生成的设计…':'询问当前 Figma 页面…'};
     }
     return {
-      hint:'Figma 选区',selected,more:Math.max(0,nodes.length-selected.length),canWrite,
+      ...display,hint:'Figma 选区',more:Math.max(0,nodes.length-selected.length),canWrite,
       writeState:status.writeState,
       placeholder:canWrite?'描述你想怎么修改所选图层…':'询问所选图层…',
     };
@@ -149,6 +154,33 @@
     const frame=visibleFigmaFrame();
     if(frame&&frame===figmaContextFrame)frame.contentWindow?.postMessage({source:'m0-local-figma-parent',type:'open-bridge-pair'},localOrigin);
   }});
+  function localChatImage(value,projectId) {
+    if(typeof value!=='string'||!projectId)return null;
+    try{
+      const url=new URL(value,localOrigin);
+      const id=/^\/__local\/chat-images\/([A-Za-z0-9_-]{1,128})$/.exec(url.pathname)?.[1];
+      if(!id||url.origin!==localOrigin||url.username||url.password||url.hash||
+         [...url.searchParams].length!==1||url.searchParams.get('projectId')!==String(projectId))return null;
+      return {id,url:url.pathname+url.search};
+    }catch{return null;}
+  }
+  Object.defineProperty(window,'__astrixUploadChatImage',{value:async(fileName,file,contentType)=>{
+    const projectId=new URLSearchParams(location.search).get('id');
+    if(!projectId||!window.__astrixFigmaChatView()?.canAttachImage)throw new Error('请先打开要添加图片的 Figma 稿件。');
+    if(!(file instanceof Blob)||!['image/png','image/jpeg'].includes(contentType))
+      throw new Error('请选择 JPG 或 PNG 图片。');
+    if(!file.size||file.size>3*1024*1024)throw new Error('单张图片须大于 0 且不超过 3 MB。');
+    const response=await nativeFetch('/__local/chat-images?'+new URLSearchParams({projectId}),{
+      method:'POST',credentials:'same-origin',headers:{'content-type':contentType,
+        'x-astrix-file-name':encodeURIComponent(String(fileName||'图片').slice(0,180).toWellFormed())},
+      body:file,
+    });
+    const asset=await response.json().catch(()=>null);
+    if(!response.ok)throw new Error(asset?.error?.message||asset?.error||'图片上传失败。');
+    const image=localChatImage(asset?.url,projectId);
+    if(!image||image.id!==asset.id||asset.contentType!==contentType)throw new Error('图片上传未返回有效的本地附件。');
+    return image.url;
+  }});
   window.fetch = async (input, init) => {
     const target = remap(input);
     const path=new URL(target).pathname,method=String(init?.method||(input instanceof Request?input.method:'GET')).toUpperCase();
@@ -164,6 +196,13 @@
             // clarification/continuation, even if the selection is now empty.
             if(captured&&!body.figmaContext?.sessionId&&body.figmaContext?.source!=='native-link')body.figmaContext=captured;
             body.figmaWriteMode=figmaWriteMode();
+            if(Array.isArray(body.attachmentContext?.fileList)){
+              const projectId=body.projectId??body.figmaContext?.projectId??captured?.projectId??new URLSearchParams(location.search).get('id');
+              body.attachmentContext.fileList=body.attachmentContext.fileList.map(attachment=>{
+                const image=localChatImage(attachment?.url,projectId);
+                return image?{...image,fileName:attachment.fileName,contentType:attachment.contentType}:attachment;
+              });
+            }
             init={...init,body:JSON.stringify(body)};
           }
         }
@@ -410,7 +449,7 @@
         if(payload.source==='native-link'){
           const value=validNativeFigmaContext(payload)&&!status.online?{
             source:'native-link',projectId:payload.projectId,fileKey:payload.fileKey,url:payload.url,targetKind:payload.targetKind,
-            targetNodeIds:payload.targetNodeIds,nodes:payload.nodes,readOnly:payload.readOnly===true,
+            pageId:payload.pageId,targetNodeIds:payload.targetNodeIds,nodes:payload.nodes,readOnly:payload.readOnly===true,
           }:null;
           setFigmaContext(value,frame,status);return;
         }

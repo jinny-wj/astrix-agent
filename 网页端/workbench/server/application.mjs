@@ -9,6 +9,7 @@ import {createModelConfig,modelCompletion} from './model.mjs';
 import {getCodexCliStatus} from './codex-cli.mjs';
 import {createFiles} from './files.mjs';
 import {createChatService} from './chat.mjs';
+import {createChatImageStore,maxChatImageBytes} from './chat-images.mjs';
 import {handleSkills} from './skills.mjs';
 import {createPreview} from './preview.mjs';
 import {createCanvasService} from './canvas.mjs';
@@ -37,10 +38,11 @@ const publicRoot=path.resolve(options.publicRoot||layout.publicRoot);
 const identity={app:'astrix-workbench',product:'astrix-workbench',version:projectVersion,instanceId,surface,profile:surface};
 fs.mkdirSync(dataDir,{recursive:true,mode:0o700});fs.mkdirSync(workspaceRoot,{recursive:true});
 const model=createModelConfig(dataDir);
+const chatImages=createChatImageStore(dataDir);
 let api,figmaBridge,figmaWorkspace,nativeFigmaAgent;
 const workspaceFiles=()=>createFiles(api?.state.workspace||workspaceRoot,{trashDir:path.join(dataDir,'trash')});
 const files=Object.fromEntries(['list','read','write','mkdir','rename','remove','restore','importProject','exportProject'].map(method=>[method,(...args)=>workspaceFiles()[method](...args)]));
-const chat=createChatService({getModelConfig:model.get,files,getWorkspace:()=>api?.state.workspace||workspaceRoot,dataDir,getFigmaIntegration:()=>({
+const chat=createChatService({getModelConfig:model.get,files,getWorkspace:()=>api?.state.workspace||workspaceRoot,dataDir,readChatImage:chatImages.readImage,getFigmaIntegration:()=>({
   bridge:figmaBridge,workspaceService:figmaWorkspace,nativeAgent:nativeFigmaAgent,
   readPreview:(req,res,projectId,nodeId,signal)=>nativeFigmaAgent?.inspect(projectId,nodeId,signal,{
     resolveNode:figmaNodeReader(req,res),previewOnly:true,
@@ -72,7 +74,22 @@ const cliSockets=new Set();
 const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp','.woff':'font/woff','.woff2':'font/woff2','.ttf':'font/ttf','.wasm':'application/wasm','.ico':'image/x-icon'};
 function json(res,data,status=200){res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify(data));}
 function html(res,text){res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});res.end(text);}
-async function bodyOf(req){const chunks=[];let bytes=0;for await(const chunk of req){bytes+=chunk.length;if(bytes>5*1024*1024)throw Object.assign(new Error('请求过大'),{status:413});chunks.push(chunk);}if(!bytes)return{};try{return JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw Object.assign(new Error('请求 JSON 格式无效'),{status:400});}}
+async function readBodyBytes(req,limit,message){
+  const tooLarge=()=>Object.assign(new Error(message),{status:413});
+  if(Number(req.headers['content-length'])>limit)throw tooLarge();
+  const chunks=[];let size=0;
+  for await(const chunk of req){
+    size+=chunk.length;
+    if(size>limit)throw tooLarge();
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks,size);
+}
+async function bodyOf(req){
+  const bytes=await readBodyBytes(req,5*1024*1024,'请求过大');
+  if(!bytes.length)return {};
+  try{return JSON.parse(bytes.toString('utf8'));}catch{throw Object.assign(new Error('请求 JSON 格式无效'),{status:400});}
+}
 async function handle(req,res) {
   try {
     const host=req.headers.host||'';
@@ -86,6 +103,28 @@ async function handle(req,res) {
     res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');
     // Recovered assets can run scripts, but their original remote service endpoints stay disconnected.
     res.setHeader('Content-Security-Policy',"default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://figma.com https://*.figma.com; font-src 'self' data:; connect-src 'self' ws://127.0.0.1:"+port+" ws://localhost:"+port+"; frame-src 'self' blob:; object-src 'none'");
+    const imageRoute=/^\/__local\/chat-images(?:\/([a-f0-9-]{36}))?$/.exec(url.pathname);
+    if(imageRoute){
+      if(req.headers['sec-fetch-site']==='cross-site')return json(res,{error:'Cross-origin requests are disabled'},403);
+      const projectId=url.searchParams.get('projectId');
+      if(url.searchParams.getAll('projectId').length!==1||!/^\d+$/.test(projectId)||!api.findProject(projectId))return json(res,{error:'请先打开要上传图片的项目'},404);
+      const id=imageRoute[1];
+      if(id){
+        if(req.method!=='GET')return json(res,{error:'Method not allowed'},405);
+        const image=await chatImages.readImage(projectId,id);
+        if(!image)return json(res,{error:'此项目中没有这张图片'},404);
+        res.writeHead(200,{'content-type':image.contentType,'content-length':image.size,'cache-control':'private, no-store','cross-origin-resource-policy':'same-origin'});
+        return res.end(image.bytes);
+      }
+      if(req.method!=='POST')return json(res,{error:'Method not allowed'},405);
+      const contentType=req.headers['content-type'];
+      if(!['image/png','image/jpeg'].includes(contentType))return json(res,{error:'请选择 PNG 或 JPG 图片'},415);
+      let name;
+      try{name=decodeURIComponent(req.headers['x-astrix-file-name']||'');}
+      catch{return json(res,{error:'图片文件名无效'},400);}
+      const bytes=await readBodyBytes(req,maxChatImageBytes,'图片大小不能超过 3 MB');
+      return json(res,await chatImages.storeImage({projectId,name,contentType,bytes}),201);
+    }
     const body=['POST','PUT','PATCH','DELETE'].includes(req.method)?await bodyOf(req):{};
     diagnostics.requests.push({method:req.method,path:url.pathname});if(diagnostics.requests.length>200)diagnostics.requests.shift();
     if(req.method==='OPTIONS'){res.writeHead(204);return res.end();}

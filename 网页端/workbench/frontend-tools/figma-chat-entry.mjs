@@ -129,6 +129,18 @@ const patches = [
     'detail:"等待 Bridge",tip:"请在当前设计稿中连接 Astrix Figma Bridge。"',
     'detail:astrixSelectionView.value?.checkingNative?"核对图层链接":"等待 Bridge",tip:astrixSelectionView.value?.checkingNative?"正在验证当前 Figma 图层链接。":"请在当前设计稿中连接 Astrix Figma Bridge。"',
   ],
+  [
+    'Ws=j(0),Mn=j(!1),An=j(!0);',
+    'Ws=j(0),Mn=j(!1),astrixModelImages=j(!0),astrixDesignImageUpload=E(()=>typeof window.__astrixUploadChatImage==="function"&&astrixSelectionView.value?.canAttachImage===true),An=E(()=>astrixModelImages.value||astrixDesignImageUpload.value);',
+  ],
+  [
+    'An.value=L.isMultimodal,l("model-change",L)',
+    'astrixModelImages.value=L.isMultimodal,l("model-change",L)',
+  ],
+  [
+    'const ne=L.data.contentType==="application/pdf";if(ne)N=new Blob([L.data.file],{type:"application/pdf"});else try{const Ie=await x0(L.data.file);Ie.data.blobData&&(N=Ie.data.blobData)}catch{N=L.data.file}const ge=await e.uploadImage(L.data.fileName,N);',
+    'const ne=L.data.contentType==="application/pdf",astrixImage=astrixDesignImageUpload.value&&L.data.contentType?.startsWith("image/");if(ne)N=new Blob([L.data.file],{type:"application/pdf"});else if(!astrixImage)try{const Ie=await x0(L.data.file);Ie.data.blobData&&(N=Ie.data.blobData)}catch{N=L.data.file}const ge=astrixImage?await window.__astrixUploadChatImage(L.data.fileName,N,L.data.contentType):await e.uploadImage(L.data.fileName,N);',
+  ],
 ];
 
 function hasPatchedOutput(source, output, remaining) {
