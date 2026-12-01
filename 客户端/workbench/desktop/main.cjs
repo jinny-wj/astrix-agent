@@ -13,6 +13,7 @@ const { navigateAndWait, createLocalNavigationQueue } = require('./local-navigat
 const { createLocalServiceSupervisor } = require('./local-service-supervisor.cjs');
 const { FigmaHostManager, isTrustedLocalMainFrame, allowsFigmaThumbnailRequest } = require('./figma-host.cjs');
 const {isOAuthStartURL,createOAuthWindow}=require('./figma-oauth-window.cjs');
+const {createWebCaptureRenderer}=require('./web-capture-renderer.cjs');
 
 const {getLayout,getStatePaths}=require('../../../packages/astrix-workbench/layout.cjs');
 const layout=getLayout(),projectRoot=layout.desktopRoot;
@@ -48,6 +49,8 @@ registerOriginalEditorSchemes();
 let mainWindow;
 const canvasWindows = new Set();
 const oauthWindows = new Set();
+const renderWebCapture=createWebCaptureRenderer({BrowserWindow,session});
+let webCaptureRequest=null;
 let serviceStatus = { state: 'starting' };
 let originalEditor;
 let figmaHost;
@@ -133,6 +136,19 @@ async function localRPC(namespace, method, args = []) {
   const body = await response.json();
   if (!response.ok) throw new Error(body.error || `Local API returned HTTP ${response.status}.`);
   return body;
+}
+
+async function fetchWebCapturePart(part, body, signal) {
+  const response=await fetch(new URL('/__local/figma/web-capture/'+part,baseURL),{
+    method:'POST',headers:{'Content-Type':'application/json',Origin:baseURL.origin},body:JSON.stringify(body),signal,
+  });
+  const value=await response.json();
+  if(!response.ok)throw new Error(value.error||'无法读取该网页。');
+  return value;
+}
+
+function abortWebCapture() {
+  webCaptureRequest?.controller.abort();
 }
 
 function getInfo() {
@@ -247,6 +263,48 @@ function installBridge() {
       return originalEditor.installVSIX(picked.filePaths[0]);
     }
     throw new Error('Unsupported original editor operation');
+  });
+  ipcMain.handle('m0-local:web-capture', async (event, method, input) => {
+    verifyFigmaSender(event);
+    const id=method==='cancel'?input:input?.id;
+    if(typeof id!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id))throw new Error('网页捕获标识无效。');
+    if(method==='cancel'){
+      const active=webCaptureRequest;
+      if(active?.id===id){
+        active.controller.abort();
+        await active.finished;
+      }
+      return;
+    }
+    const senderURL=new URL(event.senderFrame.url);
+    if(method!=='measure'||!canShowSurface(event)||!['/aicode-v2','/figma-workspace.html'].includes(senderURL.pathname))throw new Error('请从设计工作区打开网页捕获。');
+    const {url,width}=input;
+    if(typeof url!=='string'||url.length>2048||!Number.isInteger(width)||width<320||width>1920)throw new Error('请填写有效的公开网页链接和预览宽度。');
+    requireLocalService();
+    if(webCaptureRequest)throw new Error('另一次网页预览仍在读取，请稍候。');
+    let release;
+    const request={id,controller:new AbortController(),finished:new Promise(resolve=>{release=resolve;})};
+    const signal=AbortSignal.any([request.controller.signal,AbortSignal.timeout(25000)]);
+    webCaptureRequest=request;
+    try{
+      const document=await fetchWebCapturePart('document',{url},signal);
+      const captured=await renderWebCapture({...document,width},{signal});
+      const stylesheetUrls=captured.stylesheetUrls||[];
+      if(!stylesheetUrls.length){
+        const {stylesheetUrls:_urls,...result}=captured;
+        return {...result,url:document.url};
+      }
+      const {stylesheets,skipped}=await fetchWebCapturePart('stylesheets',{url:document.url,urls:stylesheetUrls},signal);
+      const styled=stylesheets.length?await renderWebCapture({...document,stylesheets,width},{signal}):captured;
+      const {stylesheetUrls:_urls,warnings=[],...result}=styled;
+      return {...result,url:document.url,warnings:skipped?[...warnings,'部分网页样式未能读取，预览采用可用样式。']:warnings};
+    }catch(error){
+      if(signal.aborted)throw new Error(signal.reason?.name==='TimeoutError'?'读取网页超时，请重新预览。':'已取消网页预览。');
+      throw error;
+    }finally{
+      if(webCaptureRequest===request)webCaptureRequest=null;
+      release();
+    }
   });
   ipcMain.handle('m0-local:figma-host', async (event, method, value) => {
     verifyFigmaSender(event);
@@ -478,7 +536,10 @@ async function createWindow() {
       cancelQuitPreparation();
     }
   });
-  mainWindow.once('closed', () => { resumeWorkbenchRenderer=null;originalEditor?.dispose();figmaHost?.dispose();releaseCloseHold(); });
+  mainWindow.webContents.on('did-start-navigation',details=>{
+    if(details.isMainFrame&&!details.isSameDocument)abortWebCapture();
+  });
+  mainWindow.once('closed', () => { abortWebCapture();resumeWorkbenchRenderer=null;originalEditor?.dispose();figmaHost?.dispose();releaseCloseHold(); });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if(isOAuthStartURL(url,baseURL)){openFigmaOAuthWindow(url);return{action:'deny'};}
     navigationTrace('window-open',{url});

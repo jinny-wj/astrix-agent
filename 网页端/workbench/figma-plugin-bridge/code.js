@@ -1440,6 +1440,12 @@ async function applyCreateLayout(command) {
   }
   assertBridgeBinding(command)
   const parent = layoutParent(command, page)
+  const rootSpec = command.placement === 'after-content' && parent === page
+    ? {...specs[0], x: page.children.reduce((right, child) => {
+      const bounds = child.absoluteBoundingBox
+      return bounds ? Math.max(right, bounds.x + bounds.width + 80) : right
+    }, 0)}
+    : specs[0]
   const nodes = []
   let staging
   try {
@@ -1455,7 +1461,7 @@ async function applyCreateLayout(command) {
       configureLayoutNode(node, spec, spec.type === 'TEXT' ? fonts.get(spec.fontWeight ?? 'regular') : undefined)
       placeLayoutNode(node, nodes[spec.parentIndex] || staging, spec)
     }
-    placeLayoutNode(nodes[0], parent, specs[0], true)
+    placeLayoutNode(nodes[0], parent, rootSpec, true)
     staging.remove()
     staging = undefined
     if (typeof figma.commitUndo === 'function') figma.commitUndo()

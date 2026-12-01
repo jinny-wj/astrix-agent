@@ -171,9 +171,42 @@
 #figma-authorship-list strong, #figma-authorship-list small { display: block; overflow-wrap: anywhere; }
 #figma-authorship-list small { margin-top: 4px; color: #55647a; }
 
+#figma-web-capture-dialog { width: 780px; }
+#figma-web-capture-description, #figma-web-capture-feedback { color: #55647a; }
+#figma-web-capture-feedback { min-height: 1.5em; margin: 8px 0 0; overflow-wrap: anywhere; }
+#figma-web-capture-feedback[data-error='true'] { color: #9d342d; }
+.web-capture-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(95px, 130px) auto; align-items: end; gap: 8px; }
+.web-capture-form label { margin: 0; }
+.web-capture-form button { min-height: 34px; }
+.web-capture-target {
+  margin: 12px 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #f0f4fc;
+  color: #455a80;
+  overflow-wrap: anywhere;
+}
+.web-capture-preview-title { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; margin: 4px 0 7px; }
+#figma-web-capture-page-title { overflow-wrap: anywhere; }
+#figma-web-capture-page-meta, #figma-web-capture-warnings { color: #55647a; }
+#figma-web-capture-viewport {
+  max-height: min(42vh, 390px);
+  overflow: auto;
+  border: 1px solid #dce4f1;
+  border-radius: 6px;
+  background: #eef1f6;
+}
+.web-capture-stage { position: relative; isolation: isolate; overflow: hidden; background: #fff; }
+.web-capture-layer { position: absolute; }
+.web-capture-layer[data-text='true'] { white-space: pre-wrap; overflow: hidden; overflow-wrap: anywhere; }
+#figma-web-capture-warnings { padding-inline-start: 18px; margin: 9px 0 0; line-height: 1.55; overflow-wrap: anywhere; }
+.web-capture-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+
 @media (max-width: 560px) {
   .design-shell { grid-template-columns: 52px minmax(0, 1fr); }
   .design-rail { padding-inline: 4px; }
   footer { flex-wrap: wrap; }
   footer > div { flex-basis: 100%; }
+  .web-capture-form { grid-template-columns: minmax(0, 1fr) auto; }
+  .web-capture-form label:first-child { grid-column: 1 / -1; }
 }

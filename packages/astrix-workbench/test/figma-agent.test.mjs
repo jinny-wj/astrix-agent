@@ -7,6 +7,7 @@ import path from 'node:path';
 import {createFigmaBridge} from '../../../网页端/workbench/server/figma-bridge.mjs';
 import {createFigmaWorkspace} from '../../../网页端/workbench/server/figma-workspace.mjs';
 import {createFigmaAgentScope,createFigmaMcpGateway} from '../../../网页端/workbench/server/figma-agent.mjs';
+import {createFigmaWebCapture} from '../../../网页端/workbench/server/figma-web-capture.mjs';
 import {createPluginHarness,createPluginUiHarness} from '../../../网页端/workbench/figma-plugin-bridge/test-harness.mjs';
 import {createChatService} from '../../../网页端/workbench/server/chat.mjs';
 import {createWorkflowService} from '../../../网页端/workbench/server/workflow.mjs';
@@ -92,6 +93,99 @@ test('creation locators come from the Bridge receipt and navigation selects the 
   assert.equal(locating.ok,true);
   assert.equal(locating.result.data.content.selectedNodeId,nodes[1].id);
   assert.equal(f.plugin.page.selection[0].id,nodes[1].id);
+});
+
+const publicWebsite={url:'https://example.com/',title:'Example Domain',width:1024,height:448,fill:'#f0f0f2',warnings:[],nodes:[{
+  type:'FRAME',name:'Content',x:212,y:80,width:600,height:272,fill:'#ffffff',cornerRadius:8,children:[
+    {type:'TEXT',name:'Heading',text:'Example Domain',x:32,y:24,width:520,height:40,fontSize:32,fontWeight:'bold',fill:'#212121'},
+    {type:'RECTANGLE',name:'Rule',x:32,y:90,width:540,height:2,fill:'#dddddd'},
+  ],
+}]};
+
+test('the verified web preview imports an editable hierarchy through the real Bridge plugin once',async t=>{
+  const f=await fixture(t,{initialSelection:'frame'});
+  const capture=createFigmaWebCapture({workspaceService:f.workspaceService,bridge:f.bridge});
+  const target={...f.context,source:'bridge'};
+  const plan=await capture.preview('1',{capture:publicWebsite,target});
+  assert.equal(plan.totalLayers,4);
+  assert.equal(plan.nodes[0].children[0].text,'Example Domain');
+  assert.equal(f.plugin.undos,0);
+  await assert.rejects(capture.importPreview('2',{previewId:plan.id}),/不属于当前项目/);
+  const writing=capture.importPreview('1',{previewId:plan.id});
+  await assert.rejects(capture.importPreview('1',{previewId:plan.id}),/已提交/);
+  const receipt=await writing;
+  assert.equal(receipt.acknowledged,true);
+  assert.equal(receipt.fileKey,target.fileKey);
+  assert.equal(receipt.pageId,target.pageId);
+  const root=f.plugin.nodes.get(receipt.rootId);
+  assert.equal(root.type,'FRAME');
+  assert.equal(root.parent,f.plugin.page);
+  assert.equal(root.children[0].parent,root);
+  const [heading,rule]=root.children[0].children;
+  assert.equal(heading.type,'TEXT');
+  assert.equal(heading.characters,'Example Domain');
+  assert.equal(heading.x,32);
+  assert.equal(rule.type,'RECTANGLE');
+  assert.deepEqual(receipt.nodes.map(node=>node.id),[root.id,root.children[0].id,heading.id,rule.id]);
+  assert.deepEqual(await capture.importPreview('1',{previewId:plan.id}),receipt);
+  assert.equal(f.plugin.undos,1);
+  assert.equal(f.plugin.text.characters,'Initial');
+  await f.workspaceService.set(1,{url:'https://www.figma.com/design/OtherFile_456'});
+  await assert.rejects(capture.importPreview('1',{previewId:plan.id}),/原导入回执属于另一个稿件/);
+});
+
+test('invalid capture geometry and changed selection prevent any Bridge write',async t=>{
+  const f=await fixture(t,{initialSelection:'frame'});
+  const capture=createFigmaWebCapture({workspaceService:f.workspaceService,bridge:f.bridge});
+  const target={...f.context,source:'bridge'};
+  const invalid=structuredClone(publicWebsite);
+  invalid.nodes[0].children[0].x=Infinity;
+  await assert.rejects(capture.preview('1',{capture:invalid,target}),/尺寸或位置无效/);
+  const plan=await capture.preview('1',{capture:publicWebsite,target});
+  f.plugin.page.selection=[f.plugin.text];
+  f.plugin.publish();
+  await until(async()=> (await f.bridge.getContext(f.context)).nodes[0]?.id===f.plugin.text.id);
+  await assert.rejects(capture.importPreview('1',{previewId:plan.id}),/选区已变化/);
+  await assert.rejects(capture.importPreview('1',{previewId:plan.id}),/已提交/);
+  assert.equal(f.plugin.undos,0);
+});
+
+test('the native web import uses the verified page and accepts only a complete same-file receipt',async()=>{
+  const target={source:'native-link',projectId:1,fileKey:'VerifiedDraft',targetKind:'selection',targetNodeIds:['1:4'],pageId:'0:1',
+    url:'https://www.figma.com/design/VerifiedDraft/Test?node-id=1-4'};
+  let livePage=target.pageId;
+  let deliveries=0;
+  let lastNodes;
+  const capture=createFigmaWebCapture({workspaceService:{get:async()=>target},nativeAgent:{
+    async inspect(projectId,nodeId){
+      assert.equal(projectId,'1');
+      assert.equal(nodeId,'1:4');
+      return {...target,pageId:livePage};
+    },
+    async createScope({context,allowWrite}){
+      assert.deepEqual(context,target);
+      assert.equal(allowWrite,true);
+      return {context,async call(tool,args){
+        deliveries++;
+        assert.equal(tool,'figma_create_layout');
+        assert.equal(args.destination,'page');
+        lastNodes=args.nodes;
+        return {acknowledged:true,fileKey:target.fileKey,data:{nodes:args.nodes.map(({type,name},i)=>({type,name,id:'42:'+i}))}};
+      }};
+    },
+  }});
+  const stale=await capture.preview('1',{capture:publicWebsite,target});
+  livePage='0:2';
+  await assert.rejects(capture.importPreview('1',{previewId:stale.id}),/页面或选区已变更/);
+  assert.equal(deliveries,0);
+  livePage='0:1';
+  const ready=await capture.preview('1',{capture:publicWebsite,target});
+  const receipt=await capture.importPreview('1',{previewId:ready.id});
+  assert.deepEqual([receipt.fileKey,receipt.pageId,receipt.source,receipt.rootId],['VerifiedDraft','0:1','native-link','42:0']);
+  assert.equal(lastNodes[0].x,undefined);
+  assert.deepEqual(lastNodes[2],{type:'TEXT',name:'Heading',x:32,y:24,width:520,height:40,fill:'#212121',
+    text:'Example Domain',fontSize:32,parentIndex:1,fontStyle:'Bold'});
+  assert.equal(deliveries,1);
 });
 
 test('a write approval cannot retarget a layer after the live selection changes',async t=>{

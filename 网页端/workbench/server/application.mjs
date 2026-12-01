@@ -18,6 +18,8 @@ import {createFigmaWorkspace} from './figma-workspace.mjs';
 import {createFigmaNativeAgent} from './figma-native-agent.mjs';
 import {createFigmaAuthorship} from './figma-authorship.mjs';
 import {createFigmaMotion} from './figma-motion.mjs';
+import {createFigmaWebCapture} from './figma-web-capture.mjs';
+import {fetchCaptureDocument,fetchCaptureStylesheets} from './public-web-capture.mjs';
 import {createFigmaCodexMcp} from './figma-codex-mcp.mjs';
 import {createFigmaCatalogOpen,figmaCatalogLaunchURL} from './figma-catalog-open.mjs';
 import {createCanvasCollaboration} from './canvas-collaboration.mjs';
@@ -59,6 +61,7 @@ figmaWorkspace=createFigmaWorkspace({api,canvas,bridge:figmaBridge,port,dataDir}
 const figmaMcp=surface==='desktop'?(options.figmaCodexMcp||createFigmaCodexMcp()):null;
 if(figmaMcp)nativeFigmaAgent=createFigmaNativeAgent({workspaceService:figmaWorkspace,mcp:figmaMcp});
 const figmaMotion=figmaMcp&&createFigmaMotion({workspaceService:figmaWorkspace,mcp:figmaMcp,dataDir});
+const figmaWebCapture=createFigmaWebCapture({workspaceService:figmaWorkspace,bridge:figmaBridge,nativeAgent:nativeFigmaAgent});
 let resolveFigmaCatalogFile=options.resolveFigmaCatalogFile;
 const figmaCatalogOpen=createFigmaCatalogOpen({api,workspace:figmaWorkspace,resolveFile:(request,response,url)=>{
   if(typeof resolveFigmaCatalogFile!=='function')throw Object.assign(new Error('Figma 文件连接尚未就绪，请刷新后重试'),{status:503});
@@ -183,6 +186,26 @@ async function handle(req,res) {
       if(url.searchParams.size!==2||url.searchParams.getAll('projectId').length!==1||url.searchParams.getAll('fileKey').length!==1)
         return json(res,{error:'请指定当前 Astrix 项目和 Figma 文件'},400);
       return json(res,await figmaAuthorship.list(url.searchParams.get('projectId'),url.searchParams.get('fileKey'),figmaWorkspace.get));
+    }
+    const captureRoute=/^\/__local\/figma\/web-capture\/(document|stylesheets|preview|import)$/.exec(url.pathname)?.[1];
+    if(captureRoute){
+      if(surface!=='desktop'||req.headers['sec-fetch-site']==='cross-site')return json(res,{error:'请在 Astrix 客户端操作网页捕获'},403);
+      if(req.method!=='POST')return json(res,{error:'Method not allowed'},405);
+      if(!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type']||''))return json(res,{error:'网页捕获需要 JSON 请求'},415);
+      const controller=new AbortController();
+      const onClose=()=>{if(!res.writableEnded)controller.abort();};
+      res.once('close',onClose);
+      try{
+        let result;
+        if(captureRoute==='document')result=await fetchCaptureDocument(body?.url,{signal:controller.signal});
+        else if(captureRoute==='stylesheets')result=await fetchCaptureStylesheets(body?.url,body?.urls,{signal:controller.signal});
+        else{
+          const projectId=url.searchParams.get('projectId');
+          if(url.searchParams.size!==1||!projectId)return json(res,{error:'请先选择要导入的项目'},400);
+          result=await figmaWebCapture[captureRoute==='preview'?'preview':'importPreview'](projectId,body,controller.signal);
+        }
+        if(!res.destroyed)return json(res,result);
+      }finally{res.removeListener('close',onClose);}
     }
     if(url.pathname==='/__local/figma/motion'){
       if(!figmaMotion)return json(res,{error:'请在 Astrix 客户端操作 Figma 动效。'},403);

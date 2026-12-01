@@ -22,6 +22,10 @@ contextBridge.exposeInMainWorld('m0LocalDesktop', Object.freeze({
   getInfo: () => windowCall('getInfo'),
   getBaseURL: () => windowCall('getBaseURL'),
   getServiceStatus: () => windowCall('getServiceStatus'),
+  webCapture: Object.freeze({
+    measure: value => ipcRenderer.invoke('m0-local:web-capture', 'measure', value),
+    cancel: id => ipcRenderer.invoke('m0-local:web-capture', 'cancel', id),
+  }),
   onServiceStatus: callback => {
     if(typeof callback!=='function')return()=>{};
     const listener=(_event,status)=>callback(status);

@@ -521,6 +521,15 @@
       finally{pending=false;activeRequest=null;schedule();}
     }
     if(native){void native.available().then(value=>{available=value===true;for(const frame of frames())send(frame,'capabilities',{nativeAvailable:available});schedule();}).catch(()=>{});native.onStatus?.(status=>{for(const frame of frames()){const record=records.get(frame);if(record&&String(status.projectId??'')===String(record.projectId??'')){if(record.workspaceOpenId||pending&&activeRequest?.frame===frame&&activeRequest.version!==record.version)continue;if(!pending&&status.fileKey&&!status.loading&&!status.error&&status.url){record.url=status.url;record.shownURL=status.url;}send(frame,'host-status',status);}}});}
+    if(window.m0LocalDesktop?.webCapture)document.addEventListener('click',event=>{
+      const button=event.target.closest?.('.figma-web-capture-btn,button[aria-label="网页捕获"]');
+      if(!button)return;
+      const frame=visibleFigmaFrame();
+      if(!frame)return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      send(frame,'open-web-capture',{});
+    },true);
     addEventListener('message',async event=>{
       if(event.origin!==localOrigin||event.data?.source!=='m0-local-figma')return;
       const frame=frames().find(frame=>frame.contentWindow===event.source);if(!frame)return;

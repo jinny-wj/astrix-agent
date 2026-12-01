@@ -7,6 +7,7 @@ const {app}=require('electron');
 const fs=require('node:fs/promises'),path=require('node:path');
 const root=path.resolve(__dirname,'..'),port=4361,origin='http://127.0.0.1:'+port;
 const checkDesignPanelsOnly=process.argv.includes('--design-panels');
+const checkPublicWebCapture=process.argv.includes('--web-capture');
 process.env.M0_LOCAL_PROFILE='real-figma-integration';process.env.M0_LOCAL_PORT=String(port);
 process.env.M0_LOCAL_DATA_DIR=path.join(root,'.local-data/real-figma-integration');process.env.M0_LOCAL_WORKSPACE=path.join(process.env.M0_LOCAL_DATA_DIR,'workspace');delete process.env.M0_LOCAL_URL;
 const report={mode:'real-website-desktop-and-plugin-api-fixture',assertions:{},steps:[]};let win,finishing=false,pump,ui,plugin;
@@ -55,6 +56,52 @@ async function checkDesignPanelSwitch(host,remote){
 function selectFixtureLayers(nodes) {
   plugin.page.selection = nodes;
   plugin.figma.ui.postMessage({type:'selection-snapshot', snapshot:plugin.snapshot()});
+}
+
+async function checkEditableWebCapture() {
+  const startChildCount=plugin.page.children.length;
+  const toolbarOpened=await main(`(() => {
+    const button=document.querySelector('.figma-web-capture-btn,button[aria-label="网页捕获"]');
+    if(!button?.offsetWidth)return false;
+    button.click();
+    return true;
+  })()`);
+  if(!toolbarOpened)await frame("document.getElementById('open-web-capture').click()");
+  await until(()=>frame("document.getElementById('figma-web-capture-dialog').open"),'The design workbench opens the editable web capture dialog');
+  await frame(`(() => {
+    const url=document.getElementById('figma-web-capture-url');
+    url.value='https://example.com/';
+    url.dispatchEvent(new Event('input',{bubbles:true}));
+    document.getElementById('figma-web-capture-form').requestSubmit();
+  })()`);
+  const ready=await until(async()=>{
+    const status=await frame(`(() => ({
+      enabled:!document.getElementById('figma-web-capture-import').disabled,
+      feedback:document.getElementById('figma-web-capture-feedback').textContent,
+      texts:[...document.querySelectorAll('#figma-web-capture-viewport [data-text]')].map(element=>element.textContent),
+      title:document.getElementById('figma-web-capture-page-title').textContent,
+    }))()`);
+    return status.enabled?status:null;
+  },'Public test page preview is ready for an explicit import',35000).catch(async error=>{
+    throw Error(error.message+' '+await frame("document.getElementById('figma-web-capture-feedback').textContent"));
+  });
+  report.assertions.publicCapturePreviewWithoutWrite=ready.texts.some(text=>text.includes('documentation'))&&
+    ready.title==='Example Domain'&&plugin.page.children.length===startChildCount;
+  await frame("document.getElementById('figma-web-capture-import').click()");
+  await until(()=>frame("!document.getElementById('figma-web-capture-locate').hidden"),'Web capture obtains a confirmed layout receipt',15000).catch(async error=>{
+    throw Error(error.message+' '+await frame("document.getElementById('figma-web-capture-feedback').textContent"));
+  });
+  const root=plugin.page.children.find(node=>node.name==='网页 · Example Domain');
+  const children=root?[...root.children]:[];
+  const imported=[];
+  while(children.length){const node=children.shift();imported.push(node);children.push(...(node.children||[]));}
+  report.assertions.publicCaptureRealEditableLayers=root?.type==='FRAME'&&root.parent===plugin.page&&
+    imported.some(node=>node.type==='TEXT'&&node.characters.includes('documentation')&&ready.texts.includes(node.characters))&&
+    plugin.page.children.length===startChildCount+1;
+  await frame("document.getElementById('figma-web-capture-locate').click()");
+  await until(()=>plugin.page.selection[0]?.id===root?.id,'Correct imported Figma frame is selected');
+  report.assertions.publicCaptureLocateMatchesReceipt=Boolean(root)&&plugin.page.selection[0].id===root.id;
+  console.log('Step: public page capture imported '+imported.length+' editable child layers through the paired fixture');
 }
 async function checkChatSelection() {
   const chips = () => main(`[...document.querySelectorAll('.astrix-figma-chip')].map(chip => chip.textContent)`);
@@ -418,9 +465,11 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   const prefs=remote.getLastWebPreferences();report.assertions.remoteIsolated=prefs.nodeIntegration===false&&prefs.contextIsolation===true&&prefs.sandbox===true&&!prefs.preload;
   report.assertions.noBridgeInRemote=await remote.executeJavaScript(`typeof window.m0LocalDesktop==='undefined'&&typeof require==='undefined'`);
   report.assertions.nativeBounds=host.visible&&host.status().bounds.width>200&&host.status().bounds.height>200;
-  await fs.mkdir(path.join(root,'diagnostics'),{recursive:true});
-  await fs.writeFile(path.join(root,'diagnostics/real-figma-login-native.png'),(await remote.capturePage()).toPNG());
-  await screenshot('real-figma-official-site');
+  if(!checkPublicWebCapture){
+    await fs.mkdir(path.join(root,'diagnostics'),{recursive:true});
+    await fs.writeFile(path.join(root,'diagnostics/real-figma-login-native.png'),(await remote.capturePage()).toPNG());
+    await screenshot('real-figma-official-site');
+  }
   await frame(`document.getElementById('connect-bridge').click()`);
   await until(()=>frame(`document.getElementById('pair-dialog').open`),'Bridge pairing dialog');report.assertions.modalHidesRemote=host.visible===false;
   await frame(`document.getElementById('create-pair').click()`);const code=await until(()=>frame(`/^[A-F0-9]{12}$/.test(document.getElementById('pair-code').textContent)?document.getElementById('pair-code').textContent:null`),'Pairing code');
@@ -445,6 +494,11 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   report.assertions.realSelectionContext=await main(`window.__M0_FIGMA_CONTEXT__?.fileKey===${JSON.stringify(plugin.figma.fileKey)}&&window.__M0_FIGMA_CONTEXT__.targetNodeIds.includes('1:1')`);
   await checkChatSelection();
   await checkDesignPanelSwitch(host,remote);
+  if(checkPublicWebCapture){
+    await checkEditableWebCapture();
+    if(!Object.values(report.assertions).every(Boolean))throw Error('A public page capture assertion failed');
+    return await finish(true);
+  }
   if(checkDesignPanelsOnly){
     await checkChatWrite(session.sessionId);
     await checkAssetAndPrototype();

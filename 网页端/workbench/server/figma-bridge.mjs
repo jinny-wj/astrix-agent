@@ -365,6 +365,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
         if(session.selection.nodes.length!==1||parent?.id!==parentId||parent.type!=='FRAME')throw fail('请只选中要放入内容的画框',409);
         command.parentId=parentId;
       }
+      if(input.placement==='after-content'&&!command.parentId)command.placement=input.placement;
       command.nodes=normalizeLayoutNodes(input.nodes);
     }
     if(type==='create-frame'||type==='create-text'){
