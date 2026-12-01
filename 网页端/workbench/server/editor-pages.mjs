@@ -24,8 +24,149 @@ document.getElementById('export').onclick=async()=>{try{const data=await request
 document.getElementById('up').onclick=()=>load(directory.split('/').slice(0,-1).join('/')||'.').catch(fail);sync().catch(fail);setInterval(()=>{if(!dirty)sync().catch(()=>{})},1500);
 </script></html>`;}
 
-export function projectsPage(){return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Astrix 项目与会话</title><style>${css}main{max-width:900px}.project{border-top:1px solid #e5e7ed;padding:18px 0}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{padding:7px 12px}.session{display:flex;align-items:center;gap:10px;margin:10px 0;padding:10px;background:#f7f8fc;border-radius:8px}.session span{flex:1}</style>${header}<main><h1>项目与会话</h1><p>项目删除仅移除本地记录和聊天历史，项目文件会保留。</p><div id="status" role="status"></div><div id="projects"></div></main><script>
+export function projectsPage(){return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Astrix 项目与会话</title><style>${css}
+main{max-width:900px}.recent-controls{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.recent-controls input{width:min(100%,320px)}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{padding:7px 12px}
+.recent-controls button[aria-pressed=true]{background:#7863df;color:white}.day{padding-top:20px}.day h2{font-size:14px;color:#69707d;margin:0 0 8px}
+.project{border-top:1px solid #e5e7ed;padding:16px 0}.project h3{font-size:17px;margin:0}.project p{margin:5px 0 10px}
+.session{display:flex;align-items:center;gap:10px;margin-top:10px;padding:10px;background:#f7f8fc;border-radius:8px;flex-wrap:wrap}
+.session-label{flex:1;min-width:min(100%,180px);overflow-wrap:anywhere}.session-label small{display:block;color:#69707d;margin-top:4px}
+button:disabled{opacity:.55;cursor:wait}@media(max-width:700px){main{margin:12px}header{gap:12px;flex-wrap:wrap;height:auto;min-height:60px;padding:12px}}
+</style>${header}<main><h1>项目与会话</h1><div class="recent-controls">
+<div class="actions" role="group" aria-label="记录类型"><button type="button" class="secondary" data-recent-filter="projects" aria-pressed="true">所有项目</button><button type="button" class="secondary" data-recent-filter="design" aria-pressed="false">设计项目</button><button type="button" class="secondary" data-recent-filter="conversations" aria-pressed="false">对话记录</button></div>
+<input id="recent-search" type="search" aria-label="搜索项目或对话" placeholder="搜索项目或对话">
+</div><div id="status" role="status">正在读取记录…</div><div id="projects"></div></main><script>
 ${sharedScript}
-function button(label,fn){const b=document.createElement('button');b.className='secondary';b.textContent=label;b.onclick=()=>Promise.resolve().then(fn).catch(fail);return b}
-async function load(){const list=await request('/devops-api/project/v2/list'),container=document.getElementById('projects');container.replaceChildren();if(!list.length){container.textContent='还没有本地项目，回到工作台创建一个项目。';return}for(const project of list){const div=document.createElement('section');div.className='project';const title=document.createElement('h2');title.textContent=project.projectName;const path=document.createElement('p');path.className='crumb';path.textContent=project.projectPath;const actions=document.createElement('div');actions.className='actions';actions.append(button('打开项目',async()=>{await request('/devops-api/project/v2/info?projectId='+project.id);location.href='/aicode-v2?id='+project.id+'&mode='+project.mode}),button('重命名项目',async()=>{const name=prompt('项目名称',project.projectName);if(name===null)return;await request('/devops-api/project/v2/update?projectId='+project.id,'POST',{projectName:name});await load();status.textContent='项目已重命名'}),button('删除项目记录',async()=>{if(!confirm('删除项目记录与聊天历史？项目文件将保留。'))return;await request('/devops-api/project/v2/delete?projectId='+project.id,'DELETE');await load();status.textContent='项目记录已删除，文件已保留'}));div.append(title,path,actions);const sessions=await request('/devops-api/session/list?projectId='+project.id);for(const session of sessions){const row=document.createElement('div');row.className='session';const label=document.createElement('span');label.textContent=session.title||'未命名会话';row.append(label,button('打开',()=>location.href='/aicode-v2?id='+project.id+'&sessionId='+encodeURIComponent(session.id)+'&mode='+project.mode),button('重命名',async()=>{const title=prompt('会话名称',session.title||'');if(title===null)return;await request('/devops-api/session/v2/update?sessionId='+encodeURIComponent(session.id),'POST',{title});await load();status.textContent='会话已重命名'}),button('删除',async()=>{if(!confirm('删除这段会话及聊天历史？'))return;await request('/devops-api/session/v2/delete?sessionId='+encodeURIComponent(session.id),'DELETE');await load();status.textContent='会话已删除'}));div.append(row)}container.append(div)}}load().catch(fail);
+const container=document.getElementById('projects');
+const search=document.getElementById('recent-search');
+const filters=document.querySelectorAll('[data-recent-filter]');
+const dayFormat=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'long',day:'numeric'});
+let records=[],filter='projects',loadVersion=0;
+
+function make(tag,text,className){
+  const element=document.createElement(tag);
+  if(text)element.textContent=text;
+  if(className)element.className=className;
+  return element;
+}
+function button(label,action){
+  const element=make('button',label,'secondary');
+  element.type='button';
+  element.onclick=async()=>{
+    element.disabled=true;
+    try{await action();}catch(error){fail(error);}finally{element.disabled=false;}
+  };
+  return element;
+}
+function timestamp(record){
+  for(const value of [record.latestUpdateAt,record.updatedAt,record.time?.updated,record.createdAt,record.time?.created]){
+    const time=typeof value==='number'?value:typeof value==='string'?Date.parse(value):NaN;
+    if(time>0&&Number.isFinite(new Date(time).getTime()))return time;
+  }
+  return 0;
+}
+function openWorkbench(project,session){
+  const query=new URLSearchParams({id:project.id});
+  if(session)query.set('sessionId',session.id);
+  query.set('mode',project.mode||'spark');
+  location.href='/aicode-v2?'+query;
+}
+function sessionRow(project,session,showProject){
+  const row=make('div','','session');
+  const label=make('div',session.title||'未命名会话','session-label');
+  if(showProject)label.append(make('small',project.projectName));
+  const id=encodeURIComponent(session.id);
+  row.append(label,button('打开',()=>openWorkbench(project,session)),button('重命名',async()=>{
+    const title=prompt('会话名称',session.title||'');
+    if(title===null)return;
+    await request('/devops-api/session/v2/update?sessionId='+id,'POST',{title});
+    await load();
+    status.textContent='会话已重命名';
+  }),button('删除',async()=>{
+    if(!confirm('删除这段会话及聊天历史？'))return;
+    await request('/devops-api/session/v2/delete?sessionId='+id,'DELETE');
+    await load();
+    status.textContent='会话已删除';
+  }));
+  return row;
+}
+function projectRow(project,sessions){
+  const row=make('section','','project');
+  const actions=make('div','','actions');
+  const id=encodeURIComponent(project.id);
+  actions.append(button('打开项目',async()=>{
+    await request('/devops-api/project/v2/info?projectId='+id);
+    openWorkbench(project);
+  }),button('重命名项目',async()=>{
+    const name=prompt('项目名称',project.projectName);
+    if(name===null)return;
+    await request('/devops-api/project/v2/update?projectId='+id,'POST',{projectName:name});
+    await load();
+    status.textContent='项目已重命名';
+  }),button('删除项目记录',async()=>{
+    if(!confirm('删除项目记录与聊天历史？项目文件将保留。'))return;
+    await request('/devops-api/project/v2/delete?projectId='+id,'DELETE');
+    await load();
+    status.textContent='项目记录已删除，文件已保留';
+  }));
+  row.append(make('h3',project.projectName),make('p',project.projectPath,'crumb'),actions);
+  for(const session of sessions)row.append(sessionRow(project,session,false));
+  return row;
+}
+
+function render(){
+  const query=search.value.trim().toLowerCase();
+  const items=[];
+  for(const {project,sessions} of records){
+    const matchesProject=project.projectName.toLowerCase().includes(query);
+    if(filter==='conversations'){
+      for(const session of sessions){
+        if(matchesProject||(session.title||'未命名会话').toLowerCase().includes(query)){
+          items.push({project,session,time:timestamp(session)});
+        }
+      }
+    }else if(filter==='design'){
+      if(project.mode!=='code'&&matchesProject)items.push({project,sessions:[],time:timestamp(project)});
+    }else{
+      const matches=matchesProject?sessions:sessions.filter(session=>(session.title||'未命名会话').toLowerCase().includes(query));
+      if(matchesProject||matches.length)items.push({project,sessions:matches,time:timestamp(project)});
+    }
+  }
+  container.replaceChildren();
+  if(!items.length){
+    container.textContent=query?'没有匹配的记录。':filter==='conversations'?'还没有对话记录。':filter==='design'?'还没有设计项目。':'还没有本地项目，回到工作台创建一个项目。';
+    return;
+  }
+  let currentDay,group;
+  for(const item of items.sort((a,b)=>b.time-a.time)){
+    const day=item.time?dayFormat.format(item.time):'日期未知';
+    if(day!==currentDay){
+      currentDay=day;
+      group=make('section','','day');
+      group.append(make('h2',day));
+      container.append(group);
+    }
+    group.append(item.session?sessionRow(item.project,item.session,true):projectRow(item.project,item.sessions));
+  }
+}
+async function load(){
+  const version=++loadVersion;
+  const [projects,sessions]=await Promise.all([request('/devops-api/project/v2/list'),request('/devops-api/session/list')]);
+  if(version!==loadVersion)return;
+  const grouped=new Map(projects.map(project=>[String(project.id),{project,sessions:[]}]));
+  for(const session of sessions)grouped.get(String(session.projectId))?.sessions.push(session);
+  records=[...grouped.values()];
+  for(const record of records)record.sessions.sort((a,b)=>timestamp(b)-timestamp(a));
+  status.textContent='';
+  render();
+}
+search.oninput=render;
+for(const option of filters){
+  option.onclick=()=>{
+    filter=option.dataset.recentFilter;
+    for(const item of filters)item.setAttribute('aria-pressed',String(item===option));
+    render();
+  };
+}
+load().catch(fail);
 </script></html>`;}
