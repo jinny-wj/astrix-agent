@@ -211,7 +211,61 @@ test('read-only verified Figma pages support heatmap reads, with no spots for un
   await empty;
   assert.equal(f.stage(),undefined);
   assert.equal(f.list().length,0);
-  assert.match(f.get('figma-heatmap-feedback').textContent,/暂无带可核实坐标的已确认写入/);
+  assert.match(f.get('figma-heatmap-feedback').textContent,/暂无带可核实坐标的记录/);
+  const filter=f.get('figma-heatmap-filter');
+  filter.value='activity';filter.onchange();
+  assert.match(f.get('figma-heatmap-feedback').textContent,/当前连接未提供编辑器活动/);
+});
+
+test('confirmed manual operations and unknown editor activity have separate labels and native filters',async()=>{
+  const f=fixture({canvas:true}),opening=f.open();
+  await tick();
+  const manual={...mixed,operation:'manual',actions:['edit','manual']};
+  const observed={...line,operation:'activity',actions:['activity']};
+  f.reads[0].reply(payload({nodes:[first,manual,observed],activityAvailable:true}));
+  await opening;
+  const filter=f.get('figma-heatmap-filter');
+  const rowsByAction=()=>f.list().map(row=>row.dataset.action);
+  assert.deepEqual(rowsByAction(),['create','manual','activity']);
+  assert.match(f.list()[1].children[0].getAttribute('aria-label'),/AI 编辑、手动操作/);
+  const activityLabel=f.list()[2].children[0].getAttribute('aria-label');
+  assert.match(activityLabel,/编辑器活动（来源未知）/);
+  assert.doesNotMatch(activityLabel,/已确认|手动操作|AI/);
+
+  filter.value='edit';filter.onchange();
+  assert.deepEqual(rowsByAction(),['edit']);
+  filter.value='activity';filter.onchange();
+  assert.deepEqual(rowsByAction(),['activity']);
+  assert.match(f.get('figma-heatmap-feedback').textContent,/插件运行期间观察到的本页变化，来源未知/);
+  filter.value='manual';filter.onchange();
+  assert.deepEqual(rowsByAction(),['manual']);
+
+  const activate=f.get('figma-heatmap-show-on-canvas').onclick();
+  assert.equal(f.overlayRequests[0].value.filter,'manual');
+  f.overlayRequests[0].reply({active:true,pending:false});
+  await activate;
+  const canvasFilter=f.get('figma-canvas-heatmap-filter');
+  canvasFilter.value='activity';
+  const switching=canvasFilter.onchange();
+  assert.equal(f.overlayRequests[1].value.filter,'activity');
+  f.overlayRequests[1].reply({active:true,pending:false});
+  await switching;
+  assert.equal(f.get('figma-canvas-heatmap').hidden,false);
+  assert.equal(f.reads.length,1);
+  assert.equal(f.commands.length,0);
+});
+
+test('accepts the combined bounds and count for 180 recorded and observed layers',async()=>{
+  const f=fixture(),opening=f.open();
+  await tick();
+  const nodes=Array.from({length:180},(_,index)=>({...(index<120?first:line),id:`4:${index+1}`,
+    ...(index>=120&&{operation:'activity',actions:['activity']})}));
+  f.reads[0].reply(payload({nodes,activityAvailable:true}));
+  await opening;
+  assert.equal(f.list().length,180);
+  const filter=f.get('figma-heatmap-filter');
+  filter.value='activity';filter.onchange();
+  assert.equal(f.list().length,60);
 });
 
 test('confirmed Bridge heatmap resumes the canvas, uses scope-bound status and lets the banner filter and clear',async()=>{

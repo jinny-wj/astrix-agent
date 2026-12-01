@@ -28,7 +28,7 @@ function fixture({beforeLoad,beforePaint}={}){
       contents.setWindowOpenHandler=callback=>contents.openWindow=callback;
       contents.executeJavaScriptInIsolatedWorld=async(worldId,[script],userGesture)=>{
         const draws=[],canvas={width:0,height:0,getContext:()=>context};
-        const methods=['resetTransform','clearRect','scale','save','beginPath','rect','clip','fillRect','moveTo','lineTo','stroke','restore'];
+        const methods=['resetTransform','clearRect','scale','save','beginPath','rect','clip','fillRect','setLineDash','moveTo','lineTo','stroke','restore'];
         const context=Object.fromEntries(methods.map(name=>[name,(...args)=>draws.push({name,args})]));
         this.paint.push({script:script.code,worldId,userGesture,draws,canvas});
         await beforePaint?.();
@@ -63,6 +63,14 @@ test('uses the paired window/canvas anchor, both zoom factors, and clips against
   assert.equal(markers[2].color.stroke,'#6857ab');
 });
 
+test('styles manual receipts and editor observations distinctly in the native overlay',()=>{
+  const input=sample();
+  input.nodes=[node(40,30,12,8,'manual',['manual','create']),node(55,35,12,8,'activity')];
+  assert.deepEqual(projectFigmaHeatmap({...input,filter:'manual'}).markers.map(item=>item.color.stroke),['#21765f']);
+  assert.deepEqual(projectFigmaHeatmap({...input,filter:'activity'}).markers.map(item=>item.color.dash),[[4,3]]);
+  assert.deepEqual(projectFigmaHeatmap({...input,filter:'create'}).markers.map(item=>item.color.stroke),['#1b67c6']);
+});
+
 test('filters confirmed actions, keeps subpixel clipping, and rejects invalid geometry',()=>{
   const input=sample();
   input.viewport.windowSpace.x+=0.2;
@@ -74,7 +82,7 @@ test('filters confirmed actions, keeps subpixel clipping, and rejects invalid ge
   assert.equal(projected.markers.length,1);
   assert.equal(projected.markers[0].color.stroke,'#1b67c6');
   assert.equal(projectFigmaHeatmap({...input,viewZoomFactor:Infinity}),null);
-  assert.equal(projectFigmaHeatmap({...input,nodes:new Array(121)}),null);
+  assert.equal(projectFigmaHeatmap({...input,nodes:new Array(181)}),null);
   assert.equal(projectFigmaHeatmap(null),null);
   assert.deepEqual(projectFigmaHeatmap({...input,nodes:[node(-4000,-4000,5,5)]}).markers,[]);
 });

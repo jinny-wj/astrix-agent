@@ -12,11 +12,12 @@
   </nav>
   <section id="design-layers-panel" class="design-pane" aria-label="Figma 图层和画布">
 <header><form id="open-form"><span class="brand">Figma</span><input id="file-url" type="url" aria-label="Figma 文件链接" placeholder="粘贴 Figma 文件链接，或打开 Figma 最近文件" autocomplete="off"><button class="primary" id="open-file">打开</button></form><button id="open-external">在 Figma 打开 ↗</button><button id="login-figma-web" hidden>连接 Figma</button><button id="connect-oauth" disabled>连接 Figma 账号</button><button id="verify-oauth" hidden>验证设计稿</button><button id="connect-bridge" title="在当前设计稿中运行 Astrix Bridge 插件并配对">连接写入插件</button></header>
-<div class="statusbar"><span id="host-status" role="status">正在检测桌面宿主…</span><span id="oauth-status" role="status" title="文件读取授权用于列出和验证 Figma 文件。画布登录和聊天写入有各自的连接状态。">正在检查文件读取授权…</span><span id="bridge-status" title="写入插件连接到当前稿件后，Astrix 才能读取选区并写入图层。">正在检查写入插件…</span><span id="ai-status" title="允许右侧聊天修改图层。使用时还需为当前稿件连接写入插件。">正在检查聊天写入权限…</span><button id="open-web-capture" type="button" hidden disabled>网页捕获</button><button id="open-figma-authorship" type="button" disabled>AI 写入记录</button><button id="open-figma-heatmap" type="button" disabled>AI 热区</button><button id="plugin-folder">插件目录</button></div>
+<div class="statusbar"><span id="host-status" role="status">正在检测桌面宿主…</span><span id="oauth-status" role="status" title="文件读取授权用于列出和验证 Figma 文件。画布登录和聊天写入有各自的连接状态。">正在检查文件读取授权…</span><span id="bridge-status" title="写入插件连接到当前稿件后，Astrix 才能读取选区并写入图层。">正在检查写入插件…</span><span id="ai-status" title="允许右侧聊天修改图层。使用时还需为当前稿件连接写入插件。">正在检查聊天写入权限…</span><button id="open-web-capture" type="button" hidden disabled>网页捕获</button><button id="open-figma-authorship" type="button" disabled>AI 写入记录</button><button id="open-figma-heatmap" type="button" disabled>图层热区</button><button id="plugin-folder">插件目录</button></div>
 <div id="figma-canvas-heatmap" class="canvas-heatmap" hidden>
-  <div><strong>画布 AI 热区</strong><span id="figma-canvas-heatmap-status" role="status"></span></div>
+  <div><strong>画布热区</strong><span id="figma-canvas-heatmap-status" role="status"></span></div>
   <select id="figma-canvas-heatmap-filter" aria-label="画布热区筛选">
-    <option value="all">全部已确认</option><option value="create">创建</option><option value="edit">编辑</option>
+    <option value="all">全部热区</option><option value="create">AI 创建</option><option value="edit">AI 编辑</option>
+    <option value="manual">手动操作</option><option value="activity">编辑器活动</option>
   </select>
   <button id="figma-canvas-heatmap-clear" type="button">清除显示</button>
 </div>
@@ -112,14 +113,15 @@
   <p id="figma-authorship-feedback" role="status"></p>
 </dialog>
 <dialog id="figma-heatmap-dialog" aria-labelledby="figma-heatmap-title" aria-describedby="figma-heatmap-description">
-  <div class="dialog-head"><h2 id="figma-heatmap-title">AI 热区</h2><button type="button" data-close="figma-heatmap-dialog" aria-label="关闭 AI 热区">×</button></div>
-  <p id="figma-heatmap-description">按 Figma 图层坐标显示已确认的 Astrix 聊天写入。没有写入记录的区域来源未知。</p>
+  <div class="dialog-head"><h2 id="figma-heatmap-title">图层热区</h2><button type="button" data-close="figma-heatmap-dialog" aria-label="关闭图层热区">×</button></div>
+  <p id="figma-heatmap-description">查看已收到 Figma 回执的 AI 写入和 Astrix 手动操作。编辑器活动只记录插件运行期间观察到的变化，操作者和来源未知。</p>
   <div class="heatmap-toolbar">
     <select id="figma-heatmap-scope" aria-label="热区范围">
       <option value="page">当前页面</option><option id="figma-heatmap-selection-option" value="selection">当前选区</option>
     </select>
-    <select id="figma-heatmap-filter" aria-label="写入类型">
-      <option value="all">全部已确认</option><option value="create">创建</option><option value="edit">编辑</option>
+    <select id="figma-heatmap-filter" aria-label="热区类型">
+      <option value="all">全部热区</option><option value="create">AI 创建</option><option value="edit">AI 编辑</option>
+      <option value="manual">手动操作</option><option value="activity">编辑器活动</option>
     </select>
     <button id="figma-heatmap-refresh" type="button">刷新热区</button>
     <button id="figma-heatmap-clear" type="button">清除显示</button>
@@ -128,10 +130,11 @@
   <section id="figma-heatmap-result" class="heatmap-result" hidden>
     <div class="heatmap-content">
       <div class="heatmap-visual"><p id="figma-heatmap-page"></p><div id="figma-heatmap-viewport" aria-label="Figma 图层坐标图"></div><p id="figma-heatmap-bounds"></p></div>
-      <ul id="figma-heatmap-list" aria-label="可定位的 AI 写入图层"></ul>
+      <ul id="figma-heatmap-list" aria-label="可定位的热区图层"></ul>
     </div>
     <ul class="heatmap-legend" aria-label="图例">
-      <li data-action="create">创建</li><li data-action="edit">编辑</li><li data-action="write">已确认写入</li><li data-action="anchor">画框边界</li>
+      <li data-action="create">AI 创建</li><li data-action="edit">AI 编辑</li><li data-action="write">AI 写入</li>
+      <li data-action="manual">手动操作</li><li data-action="activity">编辑器活动（来源未知）</li><li data-action="anchor">画框边界</li>
     </ul>
   </section>
   <p id="figma-heatmap-feedback" role="status"></p>

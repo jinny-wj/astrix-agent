@@ -374,8 +374,9 @@ async function checkAuthorshipHeatmap(generated,title,authorshipQuery){
   const heatmap=await request(path,{target:{...context,source:'bridge'},scope:'page'});
   const row=heatmap.nodes.find(node=>node.id===title.id);
   report.assertions.heatmapUsesConfirmedLayerGeometry=row?.actions.includes('create')&&
-    row.x===generated.x+title.x&&row.y===generated.y+title.y&&heatmap.anchors.some(node=>node.id===plugin.text.id)&&
-    !heatmap.nodes.some(node=>node.id===plugin.text.id)&&plugin.page.selection[0]?.id===generated.id;
+    row.x===generated.x+title.x&&row.y===generated.y+title.y&&heatmap.anchors.some(node=>node.id===plugin.frame.id)&&
+    heatmap.nodes.some(node=>node.id===plugin.text.id&&node.actions.includes('edit'))&&
+    !heatmap.nodes.some(node=>node.id===plugin.frame.id)&&plugin.page.selection[0]?.id===generated.id;
   const open=()=>frame("document.getElementById('open-figma-heatmap').click()");
   const marker=`[...document.querySelectorAll('.heatmap-marker')].find(button=>button.getAttribute('aria-label').includes(${JSON.stringify('('+title.id+')')}))`;
   const ready=()=>until(()=>frame('Boolean('+marker+')'),'The confirmed chat layer is drawn at its heatmap location')
@@ -390,9 +391,68 @@ async function checkAuthorshipHeatmap(generated,title,authorshipQuery){
   await ready();
   await frame('('+marker+').click()');
   await until(()=>plugin.page.selection[0]?.id===title.id,'The heatmap selects the exact generated layer');
+  await until(()=>main(`window.__astrixFigmaChatContext()?.targetNodeIds.join()===${JSON.stringify(title.id)}`),
+    'The workbench receives the new selection before reopening the heatmap');
   report.assertions.heatmapLocatesLayerWithoutWriting=plugin.undos===beforeWriteCount&&
     await frame("!document.getElementById('figma-heatmap-dialog').open");
   console.log('Step: AI heatmap drew and located the layer from the confirmed chat write');
+}
+async function checkManualAndEditorHeatmap(){
+  selectFixtureLayers([plugin.text]);
+  const targetId=plugin.text.id;
+  const getTarget=()=>main('window.__astrixFigmaChatContext()');
+  const target=await until(async()=>{
+    const value=await getTarget();
+    return value?.targetNodeIds.join()===targetId?value:null;
+  },'The manual form shows the exact selected layer');
+  const query=new URLSearchParams({projectId:target.projectId,fileKey:target.fileKey});
+  const activityURL='/__local/figma/authorship?'+query;
+  const previous=await request(activityURL);
+  await frame("document.getElementById('edit-selection').click()");
+  await until(()=>frame("document.getElementById('edit-dialog').open"),'The manual edit dialog opens');
+  await frame(`document.getElementById('text-value').value='Astrix manual provenance fixture';document.getElementById('apply-text').click()`);
+  await until(()=>plugin.text.characters==='Astrix manual provenance fixture'&&
+    frame("!window.m0FigmaWorkspace.getStatus().commandBusy&&document.getElementById('command-result').textContent.includes('actualChangedNodeIds')"),
+    'The UI mutation receives a verified change rather than recording its request');
+  await frame("document.getElementById('edit-dialog').close()");
+  const beforeUndoCount=plugin.undos;
+  plugin.frame.x+=36;
+  plugin.emitNodeChanges([{type:'PROPERTY_CHANGE',id:plugin.frame.id,node:plugin.frame,properties:['x']}]);
+  const after=await request(activityURL);
+  report.assertions.manualAndObservedChangesPreserveAiHistory=JSON.stringify(after)===JSON.stringify(previous);
+  const mapURL='/__local/figma/authorship/heatmap?'+new URLSearchParams({projectId:target.projectId});
+  const readMap=async scope=>{
+    const active=await getTarget();
+    return request(mapURL,{scope,target:{...active,source:'bridge'}});
+  };
+  const page=await readMap('page');
+  const manual=page.nodes.find(node=>node.id===targetId);
+  const observed=page.nodes.find(node=>node.id===plugin.frame.id);
+  const selection=await readMap('selection');
+  report.assertions.manualMutationHasDistinctHeatmapSource=manual?.operation==='manual'&&
+    manual.actions.includes('manual')&&!manual.actions.includes('activity');
+  report.assertions.editorActivityObservesCurrentGeometryAndScope=page.activityAvailable&&observed?.x===plugin.frame.x&&
+    observed.actions.join()==='activity'&&selection.nodes.every(node=>node.id!==plugin.frame.id)&&plugin.undos===beforeUndoCount;
+
+  await until(()=>frame(`(()=>{
+    const dialog=document.getElementById('figma-heatmap-dialog');
+    if(!dialog.open){document.getElementById('open-figma-heatmap').click();return false;}
+    return !document.getElementById('figma-heatmap-result').hidden;
+  })()`),'The heatmap receives the page activity and manual receipt');
+  const filter=value=>frame(`(()=>{
+    const input=document.getElementById('figma-heatmap-filter');
+    input.value=${JSON.stringify(value)};
+    input.dispatchEvent(new Event('change',{bubbles:true}));
+    return [...document.querySelectorAll('#figma-heatmap-list li')].map(node=>({
+      action:node.dataset.action,label:node.querySelector('button').getAttribute('aria-label')
+    }));
+  })()`);
+  const manualRows=await filter('manual'),activityRows=await filter('activity');
+  report.assertions.manualEditorActivityFiltersShowTheirOwnLayers=manualRows.length===1&&manualRows[0].action==='manual'&&
+    manualRows[0].label.includes('('+targetId+')')&&activityRows.length===1&&activityRows[0].action==='activity'&&
+    activityRows[0].label.includes('('+plugin.frame.id+')');
+  await frame("document.getElementById('figma-heatmap-dialog').close()");
+  console.log('Step: manual mutation and editor observation stayed separate from AI writes');
 }
 async function useFixtureGuestPull(contents){
   // Only the synthetic guest is made a transport. The real Figma account
@@ -460,7 +520,7 @@ async function checkNativeAuthorshipHeatmap(generated){
     };
     const created=host.heatmap.request.viewport;
     const beforeWrites=plugin.undos;
-    const sampleX=(generated.x-30)*2+8,sampleY=(generated.y-40)*2+8;
+    const sampleX=(generated.x-30)*2+180,sampleY=(generated.y-40)*2+8;
     const beforeAlpha=await alphaAt(sampleX,sampleY);
     plugin.figma.viewport.zoom=2;
     plugin.figma.viewport.bounds={x:30,y:40,width:440,height:310};
@@ -474,8 +534,9 @@ async function checkNativeAuthorshipHeatmap(generated){
       const filter=document.getElementById('figma-canvas-heatmap-filter');
       filter.value='edit';filter.dispatchEvent(new Event('change',{bubbles:true}));
     })()`);
-    await until(()=>host.heatmap.request?.filter==='edit'&&host.heatmap.overlay.status().visible===false,
-      'Switching to edits hides layers recorded only as AI creation');
+    await until(()=>host.heatmap.request?.filter==='edit'&&host.heatmap.overlay.status().count===1,
+      'Switching to edits keeps the confirmed text edit and hides created-only layers');
+    report.assertions.nativeHeatmapSeparatesEditAndCreate=(await alphaAt(sampleX,sampleY))===0;
     await frame("document.getElementById('figma-canvas-heatmap-clear').click()");
     await until(()=>!host.heatmap.request&&host.heatmap.overlay.status().visible===false,'Clearing the heatmap releases native overlay tracking');
     report.assertions.nativeHeatmapClearsWithoutDocumentWrite=plugin.undos===beforeWrites;
@@ -613,7 +674,7 @@ async function checkChatWrite(sessionId) {
     const activity=await request('/__local/figma/authorship?'+authorshipQuery);
     report.assertions.authorshipUsesConfirmedChatWrite=activity.nodes.some(node=>
       node.id===generatedTitle.id&&node.source==='bridge'&&node.operation==='create')&&
-      !activity.nodes.some(node=>node.id===plugin.text.id);
+      activity.nodes.some(node=>node.id===plugin.text.id&&node.source==='bridge'&&node.operation==='edit');
     await until(()=>main(`window.__astrixFigmaChatContext()?.targetNodeIds.join()===${JSON.stringify(generatedTitle.id)}`),
       'The new Figma selection reaches the workbench before opening write history');
     await frame("document.getElementById('open-figma-authorship').click()");
@@ -719,7 +780,7 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   report.assertions.materializedPlugin=access.allowedDomains?.length===1&&access.allowedDomains[0]==='none'&&access.devAllowedDomains?.includes('http://localhost:'+port);
   const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));
   plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly,annotations:checkDesignPanelsOnly,
-    images:checkWebCaptureImages,geometry:checkDesignPanelsOnly,viewport:checkDesignPanelsOnly});
+    images:checkWebCaptureImages,geometry:checkDesignPanelsOnly,viewport:checkDesignPanelsOnly,activity:checkDesignPanelsOnly});
   const fixtureFetch=(url,options)=>fixtureGuestPull&&new URL(url).pathname.endsWith('/bridge/pull')
     ?fixtureGuestPull(url,options):fetch(url,options);
   ui=await harness.createPluginUiHarness({plugin,baseUrl:origin,fetchImpl:fixtureFetch});
@@ -751,6 +812,7 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   }
   if(checkDesignPanelsOnly){
     await checkChatWrite(session.sessionId);
+    await checkManualAndEditorHeatmap();
     await checkAssetAndPrototype();
     await checkDesktopRecovery();
     await checkFigmaRendererRecovery(host);

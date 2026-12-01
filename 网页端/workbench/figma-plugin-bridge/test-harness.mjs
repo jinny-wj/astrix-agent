@@ -1,17 +1,33 @@
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import {createHash} from 'node:crypto';
+import {EventEmitter} from 'node:events';
 const source=await fs.readFile(new URL('./code.js',import.meta.url),'utf8');
-export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false,annotations=false,images=false,geometry=false,viewport=false}={}){
+export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false,annotations=false,images=false,geometry=false,viewport=false,activity=false,editorType='figma'}={}){
   const nodes=new Map(),messages=[],loadedFonts=[],imageCreations=[],documentWrites={relaunchData:0,createFrame:0,createText:0,commitUndo:0};let counter=0,undos=0;
-  const page={id:'0:1',type:'PAGE',name:'Page 1',selection:[],children:[],appendChild(node){if(node.parent?.children)node.parent.children=node.parent.children.filter(value=>value!==node);node.parent=this;this.children.push(node);}};
+  const globalEvents=new EventEmitter(),pageEvents=new Map();
+  function createPage(id,name='Figma page'){
+    const events=new EventEmitter();
+    const page={id,type:'PAGE',name,selection:[],children:[],appendChild(node){if(node.parent?.children)node.parent.children=node.parent.children.filter(value=>value!==node);node.parent=this;this.children.push(node);}};
+    if(activity){page.on=(type,listener)=>events.on(type,listener);page.off=(type,listener)=>events.off(type,listener);}
+    pageEvents.set(id,{page,events});
+    return page;
+  }
+  const page=createPage('0:1','Page 1');
+  function emitNodeChanges(changes,owner=figma.currentPage){pageEvents.get(owner.id)?.events.emit('nodechange',{nodeChanges:changes});}
+  function changePage(next){
+    if(figma.currentPage===next)return;
+    figma.currentPage=next;globalEvents.emit('currentpagechange');
+  }
   function remove(){
+    const owner=figma.currentPage;
     for(const child of [...this.children])child.remove();
     if(this.parent)this.parent.children=this.parent.children.filter(node=>node!==this);
     figma.currentPage.selection=figma.currentPage.selection.filter(node=>node!==this);
     this.parent=null;
     this.removed=true;
     nodes.delete(this.id);
+    if(activity)emitNodeChanges([{type:'DELETE',id:this.id,node:this}],owner);
   }
   function make(type,id){const node={id:id||'new-'+(++counter),type,name:type,x:10,y:20,width:100,height:80,opacity:1,visible:true,locked:false,removed:false,fills:[{type:'SOLID',color:{r:1,g:1,b:1},opacity:1}],strokes:[],effects:[],rotation:0,children:[],layoutMode:'NONE',cornerRadius:0,characters:'Initial',fontName:{family:'Inter',style:'Regular'},fontSize:16,textAlignHorizontal:'LEFT',resize(w,h){this.width=w;this.height=h;},getRangeAllFontNames(){return [this.fontName]},appendChild:type==='FRAME'?page.appendChild:undefined,remove,async exportAsync(settings){if(settings.format==='JSON_REST_V1')return {document:{id:this.id,type:this.type,name:this.name,children:[]}};if(settings.format==='SVG_STRING')return '<svg xmlns="http://www.w3.org/2000/svg"><rect width="100" height="80"/></svg>';return new Uint8Array([137,80,78,71,13,10,26,10]);}};
     if(prototype){
@@ -34,10 +50,11 @@ export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),p
     documentWrites[count]=(documentWrites[count]||0)+1;
     const node=make(type);
     figma.currentPage.appendChild(node);
+    if(activity)emitNodeChanges([{type:'CREATE',id:node.id,node}]);
     return node;
   }
   const text=make('TEXT','1:1'),frame=make('FRAME','1:2');page.appendChild(text);page.appendChild(frame);page.selection=[text];
-  const figma={fileKey,mixed:Symbol('mixed'),root:{name:'Real file fixture',setRelaunchData(){documentWrites.relaunchData++}},currentPage:page,showUI(){},ui:{postMessage(value){messages.push(value)}},on(){},notify(){},viewport:{scrollAndZoomIntoView(){}},base64Encode:value=>Buffer.from(value).toString('base64'),clientStorage:{async getAsync(key){return storage.get(key)},async setAsync(key,value){storage.set(key,value)},async deleteAsync(key){storage.delete(key)}},async getNodeByIdAsync(id){return id===page.id?page:nodes.get(id)},async loadFontAsync(font){loadedFonts.push(font)},createFrame:()=>create('FRAME','createFrame'),createRectangle:()=>create('RECTANGLE','createRectangle'),createText:()=>create('TEXT','createText'),commitUndo(){undos++;documentWrites.commitUndo++},async setCurrentPageAsync(value){figma.currentPage=value}};
+  const figma={fileKey,editorType,mixed:Symbol('mixed'),root:{name:'Real file fixture',setRelaunchData(){documentWrites.relaunchData++}},currentPage:page,showUI(){},ui:{postMessage(value){messages.push(value)}},on(type,listener){if(activity)globalEvents.on(type,listener)},off(type,listener){globalEvents.off(type,listener)},notify(){},viewport:{scrollAndZoomIntoView(){}},base64Encode:value=>Buffer.from(value).toString('base64'),clientStorage:{async getAsync(key){return storage.get(key)},async setAsync(key,value){storage.set(key,value)},async deleteAsync(key){storage.delete(key)}},async getNodeByIdAsync(id){return pageEvents.get(id)?.page??nodes.get(id)},async loadFontAsync(font){loadedFonts.push(font)},createFrame:()=>create('FRAME','createFrame'),createRectangle:()=>create('RECTANGLE','createRectangle'),createText:()=>create('TEXT','createText'),commitUndo(){undos++;documentWrites.commitUndo++},async setCurrentPageAsync(value){changePage(value)}};
   if(viewport){
     Object.assign(figma.viewport,{bounds:{x:0,y:0,width:800,height:600},zoom:1.25});
     figma.ui.getPosition=()=>({windowSpace:{x:200,y:150},canvasSpace:{x:160,y:120}});
@@ -54,10 +71,12 @@ export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),p
       return image?{hash,async getBytesAsync(){return Uint8Array.from(image.bytes);}}:null;
     };
   }
-  const context=vm.createContext({figma,__html__:'',setTimeout(){},console});new vm.Script(source+'\nglobalThis.testBridge={executeCommand,selectionSnapshot,publishSelection,id:BRIDGE_SESSION_ID};').runInContext(context);
+  const context=vm.createContext({figma,__html__:'',setTimeout(){},console,Date});new vm.Script(source+'\nglobalThis.testBridge={executeCommand,selectionSnapshot,publishSelection,id:BRIDGE_SESSION_ID};').runInContext(context);
   const bridge=context.testBridge;const snapshot=()=>JSON.parse(JSON.stringify(bridge.selectionSnapshot()));
   const execute=async command=>JSON.parse(JSON.stringify(await bridge.executeCommand(command)));
-  return {figma,nodes,text,frame,page,messages,loadedFonts,imageCreations,storage,documentWrites,snapshot,execute,publish:()=>bridge.publishSelection(),id:bridge.id,get undos(){return undos;}};
+  return {figma,nodes,text,frame,page,messages,loadedFonts,imageCreations,storage,documentWrites,snapshot,execute,publish:()=>bridge.publishSelection(),id:bridge.id,
+    emitNodeChanges,createPage,changePage,closePlugin:()=>globalEvents.emit('close'),activityListenerCount:owner=>pageEvents.get(owner.id)?.events.listenerCount('nodechange')??0,
+    get undos(){return undos;}};
 }
 
 /** Runs the actual plugin iframe script against a caller's real local HTTP

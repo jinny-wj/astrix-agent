@@ -214,6 +214,9 @@
 .heatmap-result [data-action='create'] { --heatmap-stroke: #1b67c6; --heatmap-fill: #4d9dff66; --heatmap-hover: #4d9dffa3; }
 .heatmap-result [data-action='edit'] { --heatmap-stroke: #b45315; --heatmap-fill: #f49a526f; --heatmap-hover: #f49a52a5; }
 .heatmap-result [data-action='write'] { --heatmap-stroke: #6857ab; --heatmap-fill: #9c86e16b; --heatmap-hover: #9c86e1a3; }
+.heatmap-result [data-action='manual'] { --heatmap-stroke: #21765f; --heatmap-fill: #43a88d66; --heatmap-hover: #43a88da3; }
+.heatmap-result [data-action='activity'] { --heatmap-stroke: #64748b; --heatmap-fill: #a7b3c333; --heatmap-hover: #a7b3c366; }
+.heatmap-marker[data-action='activity'] { border-style: dashed; }
 #figma-heatmap-list, .heatmap-legend { padding: 0; margin: 0; list-style: none; }
 #figma-heatmap-list { display: grid; align-content: start; gap: 5px; max-height: min(44vh, 390px); overflow: auto; }
 .heatmap-node button { width: 100%; padding: 8px; border-left: 3px solid var(--heatmap-stroke); text-align: left; white-space: normal; overflow-wrap: anywhere; }
@@ -223,6 +226,7 @@
 .heatmap-legend li { display: flex; align-items: center; gap: 4px; color: #55647a; }
 .heatmap-legend li::before { content: ''; width: 10px; height: 10px; background: var(--heatmap-fill); border: 1px solid var(--heatmap-stroke); border-radius: 2px; }
 .heatmap-legend [data-action='anchor']::before { background: transparent; border: 1px dashed #65748a; }
+.heatmap-legend [data-action='activity']::before { border-style: dashed; }
 .canvas-heatmap {
   display: flex;
   align-items: center;

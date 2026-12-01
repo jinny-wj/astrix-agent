@@ -49,6 +49,18 @@ function submitAck(f,pair,result){
   return f.request('ack',{fileKey:pair.fileKey,sessionId:pair.sessionId,results:[result]},{plugin:true,token:pair.token});
 }
 
+function manualPatch(state,targets,overrides={}){
+  return {projectId:1,fileKey:state.fileKey,sessionId:state.sessionId,pageId:state.pageId,
+    selectionRevision:state.revision,type:'patch-nodes',executionMode:'atomic',targets,...overrides};
+}
+
+async function refreshBridgeSnapshot(f,p,pair){
+  const state=p.snapshot();
+  assert.equal((await f.request('selection',{fileKey:state.fileKey,sessionId:state.sessionId,snapshot:state},
+    {plugin:true,token:pair.token})).status,200);
+  return state;
+}
+
 function pngAsset({pad=0,suffix=0}={}){
   const base=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC','base64');
   if(!pad)return captureImageAssetFromBytes(base,'image/png');
@@ -208,6 +220,181 @@ test('authorship anchors cap at 80 while bounds include requested layers, and em
   assert.equal(capped.data.content.truncated,true);
   assert.deepEqual(capped.data.content.nodes.map(node=>node.id),[last.id]);
   assert.deepEqual(capped.data.content.bounds,{x:5,y:20,width:9680,height:20});
+});
+
+test('authorship activity is opt-in, capability-gated, and included in the checked geometry bounds',async t=>{
+  const f=await fixture(t),p=plugin(FILE,{geometry:true}),base=p.snapshot();
+  const pair=await f.pair({sessionId:p.id,selection:base});
+  const request=geometryInput(base,{includeActivity:true});
+  await assert.rejects(f.service.execute(request),/支持作图活动/);
+  const selection={...base,supportsAuthorshipActivity:true};
+  assert.equal((await f.request('selection',{fileKey:FILE,sessionId:p.id,snapshot:selection},
+    {plugin:true,token:pair.token})).status,200);
+  assert.equal((await f.request('commands',request)).status,403);
+  const pending=f.service.execute(request),command=await pullCommand(f,pair);
+  assert.equal(command.includeActivity,true);
+  const observed={id:'55:8',name:'Changed in the page',x:100,y:120,width:50,height:90};
+  const content={pageId:base.pageId,pageName:base.pageName,anchors:[],nodes:[],truncated:false,
+    bounds:{x:observed.x,y:observed.y,width:observed.width,height:observed.height}};
+  const ack=(command,content)=>receipt(command,{changedNodeIds:[],selectionRevision:base.revision,
+    data:{format:'AUTHORSHIP_GEOMETRY',content}});
+  for(const invalid of [
+    content,{...content,activity:[observed,observed]}, {...content,activity:[{...observed,x:NaN}]},
+    {...content,activity:[observed],bounds:null},
+    {...content,activity:Array.from({length:61},(_,i)=>({...observed,id:'90:'+i}))},
+  ])assert.equal((await submitAck(f,pair,ack(command,invalid))).status,409);
+  assert.equal((await submitAck(f,pair,ack(command,{...content,activity:[observed]}))).status,200);
+  assert.deepEqual((await pending).result.data.content.activity,[observed]);
+  const unrequested=f.service.execute(geometryInput(base)),plain=await pullCommand(f,pair);
+  assert.equal(plain.includeActivity,undefined);
+  assert.equal((await submitAck(f,pair,ack(plain,{...content,activity:[observed]}))).status,409);
+  assert.equal((await submitAck(f,pair,ack(plain,{...content,bounds:null}))).status,200);
+  assert.equal((await unrequested).ok,true);
+});
+
+test('manual commands record only actual atomic changes from the paired plugin, once per command',async t=>{
+  const writes=[],f=await fixture(t,{onManualWrite:value=>writes.push(value)}),p=plugin();
+  let state=p.snapshot();
+  const pair=await f.pair({sessionId:p.id,selection:state});
+  const targets=value=>[{nodeId:p.text.id,expectedType:'TEXT',name:'Spoofed request name',patches:[{kind:'replace-text',value}]}];
+  const first=manualPatch(state,targets('Generic assignment'),{manual:true,source:'bridge',operation:'manual'});
+  assert.equal((await f.request('commands',first)).status,202);
+  assert.equal((await submitAck(f,pair,await p.execute(await pullCommand(f,pair)))).status,200);
+  assert.deepEqual(writes,[]);
+  state=await refreshBridgeSnapshot(f,p,pair);
+
+  const actual=manualPatch(state,targets('Manual write'));
+  for(const override of [
+    {type:'create-layout'}, {type:'get-node'}, {executionMode:'best-effort'}, {lock:'nodes'},
+    {pageId:'0:2'}, {selectionRevision:state.revision-1}, {sessionId:undefined},
+    {type:'set-prototype-link',nodeId:p.text.id,destinationId:p.frame.id},
+  ])assert.ok([400,409].includes((await f.request('manual-commands',{...actual,...override})).status));
+  assert.equal((await f.request('manual-commands',actual,{plugin:true,token:pair.token})).status,403);
+  assert.equal((await f.request('manual-commands',actual,{headers:{origin:'https://other.invalid'}})).status,403);
+  const queued=await f.request('manual-commands',actual);
+  assert.equal(queued.status,202);
+  assert.equal(queued.data.id,queued.data.commandId);
+  assert.deepEqual(writes,[]);
+  const command=await pullCommand(f,pair),result=await p.execute(command);
+  assert.equal(command.lock,'selection');
+  assert.equal(command.manual,undefined);
+  assert.equal(result.pageId,p.page.id);
+  assert.deepEqual(result.actualChangedNodeIds,[p.text.id]);
+  assert.equal(p.text.characters,'Manual write');
+  for(const invalid of [{...result,pageId:'0:2'},{...result,actualChangedNodeIds:['7:9']},
+    {...result,actualChangedNodeIds:[p.text.id,p.text.id]},{...result,executionMode:'best-effort'}])
+    assert.equal((await submitAck(f,pair,invalid)).status,409);
+  assert.deepEqual(writes,[]);
+  assert.equal((await submitAck(f,pair,result)).status,200);
+  assert.equal((await submitAck(f,pair,result)).status,200);
+  assert.deepEqual(writes,[{projectId:'1',fileKey:FILE,source:'bridge',operation:'manual',nodes:[{id:p.text.id,name:p.text.name}]}]);
+
+  state=await refreshBridgeSnapshot(f,p,pair);
+  assert.equal((await f.request('manual-commands',manualPatch(state,targets('Manual write')))).status,202);
+  const noOp=await p.execute(await pullCommand(f,pair));
+  assert.deepEqual(noOp.changedNodeIds,[p.text.id],'keeps historical assignment outcome for callers');
+  assert.deepEqual(noOp.actualChangedNodeIds,[]);
+  assert.equal((await submitAck(f,pair,noOp)).status,200);
+  assert.equal(writes.length,1);
+
+  state=await refreshBridgeSnapshot(f,p,pair);
+  assert.equal((await f.request('manual-commands',manualPatch(state,targets('Old plugin write')))).status,202);
+  const {actualChangedNodeIds,pageId,...legacy}=await p.execute(await pullCommand(f,pair));
+  assert.equal((await submitAck(f,pair,legacy)).status,200);
+  assert.equal(writes.length,1,'a legacy assignment receipt is not evidence of change');
+
+  p.page.selection=[p.text,p.frame];
+  state=await refreshBridgeSnapshot(f,p,pair);
+  const mixed=manualPatch(state,[...targets('Old plugin write'),
+    {nodeId:p.frame.id,expectedType:'FRAME',patches:[{kind:'resize',width:{mode:'absolute',value:200}}]},
+  ]);
+  assert.equal((await f.request('manual-commands',mixed)).status,202);
+  const changed=await p.execute(await pullCommand(f,pair));
+  assert.deepEqual(changed.changedNodeIds,[p.text.id,p.frame.id]);
+  assert.deepEqual(changed.actualChangedNodeIds,[p.frame.id]);
+  assert.equal((await submitAck(f,pair,changed)).status,200);
+  assert.deepEqual(writes[1].nodes,[{id:p.frame.id,name:p.frame.name}]);
+});
+
+test('manual provenance excludes late and rolled-back receipts',async t=>{
+  const writes=[],f=await fixture(t,{onManualWrite:value=>writes.push(value),commandTimeoutMs:1000}),p=plugin();
+  p.page.selection=[p.text,p.frame];
+  const state=p.snapshot(),pair=await f.pair({sessionId:p.id,selection:state});
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const mutate=manualPatch(state,[
+    {nodeId:p.text.id,expectedType:'TEXT',patches:[{kind:'replace-text',value:'Will roll back'}]},
+    {nodeId:p.frame.id,expectedType:'FRAME',patches:[{kind:'resize',width:{mode:'absolute',value:350}}]},
+  ]);
+  const originalResize=p.frame.resize;
+  p.frame.resize=function(width,height){if(width===350)throw Error('Fixture Figma rejected resize');originalResize.call(this,width,height);};
+  assert.equal((await f.request('manual-commands',mutate)).status,202);
+  const rolledBack=await p.execute(await pullCommand(f,pair));
+  assert.equal(rolledBack.ok,false);
+  assert.deepEqual(rolledBack.changedNodeIds,[]);
+  assert.equal(p.text.characters,'Initial');
+  assert.equal((await submitAck(f,pair,rolledBack)).status,200);
+  assert.deepEqual(writes,[]);
+  p.frame.resize=originalResize;
+
+  assert.equal((await f.request('manual-commands',mutate)).status,202);
+  const late=await p.execute(await pullCommand(f,pair));
+  assert.equal(late.ok,true);
+  now+=1001;
+  const wrongFile=await f.request('ack',{fileKey:OTHER,sessionId:p.id,results:[late]},{plugin:true,token:pair.token});
+  assert.equal(wrongFile.status,403);
+  assert.equal((await submitAck(f,pair,late)).status,200);
+  assert.deepEqual(writes,[]);
+});
+
+test('manual annotation and prototype provenance follows confirmed changes, ignoring repeated assignments',async t=>{
+  const writes=[],f=await fixture(t,{onManualWrite:value=>writes.push(value)}),p=plugin(FILE,{prototype:true,annotations:true});
+  let state=p.snapshot();
+  const pair=await f.pair({sessionId:p.id,selection:state});
+  async function manual(command){
+    const queued=await f.request('manual-commands',{projectId:1,fileKey:FILE,sessionId:p.id,pageId:state.pageId,
+      selectionRevision:state.revision,nodeId:p.text.id,...command});
+    assert.equal(queued.status,202);
+    const result=await p.execute(await pullCommand(f,pair));
+    assert.equal(result.ok,true,result.message);
+    assert.equal((await submitAck(f,pair,result)).status,200);
+    state=await refreshBridgeSnapshot(f,p,pair);
+    return result;
+  }
+  const annotation={type:'append-annotation',label:'Manual comment'};
+  assert.equal((await manual(annotation)).data.content.changed,true);
+  assert.equal((await manual(annotation)).data.content.changed,false);
+  const action={action:'NAVIGATE',destinationId:p.frame.id};
+  assert.equal((await manual({type:'set-prototype-link',...action,expectedClickAction:null})).data.content.changed,true);
+  assert.equal((await manual({type:'set-prototype-link',...action,expectedClickAction:action})).data.content.changed,false);
+  const row={projectId:'1',fileKey:FILE,source:'bridge',operation:'manual',nodes:[{id:p.text.id,name:p.text.name}]};
+  assert.deepEqual(writes,[row,row]);
+});
+
+test('generic patch acknowledgements validate optional actual change IDs and accept legacy replies',async t=>{
+  const f=await fixture(t),p=plugin(),state=p.snapshot();
+  const pair=await f.pair({sessionId:p.id,selection:state});
+  const target=value=>[{nodeId:p.text.id,expectedType:'TEXT',patches:[{kind:'replace-text',value}]}];
+  const request={projectId:1,fileKey:FILE,sessionId:p.id,selectionRevision:state.revision,type:'patch-nodes',
+    executionMode:'atomic',targets:target('Generic change')};
+  const pending=f.service.execute(request),command=await pullCommand(f,pair),result=await p.execute(command);
+  assert.equal(command.pageId,undefined);
+  assert.equal(result.pageId,undefined);
+  assert.deepEqual(result.actualChangedNodeIds,[p.text.id]);
+  for(const counterfeit of [
+    {...result,actualChangedNodeIds:[p.frame.id]},
+    {...result,actualChangedNodeIds:[p.text.id,p.text.id]},
+    {...result,actualChangedNodeIds:null},
+    {...result,ok:false},
+  ])assert.equal((await submitAck(f,pair,counterfeit)).status,409);
+  assert.equal((await submitAck(f,pair,result)).status,200);
+  assert.deepEqual((await pending).result.actualChangedNodeIds,[p.text.id]);
+
+  const current=await refreshBridgeSnapshot(f,p,pair);
+  const legacy=f.service.execute({...request,selectionRevision:current.revision,targets:target('Legacy change')});
+  const {actualChangedNodeIds,...legacyResult}=await p.execute(await pullCommand(f,pair));
+  assert.equal((await submitAck(f,pair,legacyResult)).status,200);
+  assert.equal((await legacy).ok,true);
 });
 
 test('the paired viewport API returns independent screen and canvas coordinates without editing or publishing selection',async t=>{

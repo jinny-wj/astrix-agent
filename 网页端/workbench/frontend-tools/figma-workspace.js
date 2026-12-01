@@ -978,6 +978,7 @@ $('figma-authorship-dialog').onclose=()=>{
 };
 const heatmapTarget=()=>verifiedFigmaPageContext({allowReadOnly:true});
 const heatmapNumber=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
+const heatmapOperations=Object.freeze({create:'AI 创建',edit:'AI 编辑',write:'AI 写入',manual:'手动操作',activity:'编辑器活动（来源未知）'});
 function heatmapFeedback(message,error=false){
   const status=$('figma-heatmap-feedback');
   status.textContent=message;
@@ -1026,7 +1027,8 @@ function heatmapGeometry(value){
 function checkedHeatmap(result,target,scope){
   if(String(result?.projectId)!==String(target.projectId)||result.fileKey!==target.fileKey||result.pageId!==target.pageId||
      result.source!==target.source||result.scope!==scope||typeof result.pageName!=='string'||typeof result.truncated!=='boolean'||
-     !Array.isArray(result.anchors)||result.anchors.length>80||!Array.isArray(result.nodes)||result.nodes.length>120||
+     (result.activityAvailable!==undefined&&typeof result.activityAvailable!=='boolean')||
+     !Array.isArray(result.anchors)||result.anchors.length>80||!Array.isArray(result.nodes)||result.nodes.length>180||
      (result.bounds!==null&&!heatmapGeometry(result.bounds)))throw Error('无法核对 Figma 热区对应的页面或选区。');
   const {bounds,anchors,nodes}=result;
   const within=(item)=>{
@@ -1035,9 +1037,9 @@ function checkedHeatmap(result,target,scope){
     return item.x>=bounds.x-epsilon&&item.y>=bounds.y-epsilon&&
       item.x+item.width<=bounds.x+bounds.width+epsilon&&item.y+item.height<=bounds.y+bounds.height+epsilon;
   };
-  if(!anchors.every(within)||!nodes.every(node=>within(node)&&Object.hasOwn(authorshipOperations,node.operation)&&
-     Array.isArray(node.actions)&&node.actions.length>=1&&node.actions.length<=3&&node.actions.includes(node.operation)&&
-     node.actions.every(action=>Object.hasOwn(authorshipOperations,action)))||new Set(nodes.map(node=>node.id)).size!==nodes.length){
+  if(!anchors.every(within)||!nodes.every(node=>within(node)&&Object.hasOwn(heatmapOperations,node.operation)&&
+     Array.isArray(node.actions)&&node.actions.length>=1&&node.actions.length<=5&&node.actions.includes(node.operation)&&
+     node.actions.every(action=>Object.hasOwn(heatmapOperations,action)))||new Set(nodes.map(node=>node.id)).size!==nodes.length){
     throw Error('无法核对 Figma 热区图层的坐标或写入记录。');
   }
   return result;
@@ -1095,14 +1097,14 @@ function renderHeatmapResult(panel){
   const rows=nodes.map(node=>{
     const row=document.createElement('li'),button=document.createElement('button');
     const title=document.createElement('strong'),meta=document.createElement('span');
-    const labels=node.actions.map(action=>authorshipOperations[action]).join('、');
+    const labels=node.actions.map(action=>heatmapOperations[action]).join('、');
     row.className='heatmap-node';
     row.dataset.action=filter==='all'?node.operation:filter;
     title.textContent=node.name||node.id;
     meta.textContent=`${labels} · X ${number(node.x)} · Y ${number(node.y)}`;
     button.type='button';
     button.disabled=!canLocateFigmaReference(node.id);
-    button.setAttribute('aria-label',`定位图层 ${title.textContent} (${node.id})，已确认${labels}`);
+    button.setAttribute('aria-label',`定位图层 ${title.textContent} (${node.id})，${labels}`);
     button.onclick=()=>locateHeatmapNode(panel,result,node);
     button.append(title,meta);
     row.append(button);
@@ -1125,9 +1127,11 @@ function renderHeatmapResult(panel){
   viewport.replaceChildren(...(stage?[stage]:[]));
   $('figma-heatmap-list').replaceChildren(...rows);
   fitHeatmap(panel);
-  const message=nodes.length?`显示 ${nodes.length} 个图层的已确认热区。`
-    :filter==='all'?'这个范围暂无带可核实坐标的已确认写入。':'这个范围暂无符合筛选条件的写入。';
-  heatmapFeedback(message+(result.truncated?'结果已截取，部分图层未显示。':''));
+  const message=nodes.length?`显示 ${nodes.length} 个图层的热区。`
+    :filter==='activity'&&result.activityAvailable!==true?'当前连接未提供编辑器活动。请在此稿件运行新版 Astrix 写入插件。'
+      :filter==='all'?'这个范围暂无带可核实坐标的记录。':'这个范围暂无符合筛选条件的记录。';
+  const activityNote=filter==='activity'&&result.activityAvailable===true?'仅显示插件运行期间观察到的本页变化，来源未知。':'';
+  heatmapFeedback(message+activityNote+(result.truncated?'结果已截取，部分图层未显示。':''));
 }
 async function readHeatmap(){
   const panel=heatmapPanel,target=heatmapTarget();
@@ -1142,7 +1146,7 @@ async function readHeatmap(){
   const current=()=>heatmapPanel===panel&&panel.read===read&&$('figma-heatmap-dialog').open&&
     key===figmaPageContextKey(heatmapTarget())&&scope===$('figma-heatmap-scope').value;
   renderHeatmapControls();
-  heatmapFeedback('正在读取当前 Figma 坐标和已确认写入…');
+  heatmapFeedback('正在读取 Figma 坐标和图层记录…');
   try{
     await persistTail;
     if(!current())return;
@@ -1184,7 +1188,7 @@ $('figma-heatmap-dialog').onclose=()=>{
   clearHeatmap(heatmapPanel);
   heatmapPanel=null;
 };
-const canvasHeatmapFilters=['all','create','edit'];
+const canvasHeatmapFilters=['all','create','edit','manual','activity'];
 function desktopHeatmapHost(){
   try{
     const host=directNative||(parent!==window?parent.m0LocalDesktop?.figmaHost:null);
@@ -1219,7 +1223,7 @@ function renderCanvasHeatmapControls(){
   if(filter.value!==overlay.filter)filter.value=overlay.filter;
   status.dataset.state=overlay.status;
   status.textContent=overlay.status==='active'?`${overlay.pageName||'Figma'} · ${overlay.scope==='page'?'当前页面':'当前选区'}`
-    :overlay.reason||(overlay.status==='pending'?'正在对齐 Figma 画布…':'未能显示热区，可在 AI 热区中查看坐标。');
+    :overlay.reason||(overlay.status==='pending'?'正在对齐 Figma 画布…':'未能显示热区，可在图层热区中查看坐标。');
 }
 async function clearCanvasHeatmap(report=false){
   const overlay=canvasHeatmap;
@@ -1831,8 +1835,10 @@ async function waitResult(id,snapshot){
   throw Error('等待 Figma 执行回执超时，请先在稿件中核对结果。');
 }
 async function executeSelectionCommand(snapshot,request){
-  const queued=await api(bridge('commands'),{method:'POST',signal:AbortSignal.timeout(5000),body:JSON.stringify({
-    projectId,fileKey:snapshot.fileKey,sessionId:snapshot.sessionId,selectionRevision:snapshot.selectionRevision,...request,
+  const manual=['patch-nodes','append-annotation','set-prototype-link'].includes(request.type);
+  const queued=await api(bridge(manual?'manual-commands':'commands'),{method:'POST',signal:AbortSignal.timeout(5000),body:JSON.stringify({
+    projectId,fileKey:snapshot.fileKey,sessionId:snapshot.sessionId,selectionRevision:snapshot.selectionRevision,
+    ...(manual&&{pageId:snapshot.pageId}),...request,
   })});
   const id=queued.commandId||queued.id;
   if(!id)throw Error('命令没有返回可关联的 ID');

@@ -13,7 +13,7 @@ const sourceNode={id:'1:2',name:'开始按钮',type:'RECTANGLE',supports:{protot
 const frames=[{id:'1:3',name:'详情页',type:'FRAME'},{id:'1:4',name:'完成页',type:'FRAME'}];
 
 function fixture(extraSupports={}, {embedded=false}={}){
-  const elements=new Map(),requests=[],bridgeReads=[],hostRequests=[];
+  const elements=new Map(),requests=[],commandRoutes=[],bridgeReads=[],hostRequests=[];
   const selected={...sourceNode,supports:{...sourceNode.supports,...extraSupports}};
   let content,selection={pageId:'0:1',revision:5,nodes:[selected]};
   let statusResponse;
@@ -36,8 +36,9 @@ function fixture(extraSupports={}, {embedded=false}={}){
     fetch(url,options){
       const parsed=new URL(url,location),route=parsed.pathname.split('/').at(-1);
       if(route==='session')return Response.json({configured:false,authenticated:false});
-      if(route==='commands'){
+      if(route==='commands'||route==='manual-commands'){
         requests.push(JSON.parse(options.body));
+        commandRoutes.push(route);
         return Response.json({commandId:'fixture-command'});
       }
       if(route==='fixture-command')return Response.json({result:{ok:true,fileKey,sessionId,data:{content}}});
@@ -70,7 +71,7 @@ function fixture(extraSupports={}, {embedded=false}={}){
   `,scope);
   scope.updateSelection(selection);
   return {
-    elements,requests,bridgeReads,hostRequests,
+    elements,requests,commandRoutes,bridgeReads,hostRequests,
     receipt(value){content={source:selected,pageId:'0:1',...value};},
     select(nodes){selection={...selection,revision:selection.revision+1,nodes};scope.updateSelection(selection);},
     serviceStatus:scope.serviceStatus,
@@ -195,6 +196,7 @@ test('reads one selected prototype source and uses explicit compare-and-swap for
   await save.onclick();
   assert.equal(f.requests[2].expectedClickDestinationId,'1:3');
   assert.equal(f.requests[2].destinationId,'1:4');
+  assert.deepEqual(f.commandRoutes,['commands','manual-commands','manual-commands']);
 });
 
 test('an updated Bridge exposes overlay and back with the whole previous action as the replacement condition',async()=>{
@@ -250,6 +252,24 @@ test('annotation panel reads existing notes and only shows append success for th
   assert.match(f.elements.get('annotation-feedback').textContent,/已确认添加标注/);
   assert.equal(textbox.value,'');
   assert.equal(f.elements.get('annotation-list').items[1].textContent,label);
+  assert.deepEqual(f.commandRoutes,['commands','manual-commands','manual-commands']);
+});
+
+test('manual layer edits use the current page and manual route, while export keeps the read route',async()=>{
+  const f=fixture();
+  await f.elements.get('edit-selection').onclick();
+  f.elements.set('fill-value',{value:'#336699'});
+  f.elements.get('apply-fill').onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.commandRoutes,['manual-commands']);
+  assert.deepEqual(f.requests[0],{projectId:'12',fileKey,sessionId,selectionRevision:5,pageId:'0:1',
+    type:'patch-nodes',executionMode:'atomic',targets:[{nodeId:'1:2',expectedType:'RECTANGLE',
+      patches:[{kind:'set-fill-color',color:{r:0.2,g:0.4,b:0.6,a:1}}]}]});
+  assert.match(f.elements.get('notice').textContent,/已收到插件真实执行回执/);
+  f.elements.get('export-json').onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.commandRoutes,['manual-commands','commands']);
+  assert.equal(f.requests[1].type,'export-node');
 });
 
 test('backend outage clears old Figma scope and disables edits until a fresh Bridge read',async()=>{

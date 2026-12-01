@@ -5,7 +5,7 @@ const sampleInterval=120;
 const proofLifetime=4_000;
 const bindingPattern=/^[-_A-Za-z0-9]{1,256}$/;
 const pagePattern=/^\d+:\d+$/;
-const filters=new Set(['all','create','edit','write']);
+const filters=new Set(['all','create','edit','write','manual','activity']);
 
 function normalizeRequest(value){
   const {target,scope,filter}=value||{};
@@ -126,7 +126,7 @@ class FigmaNativeHeatmap {
       const {projectId,fileKey,sessionId,pageId}=entry.target;
       if(value?.projectId!==projectId||value.fileKey!==fileKey||value.sessionId!==sessionId||
         value.pageId!==pageId||value.viewport?.pageId!==pageId||
-        (includeGeometry&&(!Array.isArray(value.heatmap?.nodes)||value.heatmap.nodes.length>120||
+        (includeGeometry&&(!Array.isArray(value.heatmap?.nodes)||value.heatmap.nodes.length>180||
           value.heatmap.fileKey!==fileKey||value.heatmap.pageId!==pageId||value.heatmap.scope!==entry.scope)))
         return this.clear('无法核对当前画布的热区坐标');
       if(includeGeometry){

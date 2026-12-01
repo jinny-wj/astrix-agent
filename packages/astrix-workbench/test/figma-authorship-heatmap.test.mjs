@@ -72,6 +72,25 @@ test('heatmap rejects a stale selection, wrong file receipt, or an unrequested c
   await assert.rejects(load,{status:409});
 });
 
+test('manual provenance is independent of AI history and editor activity never implies manual authorship',async t=>{
+  const f=await fixture(t);
+  f.record('create');
+  const aiHistory=await f.history();
+  f.record('manual');
+  assert.deepEqual(await f.history(),aiHistory);
+  f.state.context.selection.supportsAuthorshipActivity=true;
+  f.state.geometry={...geometry,activity:[title,frame]};
+  const map=await f.read(projectId,{target,scope:'page'});
+  assert.equal(f.state.commands[0].includeActivity,true);
+  assert.equal(map.activityAvailable,true);
+  assert.deepEqual(map.nodes,[
+    {...title,operation:'manual',actions:['create','manual','activity']},
+    {...frame,operation:'activity',actions:['activity']},
+  ]);
+  delete f.state.context.selection.supportsAuthorshipActivity;
+  await assert.rejects(f.read(projectId,{target,scope:'page'}),{status:502});
+});
+
 test('native heatmap bounds the history query and keeps the geometry of an empty page honest',async t=>{
   const f=await fixture(t);
   for(let i=0;i<121;i++)f.record('write','2:'+i);

@@ -15,8 +15,133 @@ const BRIDGE_SESSION_ID = [
 const processedResults = new Map()
 const processingCommands = new Map()
 const prototypeWrites = new Set()
+const MAX_ACTIVITY_IDS = 60
+const MAX_ACTIVITY_EVENT_CHANGES = 1000
+const MAX_BRIDGE_ACTIVITY_IDS = 240
+const ACTIVITY_MS = 5 * 60 * 1000
+const BRIDGE_ACTIVITY_MS = 3000
+const BRIDGE_DERIVED_GEOMETRY = ['x', 'y', 'width', 'height', 'relativeTransform']
+let activityObservation = null
+let activityClosed = false
 let selectionRevision = 0
 let lastSelectionState
+
+function authorshipNodeId(id) {
+  return typeof id === 'string' && id.length <= 256 &&
+    /^(?:[-A-Za-z0-9_:]+|I\d+:\d+(?:;I?\d+:\d+)+)$/.test(id)
+}
+
+function activityAncestors(node, page) {
+  const ids = []
+  let current = node
+  while (current && current !== page && ids.length < 160) {
+    if (current.removed || current.type === 'PAGE' || current.type === 'DOCUMENT' || !authorshipNodeId(current.id)) return null
+    ids.push(current.id)
+    current = current.parent
+  }
+  return current === page && ids.length ? ids : null
+}
+
+function trimActivity(observation, now) {
+  for (const [id, seenAt] of observation.ids) if (now - seenAt >= ACTIVITY_MS) observation.ids.delete(id)
+  for (const [id, claim] of observation.bridge) if (claim.expiresAt <= now) observation.bridge.delete(id)
+}
+
+function knownBridgeActivity(observation, change, ancestry) {
+  const direct = observation.bridge.get(ancestry[0])
+  const parents = ancestry.slice(1).map(id => observation.bridge.get(id)).filter(Boolean)
+  if (direct?.created || parents.some(claim => claim.created)) return true
+  if (change.type !== 'PROPERTY_CHANGE' || !Array.isArray(change.properties) || !change.properties.length) return false
+  return change.properties.every(property => direct?.properties.has(property) ||
+    parents.some(claim => claim.descendantProperties.has(property)))
+}
+
+function observeActivity(observation, event) {
+  if (activityObservation !== observation || figma.currentPage !== observation.page || !Array.isArray(event?.nodeChanges)) return
+  const now = Date.now()
+  trimActivity(observation, now)
+  const changes = event.nodeChanges
+  if (changes.length > MAX_ACTIVITY_EVENT_CHANGES) observation.truncatedUntil = now + ACTIVITY_MS
+  for (const change of changes.slice(-MAX_ACTIVITY_EVENT_CHANGES)) {
+    const node = change?.node
+    if (!authorshipNodeId(node?.id)) continue
+    if (change.type === 'DELETE' || node.removed) {
+      observation.ids.delete(node.id)
+      continue
+    }
+    if (!['CREATE', 'PROPERTY_CHANGE'].includes(change.type)) continue
+    const ancestry = activityAncestors(node, observation.page)
+    // PageNode does not identify a human author. Keep only unassigned IDs.
+    if (!ancestry || knownBridgeActivity(observation, change, ancestry)) continue
+    observation.ids.delete(node.id)
+    if (observation.ids.size >= MAX_ACTIVITY_IDS) {
+      observation.ids.delete(observation.ids.keys().next().value)
+      observation.truncatedUntil = now + ACTIVITY_MS
+    }
+    observation.ids.set(node.id, now)
+  }
+}
+
+function detachActivityPage() {
+  const old = activityObservation
+  activityObservation = null
+  if (old) {
+    try { old.page.off('nodechange', old.listener) } catch { /* Figma may already have closed the page. */ }
+    old.ids.clear()
+    old.bridge.clear()
+  }
+}
+
+function bindActivityPage() {
+  if (activityClosed) return
+  const page = figma.currentPage
+  if (activityObservation?.page === page) return
+  detachActivityPage()
+  if (figma.editorType !== 'figma' || page?.type !== 'PAGE' || typeof page.on !== 'function' || typeof page.off !== 'function') return
+  const observation = { page, ids: new Map(), bridge: new Map(), truncatedUntil: 0 }
+  observation.listener = event => observeActivity(observation, event)
+  try {
+    page.on('nodechange', observation.listener)
+    activityObservation = observation
+  } catch { /* Unsupported Figma runtime. Keep ordinary heatmap geometry available. */ }
+}
+
+function recordBridgeActivity(node, { created = false, properties = [], descendantProperties = [] } = {}) {
+  const observation = activityObservation
+  if (!observation || figma.currentPage !== observation.page || !activityAncestors(node, observation.page)) return
+  const now = Date.now(), id = node.id
+  trimActivity(observation, now)
+  const previous = observation.bridge.get(id)
+  observation.bridge.delete(id)
+  if (observation.bridge.size >= MAX_BRIDGE_ACTIVITY_IDS) observation.bridge.delete(observation.bridge.keys().next().value)
+  observation.bridge.set(id, { created: created || previous?.created === true,
+    properties: new Set([...(previous?.properties || []), ...properties]),
+    descendantProperties: new Set([...(previous?.descendantProperties || []), ...descendantProperties]), expiresAt: now + BRIDGE_ACTIVITY_MS })
+  // A synchronous CREATE callback can arrive before Figma returns the fresh ID.
+  if (created) observation.ids.delete(id)
+}
+
+const activityPatchProperties = {
+  'set-image-mode': ['fills'], 'set-image-filter': ['fills'], 'set-fill-color': ['fills'],
+  'set-font-size': ['fontSize', 'styledTextSegments', 'width', 'height'],
+  'set-line-height': ['lineHeight', 'styledTextSegments', 'width', 'height'],
+  'set-corner-radius': ['cornerRadius', 'topLeftRadius', 'topRightRadius', 'bottomLeftRadius', 'bottomRightRadius'],
+  'replace-text': ['characters', 'styledTextSegments', 'name', 'width', 'height'],
+  'set-opacity': ['opacity'], resize: ['width', 'height'], scale: BRIDGE_DERIVED_GEOMETRY,
+  move: ['x', 'y', 'relativeTransform'], 'set-visible': ['visible'], rename: ['name', 'autoRename'],
+}
+
+function recordBridgePatchActivity(item) {
+  if (!activityObservation) return
+  const properties = new Set()
+  let adjustsChildren = false
+  for (const patch of item.patches) {
+    if (patch.kind === 'set-layout-spacing') properties.add(patch.property)
+    for (const property of activityPatchProperties[patch.kind] || []) properties.add(property)
+    if (['resize', 'scale', 'set-layout-spacing'].includes(patch.kind)) adjustsChildren = true
+  }
+  recordBridgeActivity(item.node, { properties, descendantProperties: adjustsChildren ? BRIDGE_DERIVED_GEOMETRY : [] })
+}
 
 function finiteNumber(value, fallback) {
   const number = Number(value)
@@ -214,6 +339,7 @@ function selectionSnapshot({documentChanged = false} = {}) {
     supportsLayoutImages: layoutImagesAvailable(),
     supportsAuthorshipGeometry: typeof figma.getNodeByIdAsync === 'function',
     supportsAuthorshipViewport: typeof figma.ui.getPosition === 'function',
+    supportsAuthorshipActivity: activityObservation?.page === page && typeof figma.getNodeByIdAsync === 'function',
   }
   // Figma can emit a native selection event after a command has already
   // published its new selection. Only actual context changes and writes
@@ -515,6 +641,9 @@ function assertPatchCommandContext(command) {
   if (typeof command.sessionId !== 'string' || command.sessionId !== BRIDGE_SESSION_ID) {
     throw new Error('命令属于另一个 Figma 文件会话')
   }
+  if (command.pageId !== undefined && command.pageId !== figma.currentPage.id) {
+    throw new Error('Figma 页面已变化，请重新发送指令')
+  }
   if (
     !commandLocksToNodeIds(command)
     && (!Number.isInteger(command.selectionRevision) || command.selectionRevision !== selectionRevision)
@@ -707,6 +836,7 @@ function capturePatchState(item) {
 
 function restorePatchState(item, state) {
   const node = item.node
+  recordBridgePatchActivity(item)
   if (Object.prototype.hasOwnProperty.call(state, 'characters')) node.characters = state.characters
   if (Object.prototype.hasOwnProperty.call(state, 'fills')) node.fills = state.fills
   if (state.textStyles) {
@@ -736,6 +866,7 @@ function restorePatchState(item, state) {
 
 function applyPreparedPatch(item) {
   const node = item.node
+  recordBridgePatchActivity(item)
   for (const patch of item.patches) {
     switch (patch.kind) {
       case 'set-image-mode':
@@ -796,7 +927,16 @@ function applyPreparedPatch(item) {
   }
 }
 
-function patchCommandResult(command, mode, nodeResults, changedNodeIds) {
+function samePatchState(left, right) {
+  if (Object.is(left, right)) return true
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object' ||
+    Array.isArray(left) !== Array.isArray(right)) return false
+  const keys = Object.keys(left)
+  return keys.length === Object.keys(right).length &&
+    keys.every(key => Object.prototype.hasOwnProperty.call(right, key) && samePatchState(left[key], right[key]))
+}
+
+function patchCommandResult(command, mode, nodeResults, changedNodeIds, actualChangedNodeIds) {
   const succeededCount = nodeResults.filter((item) => item.ok).length
   const failedCount = nodeResults.length - succeededCount
   const partial = succeededCount > 0 && failedCount > 0
@@ -816,6 +956,8 @@ function patchCommandResult(command, mode, nodeResults, changedNodeIds) {
     succeededCount,
     failedCount,
     changedNodeIds,
+    ...(actualChangedNodeIds !== undefined && { actualChangedNodeIds }),
+    ...(command.pageId !== undefined && { pageId: figma.currentPage.id }),
     nodeResults,
     summary,
     ...(failedCount > 0 ? { message: summary } : {}),
@@ -925,8 +1067,16 @@ async function applyAtomicPatchCommand(command) {
       changedPatchKinds: prepared[index].patches.map((patch) => patch.kind),
     })
   }
+  let actualChangedNodeIds
+  try {
+    actualChangedNodeIds = prepared.filter((item, index) => !samePatchState(states[index], capturePatchState(item)))
+      .map(item => item.node.id)
+  } catch {
+    // The assignment completed, but the current property state could not be
+    // measured. Do not report uncertain changes as verified provenance.
+  }
   if (typeof figma.commitUndo === 'function') figma.commitUndo()
-  return patchCommandResult(command, 'atomic', nodeResults, prepared.map((item) => item.node.id))
+  return patchCommandResult(command, 'atomic', nodeResults, prepared.map((item) => item.node.id), actualChangedNodeIds)
 }
 
 async function applyBestEffortPatchCommand(command) {
@@ -1289,6 +1439,7 @@ async function writePrototypeLink(command) {
         actions: [replacement],
       })
     }
+    recordBridgeActivity(source, {properties: ['reactions']})
     await source.setReactionsAsync(next)
     const verified = clickReaction(source.reactions)
     if (verified.kind !== 'simple' || !samePrototypeAction(verified.descriptor, target)) {
@@ -1531,6 +1682,7 @@ async function applyCreateLayout(command) {
   try {
     // Complete the entire tree before attaching anything to the selected frame.
     staging = figma.createFrame()
+    recordBridgeActivity(staging, {created: true})
     staging.visible = false
     const imageHashes = new Map()
     for (const asset of imageAssets) {
@@ -1543,6 +1695,7 @@ async function applyCreateLayout(command) {
       if (spec.type === 'FRAME') node = figma.createFrame()
       else if (spec.type === 'RECTANGLE') node = figma.createRectangle()
       else node = figma.createText()
+      recordBridgeActivity(node, {created: true})
       nodes.push(node)
       configureLayoutNode(node, spec, spec.type === 'TEXT' ? fonts.get(spec.fontWeight ?? 'regular') : undefined,
         imageHashes.get(spec.imageId))
@@ -1672,6 +1825,7 @@ function appendAnnotation(command) {
     counts.set(key, (counts.get(key) || 0) + 1)
   }
   try {
+    recordBridgeActivity(source, {properties: ['annotations']})
     source.annotations = [...before, {label}]
   } catch {
     throw new Error('Figma 未能添加原生标注，请检查文件编辑权限及席位是否支持标注')
@@ -1729,14 +1883,12 @@ function authorshipGeometryRow(node, page, selected) {
 
 async function readAuthorshipGeometry(command) {
   const limit = 120, maxAnchors = 80, maxAnchorScan = 1200
-  const validId = id => typeof id === 'string' && id.length <= 256 &&
-    /^(?:[-A-Za-z0-9_:]+|I\d+:\d+(?:;I?\d+:\d+)+)$/.test(id)
   if (!['page', 'selection'].includes(command.scope) || !Array.isArray(command.nodeIds) ||
-    command.nodeIds.length > limit || command.nodeIds.some(id => !validId(id)) ||
+    command.nodeIds.length > limit || command.nodeIds.some(id => !authorshipNodeId(id)) ||
     new Set(command.nodeIds).size !== command.nodeIds.length) throw new Error('AI 热区图层读取范围无效')
   const usesSelection = command.scope === 'selection'
   if (usesSelection && (!Array.isArray(command.selectionNodeIds) || !command.selectionNodeIds.length ||
-    command.selectionNodeIds.length > 100 || command.selectionNodeIds.some(id => !validId(id)) ||
+    command.selectionNodeIds.length > 100 || command.selectionNodeIds.some(id => !authorshipNodeId(id)) ||
     new Set(command.selectionNodeIds).size !== command.selectionNodeIds.length)) throw new Error('AI 热区选区无效')
   const selected = usesSelection ? new Set(command.selectionNodeIds) : null
   function assertContext() {
@@ -1750,17 +1902,26 @@ async function readAuthorshipGeometry(command) {
         page.selection.some(node => !selected.has(node.id))))) throw new Error('Figma 页面或选区已变化，请重新读取 AI 热区')
     return page
   }
-  assertContext()
-  const resolved = await Promise.all(command.nodeIds.map(id => figma.getNodeByIdAsync(id)))
+  const originalPage = assertContext()
+  const observation = command.includeActivity === true && activityObservation?.page === originalPage ? activityObservation : null
+  if (observation) trimActivity(observation, Date.now())
+  const activityIds = observation ? [...observation.ids.keys()].reverse() : []
+  const ids = [...new Set([...command.nodeIds, ...activityIds])]
+  const resolved = new Map(await Promise.all(ids.map(async id => [id, await figma.getNodeByIdAsync(id)])))
   const page = assertContext()
-  const nodes = resolved.flatMap((node, index) => {
-    if (node?.id !== command.nodeIds[index]) return []
+  const toGeometry = id => {
+    const node = resolved.get(id)
+    if (node?.id !== id) return []
     const row = authorshipGeometryRow(node, page, selected)
     return row ? [row] : []
-  })
+  }
+  const nodes = command.nodeIds.flatMap(toGeometry)
+  const currentActivity = observation && observation === activityObservation ? observation : null
+  if (currentActivity) trimActivity(currentActivity, Date.now())
+  const activity = currentActivity ? activityIds.filter(id => currentActivity.ids.has(id)).flatMap(toGeometry) : []
   const candidates = usesSelection ? page.selection : page.children
   const anchors = []
-  let truncated = candidates.length > maxAnchorScan
+  let truncated = candidates.length > maxAnchorScan || Boolean(currentActivity && currentActivity.truncatedUntil > Date.now())
   for (const candidate of candidates.slice(0, maxAnchorScan)) {
     const row = authorshipGeometryRow(candidate, page, selected)
     if (!row) continue
@@ -1770,7 +1931,7 @@ async function readAuthorshipGeometry(command) {
     }
     anchors.push(row)
   }
-  const rows = [...anchors, ...nodes]
+  const rows = [...anchors, ...nodes, ...activity]
   let bounds = null
   if (rows.length) {
     const x = Math.min(...rows.map(row => row.x)), y = Math.min(...rows.map(row => row.y))
@@ -1779,7 +1940,7 @@ async function readAuthorshipGeometry(command) {
   }
   const pageName = String(page.name || '').replace(/\0/g, '').trim().slice(0, 200) || 'Figma 页面'
   return resultFor(command, {ok: true, data: {format: 'AUTHORSHIP_GEOMETRY', mimeType: 'application/json', encoding: 'json',
-    content: {pageId: page.id, pageName, bounds, anchors, nodes, truncated},
+    content: {pageId: page.id, pageName, bounds, anchors, nodes, truncated, ...(observation && {activity})},
   }})
 }
 
@@ -1898,6 +2059,7 @@ async function applyCommand(command) {
   const font=command.type==='create-text'?await ensureFont():null
   assertWriteRevision(command)
   const node=command.type==='create-frame'?figma.createFrame():figma.createText()
+  recordBridgeActivity(node, {created: true})
   try {
     if(font){node.fontName=font;node.characters=command.characters;node.fontSize=command.fontSize||16}
     else node.resize(command.width,command.height)
@@ -2006,7 +2168,19 @@ figma.ui.onmessage = async (msg) => {
 }
 
 figma.on('selectionchange', () => publishSelection())
-figma.on('currentpagechange', () => publishSelection())
+function onActivityPageChange() {
+  bindActivityPage()
+  publishSelection()
+}
+function closeActivity() {
+  activityClosed = true
+  detachActivityPage()
+  figma.off?.('currentpagechange', onActivityPageChange)
+  figma.off?.('close', closeActivity)
+}
+figma.on('currentpagechange', onActivityPageChange)
+figma.on('close', closeActivity)
+bindActivityPage()
 
 // The UI also sends ui-ready; this initial publish covers hosts that finish
 // loading the plugin UI synchronously.

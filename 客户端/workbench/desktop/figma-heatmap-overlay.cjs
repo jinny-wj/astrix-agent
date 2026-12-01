@@ -1,7 +1,7 @@
 'use strict';
 
 const STALE_MS=2000;
-const MAX_MARKERS=120;
+const MAX_MARKERS=180;
 const MAX_COORDINATE=1e9;
 const MAX_VIEW_SIZE=32768;
 const MIN_MARKER_SIZE=3;
@@ -9,6 +9,8 @@ const ACTION_COLORS=Object.freeze({
   create:Object.freeze({stroke:'#1b67c6',fill:'#4d9dff52'}),
   edit:Object.freeze({stroke:'#b45315',fill:'#f49a5252'}),
   write:Object.freeze({stroke:'#6857ab',fill:'#9c86e152'}),
+  manual:Object.freeze({stroke:'#21765f',fill:'#43a88d66'}),
+  activity:Object.freeze({stroke:'#64748b',fill:'#a7b3c333',dash:[4,3]}),
 });
 const documentURL='data:text/html;charset=utf-8,'+encodeURIComponent(
   '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" '+
@@ -94,6 +96,7 @@ function paintOverlay({width,height,clip,markers}){
     context.fillStyle=color.fill;
     context.fillRect(x,y,w,h);
     context.strokeStyle=color.stroke;
+    context.setLineDash(color.dash||[]);
     context.beginPath();
     if(edges.left){context.moveTo(x,y);context.lineTo(x,y+h);}
     if(edges.top){context.moveTo(x,y);context.lineTo(x+w,y);}

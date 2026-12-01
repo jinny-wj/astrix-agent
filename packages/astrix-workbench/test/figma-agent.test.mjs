@@ -57,6 +57,18 @@ test('Agent writes use native receipts, continue after their own revision and re
   await f.workspaceService.set(1,{url:'https://www.figma.com/design/OtherFile_456'});await assert.rejects(scope.call('figma_get_context',{}),/切换 Figma/);
 });
 
+test('AI edit provenance excludes same-value assignments and includes actual Bridge edits',async t=>{
+  const f=await fixture(t),authorship=[];
+  const scope=await createFigmaAgentScope({
+    bridge:f.bridge,workspaceService:f.workspaceService,projectId:1,context:f.context,allowWrite:true,
+    onWrite:(_receipt,record)=>authorship.push(record),
+  });
+  const id=f.plugin.text.id;
+  await scope.call('figma_update_nodes',{updates:[{nodeId:id,text:f.plugin.text.characters}]});
+  await scope.call('figma_update_nodes',{updates:[{nodeId:id,text:'Edited through the Agent'}]});
+  assert.deepEqual(authorship,[undefined,{operation:'edit',nodeIds:[id]}]);
+});
+
 test('a repeated native selection notification does not discard a confirmed creation revision',async t=>{
   const f=await fixture(t,{initialSelection:'frame'}),scope=await f.scope(true);
   const created=await scope.call('figma_create_text',{text:'First draft',x:24,y:32});

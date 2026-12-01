@@ -16,6 +16,7 @@ const authorshipGeometryType='get-authorship-geometry';
 const authorshipViewportType='get-authorship-viewport';
 const maxAuthorshipNodes=120;
 const maxAuthorshipAnchors=80;
+const maxAuthorshipActivity=60;
 const geometryLimit=1e9;
 const maxViewportZoom=1000;
 const viewportCommandTimeoutMs=2500;
@@ -27,6 +28,7 @@ const number=(value,name,min,max)=>{if(typeof value!=='number'||!Number.isFinite
 const isObject=value=>value&&typeof value==='object'&&!Array.isArray(value);
 const sourceDir=path.join(layoutConfig.getLayout().webRoot,'figma-plugin-bridge');
 const writeTypes=new Set(['create-frame','create-text','create-layout','patch-nodes','set-prototype-link','append-annotation']);
+const manualWriteTypes=new Set(['patch-nodes','set-prototype-link','append-annotation']);
 const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema','get-prototype-links','get-annotations',authorshipGeometryType,authorshipViewportType]);
 const safeEqual=(left,right)=>typeof left==='string'&&left.length===right.length&&timingSafeEqual(Buffer.from(left),Buffer.from(right));
 
@@ -42,6 +44,7 @@ function layerId(value,field){
 
 function authorshipContextMatches(command,selection){
   if(!selection||selection.supportsAuthorshipGeometry!==true||command.pageId!==selection.pageId||
+    command.includeActivity===true&&selection.supportsAuthorshipActivity!==true||
     command.selectionRevision!==selection.revision)return false;
   if(command.scope==='page')return true;
   const ids=command.selectionNodeIds;
@@ -59,6 +62,11 @@ function normalizeAuthorshipGeometry(input,session,command){
   command.pageId=layerId(input.pageId,'页面');
   command.selectionRevision=input.selectionRevision;
   command.scope=input.scope;
+  if(input.includeActivity!==undefined&&typeof input.includeActivity!=='boolean')throw fail('AI 热区活动范围无效');
+  if(input.includeActivity===true){
+    if(selection.supportsAuthorshipActivity!==true)throw fail('请重新运行支持作图活动的 Astrix Bridge',409);
+    command.includeActivity=true;
+  }
   command.nodeIds=input.nodeIds.map(id=>layerId(id,'图层'));
   if(new Set(command.nodeIds).size!==command.nodeIds.length)throw fail('AI 热区读取列表有重复图层');
   if(command.scope==='selection'){
@@ -95,7 +103,11 @@ function assertAuthorshipGeometryReceipt(command,result){
     });
   }
   if(!validRows(content.anchors,command.selectionNodeIds)||!validRows(content.nodes,command.nodeIds))throw invalid();
-  const rows=[...content.anchors,...content.nodes],{bounds}=content;
+  const {activity,bounds}=content;
+  if(command.includeActivity===true){
+    if(!Array.isArray(activity)||activity.length>maxAuthorshipActivity||!validRows(activity))throw invalid();
+  }else if(Object.hasOwn(content,'activity'))throw invalid();
+  const rows=[...content.anchors,...content.nodes,...(activity||[])];
   if(!rows.length){
     if(bounds!==null)throw invalid();
     return;
@@ -145,6 +157,11 @@ function assertPatchReceipt(command,result){
   if(result.changedNodeIds.some(id=>!targets.has(id))||
     Array.isArray(rows)&&rows.some(row=>!targets.has(row?.nodeId)))
     throw fail('回执包含目标之外的图层',403);
+  const actual=result.actualChangedNodeIds;
+  if(actual!==undefined&&(!result.ok||command.executionMode!=='atomic'||result.executionMode!=='atomic'||
+    (command.pageId!==undefined&&result.pageId!==command.pageId)||!Array.isArray(actual)||
+    actual.length>result.changedNodeIds.length||new Set(actual).size!==actual.length||actual.some(id=>!result.changedNodeIds.includes(id))))
+    throw fail('Figma 实际变更回执与当前页面或图层不符',409);
   if(!result.ok)return;
   const changed=new Set(result.changedNodeIds);
   if(changed.size!==targets.size||changed.size!==result.changedNodeIds.length||
@@ -156,6 +173,24 @@ function assertPatchReceipt(command,result){
         !Array.isArray(row.changedPatchKinds)||row.changedPatchKinds.length!==expected.length||
         expected.some((kind,index)=>row.changedPatchKinds[index]!==kind);
     }))throw fail('Figma 修改回执未确认全部图层和修改项',409);
+}
+
+function manualWriteNodes(command,result){
+  if(!result.ok||!result.changedNodeIds.length)return [];
+  if(command.type==='patch-nodes'){
+    // Earlier Bridge versions report assignments even when the value was
+    // already set. Only the newer before/after receipt establishes a change.
+    if(!Array.isArray(result.actualChangedNodeIds))return [];
+    const changed=new Set(result.changedNodeIds),nameById=new Map(result.nodeResults.map(row=>[row.nodeId,row.nodeName]));
+    return result.actualChangedNodeIds.filter(id=>changed.has(id)).map(id=>manualWriteNode(id,nameById.get(id)));
+  }
+  const {source,changed}=result.data.content;
+  return changed?[manualWriteNode(source.id,source.name)]:[];
+}
+
+function manualWriteNode(id,name){
+  const label=typeof name==='string'?name.replace(/\0/g,'').trim().slice(0,200):'';
+  return {id,...(label&&{name:label})};
 }
 
 export function normalizeAnnotationLabel(value){
@@ -441,7 +476,7 @@ function imageLayoutReceipt(result,command){
 
 /** Paired loopback transport. Only a Figma Plugin API execution receipt can
  * complete a command; accepting an HTTP command never represents a write. */
-export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeoutMs=45000,selectionTTL=15000,leaseMs=8000}={}){
+export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeoutMs=45000,selectionTTL=15000,leaseMs=8000,onManualWrite}={}){
   if(!dataDir)throw Error('Figma bridge requires dataDir');
   if(!Number.isInteger(port)||port<1||port>65535)throw Error('Figma bridge requires a valid local port');
   const bridgePorts=[...new Set([4317,5273,port])],endpoints=bridgePorts.map(value=>`http://127.0.0.1:${value}`);
@@ -527,10 +562,20 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const {project,session}=await findSession(input),selection=clone(session.selection);
     return {projectId:project.projectId,fileKey:session.fileKey,sessionId:session.sessionId,selectionRevision:selection.revision,nodes:selection.nodes,documentName:selection.documentName,pageId:selection.pageId,pageName:selection.pageName,online:true,selection};
   }
-  async function enqueue(input={}){
+  async function enqueue(input={}, {manual=false}={}){
     if(closed)throw fail('Figma 桥接已关闭',503);if(input.signal?.aborted)throw input.signal.reason||fail('Figma 任务已取消',499);
     const {project,session}=await findSession(input),type=input.type;if(!readTypes.has(type)&&!writeTypes.has(type))throw fail('不支持的桥接命令');
     const command={id:randomUUID(),type,fileKey:session.fileKey,sessionId:session.sessionId};
+    if(manual){
+      if(!manualWriteTypes.has(type))throw fail('该命令不属于手动图层操作');
+      command.pageId=layerId(input.pageId,'页面');
+      if(input.sessionId!==session.sessionId||command.pageId!==session.selection.pageId||session.selection.selectionTruncated)
+        throw fail('Figma 文件、页面或选区已变化，请重新确认手动操作',409);
+      if(type==='patch-nodes'&&(input.executionMode!=='atomic'||input.lock!==undefined&&input.lock!=='selection'))
+        throw fail('手动修改必须原子执行并锁定当前选区');
+      if(type==='set-prototype-link'&&!Object.hasOwn(input,'expectedClickAction')&&!Object.hasOwn(input,'expectedClickDestinationId'))
+        throw fail('请先读取并确认当前点击动作');
+    }
     let layoutImages;
     if(writeTypes.has(type)){
       if(!Number.isSafeInteger(input.selectionRevision)||input.selectionRevision!==session.selection.revision)throw fail('选区版本已改变，请刷新上下文后重试',409);
@@ -584,7 +629,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(commandBytes+bytes({commands:[]})>maxPullBytes)throw fail('Figma 命令超过桥接传输限制',413);
     if(closed)throw fail('Figma 桥接已关闭',503);if(input.signal?.aborted)throw fail('Figma 任务已取消',499);
     const createdAt=Date.now();
-    const record={id:command.id,projectId:project.projectId,projectKey:project.projectKey,pairingId:session.pairingId,command,commandBytes,layoutImages,status:'pending',createdAt,leasedUntil:0};
+    const record={id:command.id,projectId:project.projectId,projectKey:project.projectKey,pairingId:session.pairingId,command,commandBytes,layoutImages,manual,status:'pending',createdAt,leasedUntil:0};
     if(layoutImages)queuedImageBytes+=layoutImages.imageBytes;
     const timeout=type===authorshipViewportType?Math.min(commandTimeoutMs,viewportCommandTimeoutMs):commandTimeoutMs;
     record.timer=setTimeout(()=>complete(record,'timeout'),timeout);record.timer.unref();commands.set(record.id,record);
@@ -637,6 +682,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const selection=clone(snapshot);
     if(selection.supportsLayoutImages!==true)delete selection.supportsLayoutImages;
     if(selection.supportsAuthorshipGeometry!==true)delete selection.supportsAuthorshipGeometry;
+    if(selection.supportsAuthorshipActivity!==true)delete selection.supportsAuthorshipActivity;
     if(selection.supportsAuthorshipViewport!==true)delete selection.supportsAuthorshipViewport;
     for(const {supports} of selection.nodes){
       if(isObject(supports)&&(supports.prototype!==true||supports.prototypeActions!==true))delete supports.prototypeActions;
@@ -693,7 +739,18 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
             message:viewport?'Figma 当前页面已变化，请重新读取视口':'Figma 页面或选区已变化，请重新读取 AI 热区'};
         }
       }
+      const recordManual=record.manual&&record.status==='pending'&&record.leasedUntil>0&&
+        Date.now()-record.createdAt<commandTimeoutMs&&typeof onManualWrite==='function';
       complete(record,'completed',receipt);
+      if(recordManual){
+        const nodes=manualWriteNodes(command,receipt);
+        if(nodes.length){
+          try{
+            const saved=onManualWrite({projectId:record.projectId,fileKey:command.fileKey,source:'bridge',operation:'manual',nodes});
+            Promise.resolve(saved).catch(()=>console.warn('Could not store confirmed Figma manual write'));
+          }catch{console.warn('Could not store confirmed Figma manual write');}
+        }
+      }
       accepted.push(result.id);
     }
     return {ok:true,accepted};
@@ -728,6 +785,11 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(route==='ack'&&req.method==='POST')return send(await ack(input,token));
       if(route==='context'&&req.method==='GET'&&owner)return send(await getContext(input));
       if(route==='selection'&&req.method==='GET'&&owner){const context=await getContext(input);return send({...context,selection:context.selection});}
+      if(route==='manual-commands'&&req.method==='POST'&&owner){
+        if(req.headers['sec-fetch-site']==='cross-site')throw fail('仅可在本机工作区执行手动操作',403);
+        const record=await enqueue(input,{manual:true});
+        return send({id:record.id,commandId:record.id,status:'pending',pending:true},202);
+      }
       if(route==='commands'&&req.method==='POST'&&owner){
         if(input.type===authorshipGeometryType)throw fail('AI 热区只读取本机服务已确认的图层记录',403);
         if(input.type===authorshipViewportType)throw fail('Figma 视口定位仅可通过本机工作区启动',403);

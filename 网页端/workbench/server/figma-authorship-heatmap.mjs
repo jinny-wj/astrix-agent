@@ -2,7 +2,8 @@ import {isFigmaLayerId} from './figma-bridge.mjs';
 
 const maxNodes=120;
 const maxAnchors=80;
-const operations=new Set(['create','edit','write']);
+const maxActivity=60;
+const operations=new Set(['create','edit','write','manual']);
 const pagePattern=/^\d+:\d+$/;
 const fail=(message,status=409)=>Object.assign(new Error(message),{status});
 const changed=()=>fail('Figma 页面或选区已变更，请重新读取热区');
@@ -41,7 +42,8 @@ export function createFigmaAuthorshipHeatmap({authorship,workspaceService,bridge
     }
     if(live.selection?.supportsAuthorshipGeometry!==true)throw fail('请在当前稿件中运行新版 Astrix 写入插件，再读取热区');
     signal?.throwIfAborted();
-    const reply=await bridge.execute({...captured,type:'get-authorship-geometry',scope,nodeIds,signal});
+    const includeActivity=live.selection?.supportsAuthorshipActivity===true;
+    const reply=await bridge.execute({...captured,type:'get-authorship-geometry',scope,nodeIds,signal,...(includeActivity&&{includeActivity:true})});
     if(!reply?.ok)throw fail(typeof reply?.error==='string'?reply.error:'Figma 插件未返回图层位置');
     const {result}=reply;
     if(result?.fileKey!==captured.fileKey||result.sessionId!==captured.sessionId||result.data?.format!=='AUTHORSHIP_GEOMETRY'){
@@ -49,7 +51,9 @@ export function createFigmaAuthorshipHeatmap({authorship,workspaceService,bridge
     }
     const confirmed=await bridge.getContext(captured);
     if(confirmed.pageId!==pageId||confirmed.selectionRevision!==selectionRevision)throw changed();
-    return result.data.content;
+    const content=result.data.content;
+    if(!includeActivity&&content?.activity!==undefined)throw invalidGeometry();
+    return includeActivity?{...content,activityAvailable:true}:content;
   }
 
   return async function read(projectId,body,signal){
@@ -77,8 +81,18 @@ export function createFigmaAuthorshipHeatmap({authorship,workspaceService,bridge
       actions.add(record.operation);
       return {...row,operation:record.operation,actions:[...actions]};
     });
+    if(geometry.activityAvailable){
+      const observed=geometryRows(geometry.activity,maxActivity);
+      const known=new Map(nodes.map(node=>[node.id,node]));
+      for(const row of observed){
+        const node=known.get(row.id);
+        if(node)node.actions.push('activity');
+        else nodes.push({...row,operation:'activity',actions:['activity']});
+      }
+    }
     return {projectId,fileKey,pageId:geometry.pageId,pageName:geometry.pageName.slice(0,200),scope,source:target.source,
-      bounds:boundsOf([...anchors,...nodes]),anchors,nodes,truncated:geometry.truncated||confirmed.length>maxNodes};
+      bounds:boundsOf([...anchors,...nodes]),anchors,nodes,truncated:geometry.truncated||confirmed.length>maxNodes,
+      ...(geometry.activityAvailable&&{activityAvailable:true})};
   };
 }
 
