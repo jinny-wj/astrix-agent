@@ -19,7 +19,7 @@ const response=(data,headers={},statusCode=200)=>Object.assign(Readable.from([Bu
 const html=(data=markup,headers={})=>response(data,{'content-type':'text/html; charset=UTF-8',...headers});
 const css=(data,headers={})=>response(data,{'content-type':'text/css',...headers});
 const raster=(data=PNG,headers={})=>response(data,{'content-type':'image/png',...headers});
-const redirect=location=>response('',{location},302);
+const redirect=(location,headers={})=>response('',{...headers,location},302);
 const privateDestination=error=>error.status===400&&error.message.includes('内网');
 const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
 
@@ -147,17 +147,21 @@ test('limits wire and decoded bytes and validates MIME and compression',async()=
 });
 
 test('CSS uses only exact-origin destinations and rejects redirects off the final page origin',async()=>{
+  const stylesheet='main{background-image:url(https://cdn.example.net/hero.png)}.relative{background-image:url(tiles/cover.png)}';
   const f=fixture({routes:{
     'capture.example.org/base/style.css':()=>redirect('/styles/main.css'),
-    'capture.example.org/styles/main.css':()=>css('main{color:red}'),
+    'capture.example.org/styles/main.css':()=>css(stylesheet),
     'capture.example.org/other.css':()=>redirect('https://other.example.org/style.css'),
   }});
   const result=await f.fetchCaptureStylesheets(PAGE_URL,['style.css','https://other.example.org/skip.css','/other.css','http://capture.example.org/skip.css','ignored.css']);
-  assert.deepEqual(result,{stylesheets:[{url:'https://capture.example.org/base/style.css',css:'main{color:red}'}],skipped:4});
+  assert.deepEqual(result,{stylesheets:[{url:'https://capture.example.org/base/style.css',css:stylesheet,
+    baseUrl:'https://capture.example.org/styles/main.css'}],skipped:4});
   assert.deepEqual(f.requests.map(request=>[request.headers.Host,request.path,request.headers.Accept]),[
     ['capture.example.org','/base/style.css','text/css'],['capture.example.org','/styles/main.css','text/css'],['capture.example.org','/other.css','text/css'],
   ]);
   assert.ok(f.lookups.every(item=>item.host==='capture.example.org.'));
+  assert.deepEqual(await f.fetchCaptureStylesheets(PAGE_URL,['/styles/main.css']),
+    {stylesheets:[{url:'https://capture.example.org/styles/main.css',css:stylesheet}],skipped:0});
 });
 
 test('CSS enforces the four-file cap and per-file and total decompressed size budgets',async()=>{
@@ -179,20 +183,77 @@ test('CSS enforces the four-file cap and per-file and total decompressed size bu
   assert.equal(partial.skipped,3);
 });
 
-test('same-origin raster capture uses pinned anonymous transport and keeps the original image URL identity',async()=>{
-  const f=fixture({routes:{
-    'capture.example.org/base/card.png?v=2':()=>redirect('/assets/card.png'),
-    'capture.example.org/assets/card.png':()=>raster(gzipSync(PNG),{'content-encoding':'gzip','set-cookie':'fixture-ignored'}),
-    'capture.example.org/other.png':()=>redirect('https://other.example.org/skip.png'),
+test('public CDN rasters use pinned anonymous transport and retain their declared image URL',async()=>{
+  const f=fixture({dns:{'cdn.example.net.':[PUBLIC_IPV6]},routes:{
+    'capture.example.org/base/card.png?v=2':()=>redirect('https://cdn.example.net/assets/card.png',{'set-cookie':'fixture-ignored'}),
+    'cdn.example.net/assets/card.png':()=>raster(gzipSync(PNG),{'content-encoding':'gzip'}),
+    'static.example.net/icon.png':()=>raster(),
+    'cdn.example.net/fourth.png':()=>raster(),
+    'cdn.example.net/not-a-raster.png':()=>html(),
   }});
-  const result=await f.fetchCaptureImages(PAGE_URL,['card.png?v=2#asset','https://other.example.org/skip.png','/other.png','card.png?v=2','/fifth.png']);
+  const result=await f.fetchCaptureImages(PAGE_URL,['card.png?v=2#asset','//static.example.net/icon.png',
+    'https://cdn.example.net/not-a-raster.png','card.png?v=2','https://cdn.example.net/fourth.png']);
   const image={id:sha256(PNG),contentType:'image/png',width:1,height:1,base64:PNG.toString('base64')};
-  assert.deepEqual(result,{images:[{url:'https://capture.example.org/base/card.png?v=2',...image}],skipped:4});
+  assert.deepEqual(result,{images:[{url:'https://capture.example.org/base/card.png?v=2',...image},
+    {url:'https://static.example.net/icon.png',...image}],skipped:3});
   assert.deepEqual(normalizeCaptureImageAsset(result.images[0]),image);
-  assert.deepEqual(f.requests.map(request=>request.path),['/base/card.png?v=2','/assets/card.png','/other.png']);
-  assert.ok(f.requests.every(request=>request.hostname===PUBLIC_IPV4.address&&request.headers.Accept==='image/png, image/jpeg'&&
-    !Object.hasOwn(request.headers,'Cookie')&&!Object.hasOwn(request.headers,'Authorization')&&!Object.hasOwn(request.headers,'Referer')));
-  assert.ok(f.lookups.every(item=>item.host==='capture.example.org.'));
+  assert.deepEqual(f.requests.map(request=>[request.hostname,request.headers.Host,request.path]),[
+    [PUBLIC_IPV4.address,'capture.example.org','/base/card.png?v=2'],
+    [PUBLIC_IPV6.address,'cdn.example.net','/assets/card.png'],
+    [PUBLIC_IPV4.address,'static.example.net','/icon.png'],
+    [PUBLIC_IPV6.address,'cdn.example.net','/not-a-raster.png'],
+  ]);
+  for(const request of f.requests){
+    assert.equal(request.agent,false);
+    assert.equal(request.headers.Accept,'image/png, image/jpeg');
+    assert.equal(request.servername,request.headers.Host);
+    assert.deepEqual(Object.keys(request.headers).sort(),['Accept','Accept-Encoding','Host','User-Agent']);
+  }
+});
+
+test('CDN images reject insecure, local and private destinations including redirect hops',async()=>{
+  const f=fixture({dns:{'private.example.net.':[PUBLIC_IPV4,PRIVATE_IPV4],'local.example.net.':[{address:'::1',family:6}]},routes:{
+    'cdn.example.net/redirect-private.png':()=>redirect('https://local.example.net/cache.png'),
+    'cdn.example.net/redirect-http.png':()=>redirect('http://static.example.net/icon.png'),
+    'static.example.net/icon.png':()=>raster(),
+  }});
+  assert.deepEqual(await f.fetchCaptureImages(PAGE_URL,[
+    'https://private.example.net/image.png','https://cdn.example.net/redirect-private.png',
+    'https://cdn.example.net/redirect-http.png','http://static.example.net/icon.png',
+  ]),{images:[],skipped:4});
+  assert.deepEqual(f.requests.map(request=>request.path),['/redirect-private.png','/redirect-http.png']);
+  assert.deepEqual(f.lookups.map(({host})=>host),[
+    'private.example.net.','cdn.example.net.','local.example.net.','cdn.example.net.',
+  ]);
+  assert.deepEqual(await f.fetchCaptureImages(PAGE_URL,[
+    'https://localhost/image.png','https://[::ffff:7f00:1]/cache.png',
+    'https://key@static.example.net/icon.png','https://static.example.net:8080/icon.png',
+  ]),{images:[],skipped:4});
+  assert.equal(f.requests.length,2);
+  assert.equal((await f.fetchCaptureImages('http://capture.example.org/index.html',['http://static.example.net/icon.png'])).images.length,1);
+  assert.equal(f.requests.at(-1).port,80);
+});
+
+test('CDN image redirects recheck DNS and enforce the shared capture deadline',async()=>{
+  let lookups=0;
+  const f=fixture({lookup:async()=>++lookups===1?[PUBLIC_IPV4]:[PRIVATE_IPV4],routes:{
+    'cdn.example.net/image.png':()=>redirect('/moved.png'),
+  }});
+  assert.deepEqual(await f.fetchCaptureImages(PAGE_URL,['https://cdn.example.net/image.png']),{images:[],skipped:1});
+  assert.equal(lookups,2);
+  assert.equal(f.requests.length,1);
+
+  const dnsRequests=[];
+  const timed=fixture({timeoutMs:10,lookup:host=>{
+    dnsRequests.push(host);
+    return new Promise(()=>{});
+  }});
+  const keepAlive=setTimeout(()=>{},1000);
+  try{
+    assert.deepEqual(await timed.fetchCaptureImages(PAGE_URL,['https://cdn.example.net/slow.png','/skipped.png']),{images:[],skipped:2});
+  }finally{clearTimeout(keepAlive);}
+  assert.deepEqual(dnsRequests,['cdn.example.net.']);
+  assert.equal(timed.requests.length,0);
 });
 
 test('image fetching rejects restricted DNS answers and caller cancellation before making any request',async()=>{

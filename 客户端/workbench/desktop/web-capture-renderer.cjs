@@ -57,9 +57,10 @@ function normalizeImages(rows,page){
     let url;
     try{url=new URL(row?.url);}catch{throw fail('网页图片地址无效');}
     url.hash='';
-    if(!['http:','https:'].includes(url.protocol)||url.origin!==page.origin||url.username||url.password||
+    if(!['http:','https:'].includes(url.protocol)||(url.port&&url.origin!==page.origin)||
+      (page.protocol==='https:'&&url.protocol!=='https:')||url.username||url.password||
       url.href.length>2048||seen.has(url.href))
-      throw fail('网页图片须来自当前网页的同一公开来源');
+      throw fail('网页图片地址与当前捕获不兼容');
     const {id,contentType,width,height,base64}=row;
     if(!/^[a-f0-9]{64}$/.test(id)||!['image/png','image/jpeg'].includes(contentType)||
       ![width,height].every(size=>Number.isInteger(size)&&size>=1&&size<=4096)||
@@ -91,15 +92,17 @@ function normalizeCaptureInput(input){
   let cssBytes=0;
   const seen=new Set();
   const safeStylesheets=stylesheets.map(row=>{
-    let stylesheet;
-    try{stylesheet=new URL(row?.url);}catch{throw fail('样式表地址无效');}
+    let stylesheet,base;
+    try{stylesheet=new URL(row?.url);base=new URL(row?.baseUrl??stylesheet.href);}catch{throw fail('样式表地址无效');}
     stylesheet.hash='';
+    base.hash='';
     if(!['http:','https:'].includes(stylesheet.protocol)||stylesheet.origin!==page.origin||
-      stylesheet.username||stylesheet.password||typeof row.css!=='string'||seen.has(stylesheet.href))
+      stylesheet.username||stylesheet.password||base.origin!==stylesheet.origin||base.username||base.password||
+      typeof row.css!=='string'||seen.has(stylesheet.href))
       throw fail('样式表须来自当前网页的同一公开来源');
     seen.add(stylesheet.href);
     cssBytes+=Buffer.byteLength(row.css);
-    return {url:stylesheet.href,css:row.css};
+    return {url:stylesheet.href,baseUrl:base.href,css:row.css};
   });
   if(cssBytes>maxCSSBytes)throw fail('样式表合计超过 512 KB',413);
   const images=normalizeImages(input.images??[],page);
@@ -119,29 +122,57 @@ async function captureLayout(input){
   const structural=new Set(['HEADER','MAIN','NAV','SECTION','ARTICLE','ASIDE','FOOTER','UL','OL','TABLE','FIELDSET']);
   const source=document.createElement('template');
   source.innerHTML=input.html;
-  const styles=new Map(input.stylesheets.map(({url,css})=>[url,css]));
+  const styles=new Map(input.stylesheets.map(row=>[row.url,row]));
   const images=new Map(input.images.map(image=>[image.url,image]));
   const stylesheetUrls=[];
   const imageUrls=[];
-  const pendingImages=[];
+  const pendingImages=new Map();
+  const backgroundMarkers=new Map();
+  const markerOffset=Math.floor(Math.random()*100000)+1000;
   const decodedImages=new Map();
+  const decodedBackgrounds=new Map();
   const warnings=new Set();
-  const parsedOrigin=new URL(input.url).origin;
+  const page=new URL(input.url);
+  const parsedOrigin=page.origin;
   const title=source.content.querySelector('title')?.textContent.trim().slice(0,160)||new URL(input.url).hostname;
   const htmlNamespace='http://www.w3.org/1999/xhtml';
   const resourcePattern=/(?:^|[^\w-])(?:url|(?:-webkit-)?image-set|image|src)\s*\(/i;
   // img-src permits only data URLs at the document level. Remove CSS resource
   // values before any authored stylesheet or element enters the live document,
   // including escaped URL functions and substitutions through custom properties.
-  function containsResource(value){
-    const decoded=value.replace(/\\([\da-f]{1,6})(?:\r\n|[ \t\r\n\f])?|\\([^\r\n\f])/gi,(_,hex,escaped)=>{
+  function decodeCSS(value){
+    return value.replace(/\\([\da-f]{1,6})(?:\r\n|[ \t\r\n\f])?|\\([^\r\n\f])/gi,(_,hex,escaped)=>{
       if(!hex)return escaped;
       const code=parseInt(hex,16);
       return code>0&&code<=0x10ffff?String.fromCodePoint(code):'\ufffd';
     });
-    return resourcePattern.test(decoded);
   }
-  function removeStyleResources(declarations){
+  const containsResource=value=>resourcePattern.test(decodeCSS(value));
+  function imageURL(value,base){
+    try{
+      const url=new URL(value,base);
+      url.hash='';
+      return ['http:','https:'].includes(url.protocol)&&(!url.port||url.origin===parsedOrigin)&&
+        (page.protocol!=='https:'||url.protocol==='https:')&&!url.username&&!url.password&&url.href.length<=2048?url.href:null;
+    }catch{return null;}
+  }
+  function backgroundURL(value,base){
+    const match=/^url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^\s()"']+))\s*\)$/i.exec(value);
+    const address=match?decodeCSS(match[1]??match[2]??match[3]).trim():'';
+    return address&&!address.startsWith('#')?imageURL(address,base):null;
+  }
+  function sanitizeStyle(declarations,base){
+    const image=declarations.getPropertyValue('background-image');
+    if(image&&containsResource(image)){
+      const url=backgroundURL(image,base);
+      if(url&&backgroundMarkers.size<12000){
+        // An inert gradient token preserves the browser's normal cascade.
+        // Only the approved asset is decoded later, outside authored styles.
+        const marker=`linear-gradient(rgba(1, 2, 3, 0) ${markerOffset}px, rgba(4, 5, 6, 0) ${backgroundMarkers.size+1}px)`;
+        backgroundMarkers.set(marker,url);
+        declarations.setProperty('background-image',marker,declarations.getPropertyPriority('background-image'));
+      }
+    }
     for(const key of [...declarations]){
       if(containsResource(declarations.getPropertyValue(key))){
         declarations.removeProperty(key);
@@ -149,13 +180,13 @@ async function captureLayout(input){
       }
     }
   }
-  function safeStyles(css){
+  function safeStyles(css,base){
     const sheet=new CSSStyleSheet();
     sheet.replaceSync(css);
     function clean(container){
       for(let i=container.cssRules.length-1;i>=0;i--){
         const rule=container.cssRules[i];
-        if(rule.style)removeStyleResources(rule.style);
+        if(rule.style)sanitizeStyle(rule.style,base);
         if(rule.cssRules)clean(rule);
         else if(!rule.style&&containsResource(rule.cssText))container.deleteRule(i);
       }
@@ -170,7 +201,7 @@ async function captureLayout(input){
     for(const {name,value} of from.attributes){
       if(staticAttrs.has(name)||/^(?:data|aria)-[\w-]+$/.test(name))to.setAttribute(name,value);
     }
-    removeStyleResources(to.style);
+    sanitizeStyle(to.style,input.url);
   };
   for(const [tag,element] of [['html',document.documentElement],['body',document.body]]){
     const opening=input.html.match(new RegExp('<'+tag+'(?=[\\s/>])(?:"[^"]*"|\'[^\']*\'|[^"\'>])*?>','i'));
@@ -180,10 +211,10 @@ async function captureLayout(input){
       if(attrs.content.firstElementChild)copyAttrs(attrs.content.firstElementChild,element);
     }
   }
-  function installStyle(css,media){
+  function installStyle(css,media,base=input.url){
     const style=document.createElement('style');
     if(media)style.media=media;
-    style.textContent=safeStyles(css);
+    style.textContent=safeStyles(css,base);
     document.head.append(style);
   }
   function addStylesheet(element){
@@ -198,24 +229,43 @@ async function captureLayout(input){
     }
     url.hash='';
     if(!stylesheetUrls.includes(url.href)&&stylesheetUrls.length<4)stylesheetUrls.push(url.href);
-    if(styles.has(url.href))installStyle(styles.get(url.href),element.getAttribute('media'));
+    const approved=styles.get(url.href);
+    if(approved)installStyle(approved.css,element.getAttribute('media'),approved.baseUrl);
     else warnings.add('部分样式表未加载');
   }
+  function deterministicSrcset(value){
+    return /^([^\s,]+)(?:\s+1(?:\.0+)?x)?$/.exec(value.trim())?.[1];
+  }
   function collectImage(node,element){
-    if(node.hasAttribute('srcset')||node.closest('picture')){
-      warnings.add('响应式图片暂未纳入捕获');
-      return;
+    let src;
+    const responsiveWarning=()=>warnings.add('无法精确重建的响应式图片未纳入捕获');
+    if(node.parentElement?.localName==='picture'){
+      for(const candidate of node.parentElement.children){
+        if(candidate===node)break;
+        const candidates=candidate.localName==='source'&&candidate.getAttribute('srcset');
+        if(!candidates||candidates.trim()==='')continue;
+        const media=candidate.getAttribute('media');
+        if(media&&!window.matchMedia(media).matches)continue;
+        const type=candidate.getAttribute('type')?.trim().toLowerCase();
+        if(type&&!['image/png','image/jpeg'].includes(type)){responsiveWarning();return;}
+        src=deterministicSrcset(candidates);
+        if(!src){responsiveWarning();return;}
+        break;
+      }
     }
-    const src=node.getAttribute('src')?.trim();
+    const srcset=node.getAttribute('srcset')?.trim();
+    if(!src&&srcset){
+      src=deterministicSrcset(srcset);
+      if(!src){responsiveWarning();return;}
+    }
+    src??=node.getAttribute('src')?.trim();
     if(!src)return;
-    let url;
-    try{url=new URL(src,input.url);}catch{return;}
-    url.hash='';
-    if(!['http:','https:'].includes(url.protocol)||url.origin!==parsedOrigin||url.username||url.password||url.href.length>2048){
-      warnings.add('跨站或非公开图片未纳入捕获');
+    const url=imageURL(src,input.url);
+    if(!url){
+      warnings.add('地址不受支持的网页图片未纳入捕获');
       return;
     }
-    pendingImages.push({element,url:url.href});
+    pendingImages.set(element,url);
   }
   const fragment=document.createDocumentFragment();
   let examined=0;
@@ -254,34 +304,88 @@ async function captureLayout(input){
     copy(node,fragment,0);
   }
   document.body.replaceChildren(fragment);
+  function elementBox(rect,style,kind){
+    if(kind==='border-box')return rect;
+    if(kind!=='padding-box'&&kind!=='content-box')return null;
+    const inset=side=>(parseFloat(style[`border${side}Width`])||0)+(kind==='content-box'?(parseFloat(style[`padding${side}`])||0):0);
+    const left=rect.left+inset('Left'),top=rect.top+inset('Top');
+    const right=rect.left+rect.width-inset('Right'),bottom=rect.top+rect.height-inset('Bottom');
+    return {left,top,right,bottom,width:right-left,height:bottom-top};
+  }
+  function backgroundGeometry(rect,style){
+    const repeats=style.backgroundRepeat.split(/\s+/);
+    const supportedRepeat=style.backgroundSize==='cover'
+      ? repeats.every(value=>['repeat','no-repeat','repeat-x','repeat-y'].includes(value))
+      : repeats.every(value=>value==='no-repeat');
+    if(!['cover','contain'].includes(style.backgroundSize)||style.backgroundPosition!=='50% 50%'||
+      style.backgroundAttachment!=='scroll'||style.backgroundBlendMode!=='normal'||!supportedRepeat)return null;
+    const area=elementBox(rect,style,style.backgroundOrigin),clip=elementBox(rect,style,style.backgroundClip);
+    if(!area||!clip||area.width<0.01||area.height<0.01||
+      !['left','top','width','height'].every(key=>Math.abs(area[key]-clip[key])<0.01))return null;
+    const radii=[style.borderTopLeftRadius,style.borderTopRightRadius,style.borderBottomRightRadius,style.borderBottomLeftRadius];
+    if(!radii.every(radius=>radius===radii[0])||!/^\d+(?:\.\d+)?px$/.test(radii[0])||
+      (parseFloat(radii[0])&&(area.width!==rect.width||area.height!==rect.height)))return null;
+    return {area,imageScaleMode:style.backgroundSize==='cover'?'FILL':'FIT'};
+  }
+  const motionCache=new WeakMap(),backgroundEffectsCache=new WeakMap();
+  function unsupportedImageMotion(element){
+    if(!element)return false;
+    if(motionCache.has(element))return motionCache.get(element);
+    const style=getComputedStyle(element);
+    const unsupported=style.animationName.split(',').some(name=>name.trim()!=='none')||
+      [style.transform,style.translate,style.rotate,style.scale,style.perspective].some(value=>value&&value!=='none')||
+      (Number(style.zoom)>0&&Number(style.zoom)!==1)||unsupportedImageMotion(element.parentElement);
+    motionCache.set(element,unsupported);
+    return unsupported;
+  }
+  function unsupportedBackgroundEffects(element){
+    if(!element)return false;
+    if(backgroundEffectsCache.has(element))return backgroundEffectsCache.get(element);
+    const style=getComputedStyle(element);
+    const unsupported=Number(style.opacity)!==1||style.mixBlendMode!=='normal'||style.filter!=='none'||
+      unsupportedBackgroundEffects(element.parentElement);
+    backgroundEffectsCache.set(element,unsupported);
+    return unsupported;
+  }
   const activeImages=[];
-  const animated=new Set();
-  for(const {element,url} of pendingImages){
-    if(!element.checkVisibility({opacityProperty:true,visibilityProperty:true}))continue;
+  function loadApprovedImage(element,url,background=false){
     if(!imageUrls.includes(url)){
-      if(imageUrls.length>=4){warnings.add('仅捕获前 4 张同源图片');continue;}
+      if(imageUrls.length>=4){warnings.add('仅捕获前 4 张网页图片');return;}
       imageUrls.push(url);
     }
     const asset=images.get(url);
-    if(!asset){warnings.add('部分网页图片未加载');continue;}
-    if(activeImages.length>=59)continue;
-    for(let ancestor=element;ancestor;ancestor=ancestor.parentElement){
-      if(getComputedStyle(ancestor).animationName.split(',').some(name=>name.trim()!=='none')){
-        animated.add(element);
-        break;
-      }
+    if(!asset){warnings.add('部分网页图片未加载');return;}
+    if(activeImages.length>=59)return;
+    const probe=background?new Image():element;
+    probe.src=asset.dataURL;
+    activeImages.push({element,probe,asset,background});
+  }
+  const unsupportedBackground='部分背景图片因定位、平铺、裁剪或样式效果未导入';
+  if(backgroundMarkers.size&&backgroundMarkers.has(getComputedStyle(document.documentElement).backgroundImage))
+    warnings.add('HTML 根元素的背景图片未纳入捕获');
+  const imageElements=backgroundMarkers.size?[document.body,...document.body.querySelectorAll('*')]:pendingImages.keys();
+  for(const element of imageElements){
+    if(!element.checkVisibility({opacityProperty:true,visibilityProperty:true}))continue;
+    const style=getComputedStyle(element),background=backgroundMarkers.get(style.backgroundImage),picture=pendingImages.get(element);
+    if(!background&&!picture)continue;
+    if(unsupportedImageMotion(element)){
+      warnings.add('包含动画或 CSS 变形的图片未纳入捕获');
+      continue;
     }
-    element.src=asset.dataURL;
-    activeImages.push({element,asset});
+    if(background){
+      if(!backgroundGeometry(element.getBoundingClientRect(),style)||unsupportedBackgroundEffects(element))warnings.add(unsupportedBackground);
+      else loadApprovedImage(element,background,true);
+    }
+    if(picture)loadApprovedImage(element,picture);
   }
   installStyle('*,*::before,*::after { animation: none !important; transition: none !important; }');
-  await Promise.all(activeImages.map(async({element,asset})=>{
-    try{await element.decode();}catch{warnings.add('部分网页图片无法解码');return;}
-    if(element.naturalWidth!==asset.width||element.naturalHeight!==asset.height){
+  await Promise.all(activeImages.map(async({element,probe,asset,background})=>{
+    try{await probe.decode();}catch{warnings.add('部分网页图片无法解码');return;}
+    if(probe.naturalWidth!==asset.width||probe.naturalHeight!==asset.height){
       warnings.add('部分网页图片实际尺寸未通过核对');
       return;
     }
-    decodedImages.set(element,asset);
+    (background?decodedBackgrounds:decodedImages).set(element,asset);
   }));
 
   const maxNodes=59,maxDepth=7,maxHeight=12000,maxTextLength=2000,maxTextTotal=24000;
@@ -385,16 +489,8 @@ async function captureLayout(input){
     const cornerRadius=round(Math.min(10000,parseFloat(radii[0]),rect.width/2,rect.height/2));
     return cornerRadius>0?{cornerRadius}:{};
   }
-  function contentBox(rect,style){
-    const inset=(border,padding)=>(parseFloat(style[border])||0)+(parseFloat(style[padding])||0);
-    const left=rect.left+inset('borderLeftWidth','paddingLeft');
-    const top=rect.top+inset('borderTopWidth','paddingTop');
-    const right=rect.left+rect.width-inset('borderRightWidth','paddingRight');
-    const bottom=rect.top+rect.height-inset('borderBottomWidth','paddingBottom');
-    return box({left,top,right,bottom,width:right-left,height:bottom-top});
-  }
   function imageLayer(element,asset,rect,style,anchor,transformed,output){
-    if(animated.has(element)||transformed){
+    if(transformed){
       warnings.add('包含动画或 CSS 变形的图片未纳入捕获');
       return;
     }
@@ -402,7 +498,7 @@ async function captureLayout(input){
       warnings.add('非居中定位的图片未纳入捕获');
       return;
     }
-    let imageBox=contentBox(rect,style);
+    let imageBox=box(elementBox(rect,style,'content-box'));
     if(!imageBox)return;
     const {width,height}=imageBox;
     const sameRatio=Math.abs(width*asset.height/asset.width-height)<=0.5;
@@ -439,25 +535,35 @@ async function captureLayout(input){
     if(style.display==='none'||Number(style.opacity)===0||style.contentVisibility==='hidden')return;
     const transformed=ancestorTransformed||[style.transform,style.translate,style.rotate,style.scale,style.perspective]
       .some(value=>value&&value!=='none')||(Number(style.zoom)>0&&Number(style.zoom)!==1);
-    const rect=style.visibility==='visible'?box(element.getBoundingClientRect()):null;
+    const measuredRect=style.visibility==='visible'?element.getBoundingClientRect():null;
+    const rect=box(measuredRect);
     const color=rect&&rgb(style.backgroundColor);
     const fill=element===document.body&&!htmlFill?undefined:color;
-    if(rect&&style.backgroundImage!=='none')warnings.add('渐变和背景图片未重建');
+    const sourceBackground=backgroundMarkers.get(style.backgroundImage);
+    if(rect&&style.backgroundImage!=='none'&&!sourceBackground)warnings.add('渐变和背景图片未重建');
+    const background=rect&&sourceBackground&&decodedBackgrounds.get(element);
+    const backgroundBox=background&&!transformed?backgroundGeometry(measuredRect,style):null;
+    if(background&&!backgroundBox)warnings.add(unsupportedBackground);
     const tag=element.tagName.toLowerCase();
     const label=(element.getAttribute('aria-label')||element.id||tag).trim().slice(0,100)||tag;
     const sizable=Boolean(rect&&element.firstChild);
     let frame=null;
-    if(depth<maxDepth&&sizable&&(fill||structural.has(element.tagName))){
+    if(depth<maxDepth&&sizable&&(fill||backgroundBox||structural.has(element.tagName))){
       frame={type:'FRAME',name:label,...geometry(rect,anchor),...(fill&&{fill,...corner(rect,style)}),children:[]};
       push(output,frame);
     }else if(fill){
       push(output,{type:'RECTANGLE',name:label,...geometry(rect,anchor),fill,...corner(rect,style)});
     }
-    const asset=decodedImages.get(element);
-    if(asset&&rect)imageLayer(element,asset,rect,style,anchor,transformed,output);
     const children=frame?frame.children:output;
     const relativeTo=frame?rect:anchor;
     const childDepth=frame?depth+1:depth;
+    if(backgroundBox){
+      const imageBox=box(backgroundBox.area);
+      if(imageBox)push(children,{type:'RECTANGLE',name:`${label.slice(0,90)} 背景图片`,...geometry(imageBox,relativeTo),
+        ...corner(imageBox,style),imageId:background.id,imageScaleMode:backgroundBox.imageScaleMode});
+    }
+    const asset=decodedImages.get(element);
+    if(asset&&rect)imageLayer(element,asset,rect,style,relativeTo,transformed,children);
     for(let child=element.firstChild;child;child=child.nextSibling){
       if(count>=maxNodes){layerLimit=true;break;}
       if(child.nodeType===Node.TEXT_NODE)addText(child,style,relativeTo,children);

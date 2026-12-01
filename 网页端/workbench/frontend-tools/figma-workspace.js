@@ -1260,7 +1260,7 @@ function renderWebCaptureControls(){
   $('figma-web-capture-width').disabled=writing;
   const supportsImages=webCaptureSupportsImages(target);
   $('figma-web-capture-images').disabled=writing||!supportsImages;
-  $('figma-web-capture-image-note').textContent=supportsImages?'同源 PNG、JPEG':'需要在当前稿件运行新版 Astrix Bridge';
+  $('figma-web-capture-image-note').textContent=supportsImages?'公开 PNG、JPEG，含部分背景图':'需要在当前稿件运行新版 Astrix Bridge';
   const previewButton=$('figma-web-capture-preview');
   previewButton.disabled=writing||!target||!available;
   previewButton.textContent=panel.read&&!panel.read.region?'重新预览':'生成预览';

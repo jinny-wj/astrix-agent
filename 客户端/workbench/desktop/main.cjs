@@ -291,14 +291,19 @@ function installBridge() {
       const document=await fetchWebCapturePart('document',{url},signal);
       const captured=await renderWebCapture({...document,width},{signal});
       const stylesheetUrls=captured.stylesheetUrls||[];
-      const imageUrls=includeImages?captured.imageUrls||[]:[];
-      const [css,pictures]=await Promise.all([
-        stylesheetUrls.length?fetchWebCapturePart('stylesheets',{url:document.url,urls:stylesheetUrls},signal):{stylesheets:[],skipped:0},
-        imageUrls.length?fetchWebCapturePart('images',{url:document.url,urls:imageUrls},signal):{images:[],skipped:0},
-      ]);
-      const measured=css.stylesheets.length||pictures.images.length
-        ? await renderWebCapture({...document,stylesheets:css.stylesheets,images:pictures.images,width},{signal})
-        : captured;
+      const css=stylesheetUrls.length
+        ? await fetchWebCapturePart('stylesheets',{url:document.url,urls:stylesheetUrls},signal)
+        : {stylesheets:[],skipped:0};
+      const styledDocument={...document,stylesheets:css.stylesheets,width};
+      // External styles can hide earlier image candidates or reveal new ones.
+      const styled=css.stylesheets.length?await renderWebCapture(styledDocument,{signal}):captured;
+      signal.throwIfAborted();
+      const imageUrls=includeImages?styled.imageUrls||[]:[];
+      const pictures=imageUrls.length
+        ? await fetchWebCapturePart('images',{url:document.url,urls:imageUrls},signal)
+        : {images:[],skipped:0};
+      const measured=pictures.images.length?await renderWebCapture({...styledDocument,images:pictures.images},{signal}):styled;
+      signal.throwIfAborted();
       const {stylesheetUrls:_styles,imageUrls:_images,warnings=[],...result}=measured;
       const usedImages=new Set();
       function collect(nodes){

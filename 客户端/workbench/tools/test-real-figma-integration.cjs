@@ -9,7 +9,8 @@ const root=path.resolve(__dirname,'..'),port=4361,origin='http://127.0.0.1:'+por
 const checkDesignPanelsOnly=process.argv.includes('--design-panels');
 const captureScreenshots=!process.argv.includes('--skip-screenshots');
 const checkWebCaptureRegion=process.argv.includes('--web-capture-region');
-const checkWebCaptureImages=process.argv.includes('--web-capture-images');
+const checkWebCaptureBackground=process.argv.includes('--web-capture-background');
+const checkWebCaptureImages=checkWebCaptureBackground||process.argv.includes('--web-capture-images');
 const checkPublicWebCapture=checkWebCaptureRegion||checkWebCaptureImages||process.argv.includes('--web-capture');
 process.env.M0_LOCAL_PROFILE='real-figma-integration';process.env.M0_LOCAL_PORT=String(port);
 process.env.M0_LOCAL_DATA_DIR=path.join(root,'.local-data/real-figma-integration');process.env.M0_LOCAL_WORKSPACE=path.join(process.env.M0_LOCAL_DATA_DIR,'workspace');delete process.env.M0_LOCAL_URL;
@@ -61,7 +62,37 @@ function selectFixtureLayers(nodes) {
   plugin.figma.ui.postMessage({type:'selection-snapshot', snapshot:plugin.snapshot()});
 }
 
-async function checkEditableWebCapture() {
+function useStyledWebCaptureFixture(){
+  const url='https://example.com/astrix-styled-capture/';
+  const stylesheet=new URL('layout.css',url).href;
+  const image='https://www.w3.org/Graphics/PNG/png_48.png';
+  const title='Astrix Styled Capture Fixture';
+  const heading='Astrix editable heading';
+  const html=`<!doctype html><title>${title}</title><link rel="stylesheet" href="layout.css">
+    ${Array.from({length:4},(_,index)=>`<img class="suppressed" src="placeholder-${index}.png" width="24" height="24">`).join('')}
+    <section id="featured" aria-label="Image card"><h1>${heading}</h1></section>`;
+  const css=`body{margin:0}.suppressed{display:none}
+    #featured{width:320px;height:160px;background:#eef2ff url("${image}") center / cover no-repeat}
+    h1{margin:0;padding:24px;font-size:24px;color:#182a44}`;
+  const calls=[];
+  const fetchUnmodified=global.fetch;
+  global.fetch=(input,options)=>{
+    const route=new URL(input instanceof Request?input.url:input);
+    const part=route.origin===origin&&route.pathname.match(/^\/__local\/figma\/web-capture\/(document|stylesheets|images)$/)?.[1];
+    if(!part||typeof options?.body!=='string')return fetchUnmodified(input,options);
+    const body=JSON.parse(options.body);
+    if(body.url!==url)return fetchUnmodified(input,options);
+    calls.push({part,urls:body.urls});
+    if(part==='document')return Promise.resolve(Response.json({url,html}));
+    if(part==='stylesheets')return Promise.resolve(Response.json({stylesheets:[{url:stylesheet,css}],skipped:0}));
+    // The desktop test deliberately leaves the image request on the real
+    // local service and W3C origin to verify its public cross-origin fetch.
+    return fetchUnmodified(input,options);
+  };
+  return {url,stylesheet,image,calls,title,heading,restore:()=>{global.fetch=fetchUnmodified;}};
+}
+
+async function checkEditableWebCapture(fixture) {
   const startingNodes=new Set(plugin.page.children.map(node=>node.id));
   const toolbarOpened=await main(`(() => {
     const button=document.querySelector('.figma-web-capture-btn,button[aria-label="网页捕获"]');
@@ -73,7 +104,7 @@ async function checkEditableWebCapture() {
   await until(()=>frame("document.getElementById('figma-web-capture-dialog').open"),'The design workbench opens the editable web capture dialog');
   if(checkWebCaptureImages)await until(()=>frame("!document.getElementById('figma-web-capture-images').disabled&&document.getElementById('figma-web-capture-images').checked"),
     'The paired Bridge enables the webpage image option');
-  const address=checkWebCaptureImages?'https://www.w3.org/Graphics/PNG/':'https://example.com/';
+  const address=fixture?.url||(checkWebCaptureImages?'https://www.w3.org/Graphics/PNG/':'https://example.com/');
   await frame(`(() => {
     const url=document.getElementById('figma-web-capture-url');
     url.value=${JSON.stringify(address)};
@@ -92,9 +123,17 @@ async function checkEditableWebCapture() {
   },'Public test page preview is ready for an explicit import',35000).catch(async error=>{
     throw Error(error.message+' '+await frame("document.getElementById('figma-web-capture-feedback').textContent"));
   });
-  report.assertions.publicCapturePreviewWithoutWrite=(checkWebCaptureImages
-    ? ready.images.length>0&&/PNG|Portable Network Graphics/i.test(ready.title)
+  report.assertions.publicCapturePreviewWithoutWrite=(fixture
+    ? ready.images.length===1&&ready.title===fixture.title&&ready.texts.includes(fixture.heading)
+    : checkWebCaptureImages?ready.images.length>0&&/PNG|Portable Network Graphics/i.test(ready.title)
     : ready.texts.some(text=>text.includes('documentation'))&&ready.title==='Example Domain')&&plugin.page.children.length===startingNodes.size;
+  if(fixture){
+    report.assertions.publicCaptureUsesStyledImageCandidates=JSON.stringify(fixture.calls)===JSON.stringify([
+      {part:'document'},
+      {part:'stylesheets',urls:[fixture.stylesheet]},
+      {part:'images',urls:[fixture.image]},
+    ]);
+  }
   let region;
   if(checkWebCaptureRegion){
     region=await frame(`(() => {
@@ -132,7 +171,7 @@ async function checkEditableWebCapture() {
   const imported=[];
   while(children.length){const node=children.shift();imported.push(node);children.push(...(node.children||[]));}
   const raster=imported.find(node=>node.type==='RECTANGLE'&&node.fills?.some(paint=>paint.type==='IMAGE'));
-  const text=imported.find(node=>node.type==='TEXT'&&node.characters.includes('documentation')&&ready.texts.includes(node.characters));
+  const text=imported.find(node=>node.type==='TEXT'&&node.characters.includes(fixture?.heading||'documentation')&&ready.texts.includes(node.characters));
   report.assertions.publicCaptureRealEditableLayers=root?.type==='FRAME'&&root.parent===plugin.page&&
     Boolean(checkWebCaptureImages?raster:text)&&
     plugin.page.children.length===startingNodes.size+1;
@@ -140,6 +179,10 @@ async function checkEditableWebCapture() {
     const paint=raster?.fills.find(paint=>paint.type==='IMAGE');
     const applied=plugin.imageCreations.find(image=>image.hash===paint?.imageHash);
     report.assertions.publicCaptureRasterMatchesPreview=Boolean(applied)&&ready.images.includes('data:image/png;base64,'+applied.bytes.toString('base64'));
+    if(fixture){
+      report.assertions.publicCaptureBackgroundKeepsEditableText=Boolean(raster&&text)&&paint.scaleMode==='FILL'&&
+        raster.parent===text.parent&&raster.parent.children.indexOf(raster)<raster.parent.children.indexOf(text);
+    }
   }
   if(region){
     const clippedLayer=checkWebCaptureImages?raster:text;
@@ -602,7 +645,8 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   await checkChatSelection();
   await checkDesignPanelSwitch(host,remote);
   if(checkPublicWebCapture){
-    await checkEditableWebCapture();
+    const fixture=checkWebCaptureBackground?useStyledWebCaptureFixture():null;
+    try{await checkEditableWebCapture(fixture);}finally{fixture?.restore();}
     if(!Object.values(report.assertions).every(Boolean))throw Error('A public page capture assertion failed');
     return await finish(true);
   }

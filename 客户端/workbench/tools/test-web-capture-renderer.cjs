@@ -121,7 +121,7 @@ async function test(){
         <img class="warning anim" alt="Animated" src="/hero.png">
         <img class="warning" alt="Stretched" src="/hero.png" style="object-fit:fill">
         <img class="warning" alt="Srcset" src="/ignored.png" srcset="/ignored2.png 2x">
-        <picture><source srcset="/ignored3.png"><img class="warning" alt="Picture" src="/ignored.png"></picture>
+        <picture><source srcset="/ignored3.png 1x, /ignored4.png 2x"><img class="warning" alt="Picture" src="/ignored.png"></picture>
         <img class="warning" alt="Data" src="${cssData}" onload="fetch('/event')">
         <img class="warning" alt="Foreign" src="http://localhost:${server.address().port}/foreign.png">
         <img style="display:none" alt="Hidden" src="/hidden.png">
@@ -140,14 +140,14 @@ async function test(){
       ['RECTANGLE','Natural',45,186,60,40,jpeg.id,'FIT',undefined],
     ]);
     assert.equal(imageNodes.find(node=>node.text==='Pseudo CSS blocked').y,imageNodes.find(node=>node.text==='Reference text').y);
-    for(const warning of ['响应式图片暂未纳入捕获','跨站或非公开图片未纳入捕获','包含动画或 CSS 变形的图片未纳入捕获',
+    for(const warning of ['无法精确重建的响应式图片未纳入捕获','地址不受支持的网页图片未纳入捕获','包含动画或 CSS 变形的图片未纳入捕获',
       '非居中定位的图片未纳入捕获','拉伸填充的图片未纳入捕获'])
       assert.ok(offlineImages.warnings.includes(warning),warning);
     assert.ok(!offlineImages.warnings.includes('部分网页图片未加载'));
     await assert.rejects(capture({...imagePage,images:[{...png,id:'0'.repeat(64)}]}),/校验失败/);
     await assert.rejects(capture({...imagePage,images:[{...png,width:13}]}),/校验失败/);
     await assert.rejects(capture({...imagePage,images:[{...jpeg,contentType:'image/png'}]}),/校验失败/);
-    await assert.rejects(capture({...imagePage,images:[{...jpeg,url:'https://elsewhere.invalid/image.png'}]}),/同一公开来源/);
+    await assert.rejects(capture({...imagePage,images:[{...jpeg,url:'https://elsewhere.invalid:8443/image.png'}]}),/地址与当前捕获不兼容/);
     const pngBytes=Buffer.from(png.base64,'base64');
     const animationChunk=Buffer.alloc(12);
     animationChunk.write('acTL',4,'ascii');
@@ -164,6 +164,51 @@ async function test(){
     await assert.rejects(capture({...imagePage,images:[fullPixelBudget,jpeg]}),error=>error.status===413);
     const urlsLimited=await capture({...imagePage,html:Array.from({length:6},(_,i)=>`<img src="/image-${i}.png" width="14" height="14">`).join('')});
     assert.deepEqual(urlsLimited.imageUrls,Array.from({length:4},(_,i)=>address+`/image-${i}.png`));
+    assert.ok(urlsLimited.warnings.includes('仅捕获前 4 张网页图片'));
+
+    const cdn=fixtureImage('https://assets.example.test/feature.png','png');
+    const relocated=fixtureImage(address+'/theme/contain.jpg','jpeg');
+    const selectedPicture=fixtureImage(address+'/wide.png','png');
+    const backgrounds={url:page.url,width:1000,html:`<!doctype html><style>
+      body {margin:0} #featured {position:relative;margin-left:30px;width:320px;height:160px;
+        background:#eef2ff url("${cdn.url}#hero") center / cover no-repeat;border-radius:8px}
+      #featured h1 {position:absolute;top:10px;left:11px;margin:0}
+      .overridden {background:url("/unused.png") center / cover no-repeat; width:80px; height:60px}
+      #override {background-image:none}
+      #noncenter {background:url("/unsupported.png") left top / cover no-repeat;width:80px;height:60px}
+      #round {background:url("/round.png") center / cover round;width:80px;height:60px}
+      #gradient {background:linear-gradient(white,black);height:20px}
+      #inline {width:100px;height:48px}
+      </style><link rel="stylesheet" href="/story/card.css">
+      <section id="featured"><h1>Editable title</h1></section><div id="inline"></div><div id="positioned"></div>
+      <div class="overridden" id="override"></div><div id="noncenter"></div><div id="round"></div><div id="gradient"></div>
+      <picture><source media="(max-width: 600px)" srcset="/narrow.png"><source media="(min-width: 601px)" type="image/png" srcset="/wide.png 1x">
+      <img width="18" height="12" alt="Picture media" src="/fallback.png"></picture>
+      <img width="12" height="8" alt="Single source" srcset="/wide.png" src="/fallback.png">`,stylesheets:[{
+      url:address+'/story/card.css',baseUrl:address+'/theme/redirected/card.css',
+      css:`#inline{background: url('../contain.jpg') center / contain no-repeat}
+        #positioned {box-sizing:border-box;width:140px;height:70px;padding:5px;border:2px solid transparent;
+          background:url('../contain.jpg') center / contain no-repeat content-box content-box}`,
+    }]};
+    const backgroundProbe=await capture(backgrounds);
+    assert.deepEqual(backgroundProbe.imageUrls,[cdn.url,relocated.url,selectedPicture.url]);
+    const backgroundResult=await capture({...backgrounds,images:[cdn,relocated,selectedPicture]});
+    const bgNodes=flatten(backgroundResult.nodes);
+    const group=bgNodes.find(node=>node.name==='featured');
+    assert.equal(group.type,'FRAME');
+    assert.equal(group.fill,'#eef2ff');
+    assert.deepEqual(group.children.map(node=>node.name),['featured 背景图片','Editable title']);
+    assert.deepEqual(group.children[0],{type:'RECTANGLE',name:'featured 背景图片',x:0,y:0,width:320,height:160,
+      cornerRadius:8,imageId:cdn.id,imageScaleMode:'FILL'});
+    assert.deepEqual(bgNodes.filter(node=>node.imageId===relocated.id).map(({name,width,height,imageScaleMode})=>[name,width,height,imageScaleMode]),[
+      ['inline 背景图片',100,48,'FIT'],['positioned 背景图片',126,56,'FIT'],
+    ]);
+    assert.ok(bgNodes.some(node=>node.name==='Picture media'&&node.imageId===selectedPicture.id));
+    assert.ok(bgNodes.some(node=>node.name==='Single source'&&node.imageId===selectedPicture.id));
+    for(const warning of ['渐变和背景图片未重建','部分背景图片因定位、平铺、裁剪或样式效果未导入'])
+      assert.ok(backgroundResult.warnings.includes(warning),warning);
+    const narrow=await capture({...backgrounds,width:400});
+    assert.deepEqual(narrow.imageUrls,[cdn.url,relocated.url,address+'/narrow.png',selectedPicture.url]);
     assert.deepEqual(requests,[]);
 
     const controller=new AbortController();

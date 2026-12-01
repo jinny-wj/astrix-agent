@@ -181,9 +181,9 @@ export function createPublicWebCapture({lookup=dnsLookup,request=optionsRequest,
         try{
           const url=parseURL(value,page);
           const sheet=await download(url,{kind:'css',maxBytes:MAX_CSS_BYTES,origin:page.origin,signal:scope,budget});
-          // Keep the identity of the link element. The offline renderer must
-          // apply the downloaded CSS at that link's original cascade position.
-          stylesheets.push({url:url.href,css:sheet.text});
+          // Preserve the link's cascade position and resolve relative assets
+          // against the final stylesheet URL after a same-origin redirect.
+          stylesheets.push({url:url.href,css:sheet.text,...(sheet.url!==url.href&&{baseUrl:sheet.url})});
         }catch{signal?.throwIfAborted();}
       }
       signal?.throwIfAborted();
@@ -200,9 +200,11 @@ export function createPublicWebCapture({lookup=dnsLookup,request=optionsRequest,
         if(!budget.remaining||pixels>=maxCaptureImagePixels||scope.aborted)break;
         try{
           const url=parseURL(value,page);
-          if(seen.has(url.href))continue;
+          if((page.protocol==='https:'&&url.protocol!=='https:')||seen.has(url.href))continue;
           seen.add(url.href);
-          const {bytes,contentType}=await download(url,{kind:'image',maxBytes:maxCaptureImageBytes,origin:page.origin,signal:scope,budget});
+          // A public CDN can serve an image declared by the page. Each hop
+          // still uses the anonymous, DNS-checked numeric connection.
+          const {bytes,contentType}=await download(url,{kind:'image',maxBytes:maxCaptureImageBytes,signal:scope,budget});
           const asset=captureImageAssetFromBytes(bytes,contentType);
           const size=asset.width*asset.height;
           if(size>maxCaptureImagePixels-pixels)continue;
