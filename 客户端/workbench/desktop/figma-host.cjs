@@ -470,7 +470,10 @@ class FigmaHostManager {
         this.committedNavigation=null;
         this.committedURL=null;
         this.committedProject=null;
-        this.finishNavigation(`Figma 页面加载失败（HTTP ${httpStatus}）。请重新打开或在 Figma 中查看。`);
+        const message=httpStatus===403?'Figma 拒绝了内嵌画布请求（HTTP 403）。可点击「在 Figma 打开」查看当前稿件。':
+          httpStatus===429?'Figma 请求过于频繁（HTTP 429）。请稍后重试，或点击「在 Figma 打开」。':
+          `Figma 页面加载失败（HTTP ${httpStatus}）。请重新打开或在 Figma 中查看。`;
+        this.finishNavigation(message);
         return;
       }
       this.committedURL=url;
@@ -660,7 +663,7 @@ class FigmaHostManager {
       }
     });
   }
-  show({url,bounds,projectId}={}) {
+  show({url,bounds,projectId,retryFailed=true}={}) {
     if(this.disposed)throw new Error('Figma 网页宿主已关闭');
     if(this.window.isDestroyed()||this.ownerContents.isDestroyed())return this.hide();
     const nextProject = projectId === undefined ? this.projectId : normalizeProjectId(projectId);
@@ -681,7 +684,9 @@ class FigmaHostManager {
     this.bounds = nextBounds;
     const inFlight = reuseView && this.loading && (sameLoadTarget(nextURL,this.initialNavigationURL) || sameLoadTarget(nextURL,this.requestedURL));
     const loaded = reuseView && this.committedNavigation===this.navigationGeneration && sameLoadTarget(nextURL,this.url) && this.view.webContents.getURL();
-    if (!inFlight && (!loaded || this.error)) this.navigate(nextURL);
+    const sameFailedTarget=reuseView&&sameProject&&this.error&&
+      (sameLoadTarget(nextURL,this.initialNavigationURL)||sameLoadTarget(nextURL,this.requestedURL)||sameLoadTarget(nextURL,this.url));
+    if (!inFlight && (!loaded || this.error) && !(sameFailedTarget&&retryFailed===false)) this.navigate(nextURL);
     else {
       if(loaded)this.committedProject=nextProject;
       this.applyBounds();

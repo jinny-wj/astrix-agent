@@ -499,7 +499,7 @@
       const same=!record.workspaceOpenId&&shown&&current===frame&&record.shownURL===record.url;
       current=frame;lastKey=key;pending=true;shown=true;const token=++sequence,url=record.url,projectId=record.projectId,version=record.version;activeRequest={frame,version};
       try{
-        const status=same?await native.updateBounds(bounds):await native.show({url,bounds,projectId});
+        const status=same?await native.updateBounds(bounds):await native.show({url,bounds,projectId,retryFailed:Boolean(record.workspaceOpenId)||record.shownURL===undefined});
         const superseded=version!==record.version;
         if(!superseded&&token===sequence){
           const workspaceOpenId=record.workspaceOpenId;
@@ -564,7 +564,7 @@
         try{const status=await account[action==='login'?'login':'getStatus']();send(frame,'figma-web-account',{action,status});}
         catch(error){send(frame,'figma-web-account',{action,error:error.message});}
       }
-      else if(['openExternal','revealBridgePlugin'].includes(payload.action))try{if(!native)throw Error('当前浏览器请直接打开 Figma，并从插件目录导入 Bridge。');await hide();await native[payload.action](payload.action==='openExternal'?payload.url:{projectId:record.projectId});}catch(error){send(frame,'host-error',{message:error.message});}
+      else if(['openExternal','revealBridgePlugin'].includes(payload.action))try{if(!native)throw Error('当前浏览器请直接打开 Figma，并从插件目录导入 Bridge。');if(payload.action==='openExternal')await native.openExternal(payload.url);else{await hide();await native.revealBridgePlugin({projectId:record.projectId});}}catch(error){send(frame,'host-error',{message:error.message});}
     });
     new MutationObserver(schedule).observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['class','style','open']});
     new ResizeObserver(schedule).observe(document.body);addEventListener('resize',schedule);addEventListener('scroll',schedule,true);addEventListener('visibilitychange',schedule);

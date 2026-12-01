@@ -608,6 +608,34 @@ test('only top-level document loads change the busy state or accept load outcome
   assert.equal(view.getVisible(),true);
 });
 
+test('passive resumes and opening the official app do not repeat a denied canvas request',async t=>{
+  const f=fixture(),url='https://www.figma.com/design/FixtureA/Fixture';
+  t.after(()=>f.manager.dispose());
+  f.manager.show({url,bounds});
+  const view=f.manager.view;
+  view.webContents.emit('did-navigate',event(),url,403,'Forbidden');
+  assert.match(f.manager.status().error,/内嵌画布请求（HTTP 403）/);
+  assert.equal(view.getVisible(),false);
+  await f.manager.openExternal(url);
+  assert.deepEqual(f.opened,[url]);
+  f.manager.hide();
+  const resumed=f.manager.show({url:url+'?t=tracking',bounds,retryFailed:false});
+  assert.match(resumed.error,/HTTP 403/);
+  assert.equal(resumed.loading,false);
+  assert.deepEqual(view.webContents.loads,[url]);
+
+  f.manager.show({url,bounds,retryFailed:true});
+  assert.deepEqual(view.webContents.loads,[url,url]);
+  view.webContents.emit('did-navigate',event(),url,429,'Too Many Requests');
+  assert.match(f.manager.status().error,/请求过于频繁（HTTP 429）/);
+  const differentFile='https://www.figma.com/design/FixtureB/Second';
+  f.manager.show({url:differentFile,bounds,retryFailed:false});
+  assert.deepEqual(view.webContents.loads,[url,url,differentFile]);
+  commitOfficialNavigation(view,differentFile);
+  assert.equal(f.manager.status().error,null);
+  assert.equal(view.getVisible(),true);
+});
+
 test('owner navigation prevents stale status requests from restoring the remote view on Projects',t=>{
   const f=fixture(),owner=f.window.webContents;
   t.after(()=>f.manager.dispose());

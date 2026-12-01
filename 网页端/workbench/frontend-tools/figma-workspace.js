@@ -373,6 +373,7 @@ function updateHostStatus(status){
     }
     pendingOpen=null;
   }
+  const previousError=state.host?.error;
   state.host=status;
   if(status.url&&status.fileKey&&!status.loading&&!status.error&&!['new','drafts','create'].includes(status.fileKey)){
     try{
@@ -386,8 +387,14 @@ function updateHostStatus(status){
   }
   void syncNativeLink();
   if(acknowledgingOpen)renderSelection();
-  $('host-status').textContent=status.error?'Figma 页面加载失败：'+status.error:status.recovering?'正在恢复 Figma 画布…':status.loading?'Figma 正在加载…':status.title?'Figma · '+status.title:'Figma 页面已打开 · 登录与插件状态独立';
-  if(status.error){$('host-description').textContent='真实 Figma 页面加载失败，可重试或在外部 Figma 打开。';notice(status.error,true);}
+  $('host-status').textContent=status.error|| (status.recovering?'正在恢复 Figma 画布…':status.loading?'Figma 正在加载…':status.title?'Figma · '+status.title:'Figma 页面已打开 · 登录与插件状态独立');
+  if(status.error){
+    $('host-description').textContent='当前稿件无法在 Astrix 内显示，可以在 Figma 中打开。';
+    if(status.error!==previousError||acknowledgingOpen)notice(status.error,true);
+  }else if(previousError){
+    $('host-description').textContent='正在打开真实 Figma 页面。';
+    if($('notice').textContent===previousError){clearTimeout(noticeTimer);$('notice').hidden=true;}
+  }
 }
 function applyDesktopServiceStatus(status){
   if(disposed||!['ready','recovering','failed'].includes(status?.state))return;
@@ -432,7 +439,7 @@ async function hostRequest(action,url=state.url){
     return;
   }
   if(!directNative){if(action==='openExternal'){window.open(parseURL(url).url,'_blank','noopener,noreferrer');return;}if(action==='revealBridgePlugin')notice('请从上方显示的本机插件目录导入 manifest.json。');return;}
-  try{if(action==='show'){directVersion++;hostWanted=true;await updateDirectHost(true);}else if(action==='hide'||action==='suspend'){hostWanted=false;hostShown=false;await directNative.hide();}else if(action==='resume'){hostWanted=true;await updateDirectHost(true);}else{hostShown=false;await directNative.hide();await directNative[action](action==='openExternal'?parseURL(url).url:{projectId});}}catch(error){if(action==='suspend')throw error;notice(error.message,true);}
+  try{if(action==='show'){directVersion++;hostWanted=true;await updateDirectHost(true);}else if(action==='hide'||action==='suspend'){hostWanted=false;hostShown=false;await directNative.hide();}else if(action==='resume'){hostWanted=true;await updateDirectHost(true);}else if(action==='openExternal'){await directNative.openExternal(parseURL(url).url);}else{hostShown=false;await directNative.hide();await directNative[action]({projectId});}}catch(error){if(action==='suspend')throw error;notice(error.message,true);}
 }
 async function switchDesignPane(pane){
   if(switchingPane||pane===designPane)return;
@@ -462,7 +469,7 @@ async function updateDirectHost(force=false){
   const rect=$('figma-native-host').getBoundingClientRect(),bounds={x:Math.round(rect.x),y:Math.round(rect.y),width:Math.round(rect.width),height:Math.round(rect.height)};if(bounds.width<20||bounds.height<20)return;
   const version=directVersion,url=state.url,workspaceOpenId=pendingOpen?.dispatched?pendingOpen.id:undefined;
   hostPending=true;directInFlightVersion=version;
-  try{const status=!hostShown||force?await directNative.show({url,bounds,projectId}):await directNative.updateBounds(bounds);hostShown=true;if(version===directVersion)updateHostStatus({...status,workspaceOpenId});if(version!==directVersion||!hostWanted||document.querySelector('dialog[open]')){hostShown=false;await directNative.hide();}}
+  try{const status=!hostShown||force?await directNative.show({url,bounds,projectId,retryFailed:Boolean(workspaceOpenId)||!state.host}):await directNative.updateBounds(bounds);hostShown=true;if(version===directVersion)updateHostStatus({...status,workspaceOpenId});if(version!==directVersion||!hostWanted||document.querySelector('dialog[open]')){hostShown=false;await directNative.hide();}}
   catch(error){
     if(workspaceOpenId&&pendingOpen?.id===workspaceOpenId)updateHostStatus({error:error.message,projectId,workspaceOpenId});
     else notice(error.message,true);

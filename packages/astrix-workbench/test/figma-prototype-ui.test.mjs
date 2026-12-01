@@ -7,18 +7,20 @@ import {parseFigmaFilePath} from '../../../网页端/workbench/frontend-tools/fi
 const source=readFileSync(new URL('../../../网页端/workbench/frontend-tools/figma-workspace.js',import.meta.url),'utf8')
   .replace(/^import \{parseFigmaFilePath\} from .*;\n/m,'');
 const fileKey='PrototypeFixture123';
+const fileURL='https://www.figma.com/design/'+fileKey;
 const sessionId='fixture-session';
 const sourceNode={id:'1:2',name:'开始按钮',type:'RECTANGLE',supports:{prototype:true}};
 const frames=[{id:'1:3',name:'详情页',type:'FRAME'},{id:'1:4',name:'完成页',type:'FRAME'}];
 
-function fixture(extraSupports={}){
-  const elements=new Map(),requests=[],bridgeReads=[];
+function fixture(extraSupports={}, {embedded=false}={}){
+  const elements=new Map(),requests=[],bridgeReads=[],hostRequests=[];
   const selected={...sourceNode,supports:{...sourceNode.supports,...extraSupports}};
   let content,selection={pageId:'0:1',revision:5,nodes:[selected]};
   let statusResponse;
   const window={},location=new URL('http://localhost:4317/figma-workspace.html?projectId=12');
+  const parent=embedded?{postMessage(message){if(message.type==='host-request')hostRequests.push(message.payload);}}:window;
   const scope={
-    window,parent:window,location,URL,URLSearchParams,structuredClone,parseFigmaFilePath,AbortController,AbortSignal,
+    window,parent,location,URL,URLSearchParams,structuredClone,parseFigmaFilePath,AbortController,AbortSignal,
     Option:class {constructor(text,value){this.text=text;this.value=value;}},
     document:{
       getElementById(id){
@@ -50,6 +52,11 @@ function fixture(extraSupports={}){
   };
   runInNewContext(source.slice(0,source.indexOf('new ResizeObserver'))+`
     state.ready=true;
+    if(parent!==window){
+      state.native=true;
+      setTargetURL(${JSON.stringify(fileURL)});
+      savedURL=state.url;
+    }
     state.fileKey='PrototypeFixture123';
     state.sessionId='fixture-session';
     state.sessions=[{fileKey:state.fileKey,sessionId:state.sessionId,online:true}];
@@ -59,16 +66,18 @@ function fixture(extraSupports={}){
     globalThis.readToolContext=context;
     globalThis.refreshBridge=poll;
     globalThis.openFile=key=>setTargetURL('https://www.figma.com/design/'+key);
+    globalThis.updateHost=updateHostStatus;
   `,scope);
   scope.updateSelection(selection);
   return {
-    elements,requests,bridgeReads,
+    elements,requests,bridgeReads,hostRequests,
     receipt(value){content={source:selected,pageId:'0:1',...value};},
     select(nodes){selection={...selection,revision:selection.revision+1,nodes};scope.updateSelection(selection);},
     serviceStatus:scope.serviceStatus,
     readToolContext:scope.readToolContext,
     refreshBridge:scope.refreshBridge,
     openFile:scope.openFile,
+    updateHost:scope.updateHost,
     setStatus(respond){statusResponse=respond;},
   };
 }
@@ -121,6 +130,39 @@ test('same-file plugin sessions require a choice and immediately clear the old c
   await f.refreshBridge();
   assert.equal(f.readToolContext().sessionId,'session-one');
   assert.deepEqual(Array.from(f.readToolContext().targetNodeIds),['1:7']);
+});
+
+test('reopening the same draft with a canvas load error preserves its live Bridge selection and pairing',async()=>{
+  const f=fixture({}, {embedded:true});
+  const pairingId='original-pairing';
+  const live={...onlineSession(fileKey,sessionId,'1:2'),pairingId};
+  f.setStatus(()=>Response.json({sessions:[live]}));
+  await f.refreshBridge();
+
+  await f.elements.get('open-form').onsubmit({preventDefault(){}});
+  const [open]=f.hostRequests;
+  assert.equal(open.action,'show');
+  assert.equal(open.url,fileURL);
+  assert.equal(f.elements.get('bridge-status').textContent,'写入插件已连接');
+  f.updateHost({available:true,projectId:'12',fileKey,url:fileURL,workspaceOpenId:open.workspaceOpenId,error:'HTTP 403'});
+  await f.refreshBridge();
+  assert.match(f.elements.get('host-status').textContent,/HTTP 403/);
+  assert.equal(f.elements.get('bridge-status').textContent,'写入插件已连接');
+  assert.equal(f.readToolContext().sessionId,sessionId);
+  assert.deepEqual(Array.from(f.readToolContext().targetNodeIds),['1:2']);
+
+  f.setStatus(()=>Response.json({sessions:[{...live,online:false}]}));
+  await f.refreshBridge();
+  assert.equal(f.readToolContext().sessionId,'');
+  assert.match(f.elements.get('session-select').items[0].text,/原会话离线/);
+
+  f.setStatus(()=>Response.json({sessions:[
+    {...onlineSession(fileKey,'unrelated-session','1:8'),pairingId:'different-pairing'},
+    {...onlineSession(fileKey,'resumed-session','1:9'),pairingId},
+  ]}));
+  await f.refreshBridge();
+  assert.equal(f.readToolContext().sessionId,'resumed-session');
+  assert.deepEqual(Array.from(f.readToolContext().targetNodeIds),['1:9']);
 });
 
 test('reads one selected prototype source and uses explicit compare-and-swap for add and replacement',async()=>{
