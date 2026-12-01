@@ -194,6 +194,7 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
       nodes:live.nodes.filter(node=>ids.includes(node.id)).map(node=>({
         id:node.id,name:String(node.name||'').slice(0,200),type:node.type,
         ...(live.nodes.length===1&&!live.selection?.selectionTruncated&&node.supports?.annotations===true&&{supportsAnnotations:true}),
+        ...(live.nodes.length===1&&!live.selection?.selectionTruncated&&node.supports?.motion===true&&{supportsMotion:true}),
         ...(live.nodes.length===1&&!live.selection?.selectionTruncated&&node.supports?.prototype===true&&{
           supportsPrototype:true,...(node.supports.prototypeActions===true&&{supportsPrototypeActions:true}),
         }),

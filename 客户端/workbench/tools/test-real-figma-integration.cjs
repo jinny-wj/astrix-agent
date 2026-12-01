@@ -8,7 +8,8 @@ const {mkdtempSync,rmSync}=require('node:fs'),os=require('node:os');
 const fs=require('node:fs/promises'),path=require('node:path');
 const checkDraftOpenRecovery=process.argv.includes('--draft-open-recovery');
 const checkDraftHandoff=checkDraftOpenRecovery||process.argv.includes('--draft-handoff');
-const checkMotionBridgeOnly=process.argv.includes('--motion-bridge');
+const checkMotionPluginOnly=process.argv.includes('--motion-plugin');
+const checkMotionBridgeOnly=checkMotionPluginOnly||process.argv.includes('--motion-bridge');
 const root=path.resolve(__dirname,'..'),port=checkMotionBridgeOnly?4363:checkDraftHandoff?4362:4361,origin='http://127.0.0.1:'+port;
 const checkDesignPanelsOnly=process.argv.includes('--design-panels');
 const checkStartupRecoveryOnly=process.argv.includes('--workspace-startup-recovery');
@@ -36,7 +37,7 @@ if(isolatedRoot){
 const report={mode:checkMotionBridgeOnly?'isolated-desktop-motion-and-bridge-fixture':
   checkDraftHandoff?'signed-in-draft-handoff-fixture':'real-website-desktop-and-plugin-api-fixture',
   assertions:{},steps:[]};let win,finishing=false,pump,ui,plugin,fixtureGuestPull;
-let closeMotionFixture;
+let closeMotionFixture,motionMcpCalls=0;
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn,label,ms=30000){const end=Date.now()+ms;while(Date.now()<end){const v=await fn();if(v)return v;await delay(150);}throw Error(label+' timed out');}
 const watchdog=setTimeout(()=>finish(false,Error('Real Figma integration exceeded 180 seconds')),180000);
@@ -51,6 +52,8 @@ async function startMotionFixture(){
   const {createWorkbenchApplication}=await import(path.join(layout.webRoot,'server/application.mjs'));
   const instanceId=randomUUID();
   const figmaCodexMcp={async use({fileKey,code,beforeCall}){
+    motionMcpCalls++;
+    if(checkMotionPluginOnly)throw Error('Official Figma MCP is intentionally unavailable in the direct Bridge test');
     if(!plugin||fileKey!==plugin.figma.fileKey)throw Error('Motion fixture only accepts the paired test file');
     await beforeCall();
     const result=await runInNewContext('(async()=>{'+code+'})()',{figma:plugin.figma});
@@ -693,23 +696,16 @@ async function checkBridgeMotion(host){
   const source=plugin.text;
   const second={...source,id:'1:3',name:'Second motion layer'};
   plugin.nodes.set(second.id,second);
-  const mutations=[];
-  const timeline={id:plugin.frame.id,duration:0.2};
-  for(const node of [source,second]){
-    plugin.frame.appendChild(node);
-    Object.assign(node,{
-      animationStyles:[],timelines:[timeline],manualKeyframeTracks:{},
-      applyManualKeyframeTrack(field,track){
-        mutations.push([this.id,field.name]);
-        this.manualKeyframeTracks[field.name]={...track,id:track.id||'fixture-'+field.name,
-          baseValue:track.baseValue||{type:'FLOAT',value:1},
-          keyframes:track.keyframes.map((item,index)=>({...item,id:'frame-'+index}))};
-      },
-      setTimelineDuration(id,duration){
-        if(id!==this.timelines[0].id)throw Error('Unexpected fixture timeline');
-        this.timelines[0].duration=duration;
-      },
-    });
+  plugin.frame.appendChild(second);
+  plugin.enableMotion(second);
+  const timeline=plugin.motionTimeline;
+  if(checkMotionPluginOnly){
+    const applyTrack=source.applyManualKeyframeTrack;
+    source.applyManualKeyframeTrack=function(field,track){
+      applyTrack.call(this,field,track);
+      // Exercise the case where Figma also publishes a changed selection snapshot.
+      this.opacity=0.75;
+    };
   }
   const guest=host.view?.webContents;
   const initialText=source.characters;
@@ -726,18 +722,27 @@ async function checkBridgeMotion(host){
   const applyReady=()=>frame(`document.getElementById('figma-motion-dialog').open&&
     Boolean(document.getElementById('figma-motion-preset').value)&&
     !document.getElementById('figma-motion-apply').disabled`);
-  await until(async()=>await tracked(source.id)&&await frame(`window.m0FigmaWorkspace.getStatus().online&&
-    !document.getElementById('open-figma-motion').disabled`),'Astrix chat and Motion see the same paired layer');
+  await until(async()=>await tracked(source.id)&&await frame(`(() => {
+    const status=window.m0FigmaWorkspace.getStatus();
+    return status.online&&Boolean(status.selection.nodes[0]?.supports?.motion)===${checkMotionPluginOnly}&&
+      !document.getElementById('open-figma-motion').disabled;
+  })()`),'Astrix chat and Motion see the same paired layer');
+  const originalRevision=await frame('window.m0FigmaWorkspace.getStatus().selection.revision');
   await open();
   await until(applyReady,'Motion inspects the live Bridge selection');
   await apply();
   await until(()=>frame("document.getElementById('figma-motion-feedback').textContent.includes('Figma 已确认写入')"),
     'Motion panel has the native keyframe readback');
   report.assertions.bridgeMotionAppliesToLiveSelection=
-    JSON.stringify(mutations)===JSON.stringify([[source.id,'OPACITY']])&&
+    plugin.documentWrites.motion===1&&
     source.manualKeyframeTracks.OPACITY?.keyframes.at(-1)?.timelinePosition===0.45&&
     timeline.duration===0.45&&source.characters===initialText&&Object.keys(second.manualKeyframeTracks).length===0;
 
+  if(checkMotionPluginOnly){
+    await until(()=>frame(`window.m0FigmaWorkspace.getStatus().selection.revision===${originalRevision+1}&&
+      !document.getElementById('figma-motion-name').disabled`),'Verified motion receipt synchronizes the successor selection');
+    report.assertions.bridgeMotionCanCollectFromSuccessor=true;
+  }
   const preview='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC';
   await frame(`(() => {
     document.querySelector('.motion-save').open=true;
@@ -770,11 +775,12 @@ async function checkBridgeMotion(host){
   await until(()=>frame("document.getElementById('figma-motion-feedback').textContent.includes('Figma 已确认写入')"),
     'Collected preset is applied and read back on the second paired layer');
   report.assertions.bridgeMotionReusesPresetOnSecondSelection=
-    JSON.stringify(mutations)===JSON.stringify([[source.id,'OPACITY'],[second.id,'OPACITY']])&&
+    plugin.documentWrites.motion===2&&
     second.manualKeyframeTracks.OPACITY?.keyframes.at(-1)?.timelinePosition===0.45;
   await close();
   await until(()=>host.status().visible&&host.view?.webContents===guest,'Motion modal returns to the same Figma editor');
   report.assertions.bridgeMotionPreservesCanvasAndChat=host.status().url===standaloneURL&&await tracked(second.id);
+  report.assertions.motionUsedExpectedTransport=checkMotionPluginOnly?motionMcpCalls===0&&plugin.undos===2:motionMcpCalls>0;
   console.log('Step: native motion readback and collected preset reuse both followed the shared Bridge selection');
 }
 
@@ -1344,7 +1350,9 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly,annotations:checkDesignPanelsOnly,
     images:checkWebCaptureImages||checkWebCaptureVectors||checkWebCaptureWebp,vectors:checkWebCaptureVectors,
     gif:checkWebCaptureGif,
-    geometry:checkDesignPanelsOnly,viewport:checkDesignPanelsOnly,activity:checkDesignPanelsOnly});
+    geometry:checkDesignPanelsOnly,viewport:checkDesignPanelsOnly,activity:checkDesignPanelsOnly,
+    motion:checkMotionBridgeOnly,legacyMotion:checkMotionBridgeOnly&&!checkMotionPluginOnly,
+    ...(checkMotionPluginOnly&&{sourceCode:await fs.readFile(path.join(metadata.pluginDirectory,'code.js'),'utf8')})});
   const fixtureFetch=(url,options)=>fixtureGuestPull&&new URL(url).pathname.endsWith('/bridge/pull')
     ?fixtureGuestPull(url,options):fetch(url,options);
   ui=await harness.createPluginUiHarness({plugin,baseUrl:origin,fetchImpl:fixtureFetch});

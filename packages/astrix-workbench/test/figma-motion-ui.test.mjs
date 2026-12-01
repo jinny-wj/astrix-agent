@@ -41,11 +41,11 @@ function fixture({ImageDecoder=FixtureImageDecoder,createCanvas=()=>{throw Error
 state.ready=true;
 state.native=true;
 state.fileKey='TestFile123';
-globalThis.selectBridge=(ids,{fileKey='TestFile123',sessionId='bridgeB',pageId='1:1',revision=2,selectionTruncated=false}={})=>{
+globalThis.selectBridge=(ids,{fileKey='TestFile123',sessionId='bridgeB',pageId='1:1',revision=2,selectionTruncated=false,motion=false}={})=>{
   state.fileKey=fileKey;
   state.online=true;
   state.sessionId=sessionId;
-  state.selection={fileKey,sessionId,pageId,revision,selectionTruncated,nodes:ids.map(id=>({id,name:'Bridge 图层 '+id,type:'RECTANGLE'}))};
+  state.selection={fileKey,sessionId,pageId,revision,selectionTruncated,nodes:ids.map(id=>({id,name:'Bridge 图层 '+id,type:'RECTANGLE',supports:{motion}}))};
   state.sessions=[{fileKey,sessionId,online:true}];
   nativeProbe=null;
   renderSelection();
@@ -260,6 +260,55 @@ test('uses the selected Bridge layer to inspect, apply and collect while preserv
   requests[3].reply({preset:{...preset,id:'bridge-saved',source:'saved',name:'Bridge 收录动效'}});
   await saving;
   assert.equal(get('preset').value,'bridge-saved');
+});
+
+test('direct Bridge writes adopt the verified successor before saving, regardless of notification order',async()=>{
+  for(const selectionFirst of [true,false]){
+    const {elements,requests,selectBridge}=fixture();
+    const get=id=>elements.get('figma-motion-'+id);
+    selectBridge([nodeId],{motion:true});
+    const opening=elements.get('open-figma-motion').onclick();
+    await tick();
+    requests[0].reply(bridgeInspection());
+    requests[1].reply({presets:[preset]});
+    await opening;
+    const writing=get('apply').onclick();
+    if(selectionFirst)selectBridge([nodeId],{motion:true,revision:3});
+    assert.equal(requests[2].signal.aborted,false);
+    assert.equal(get('apply').disabled,true);
+    requests[2].reply({...bridgeInspection(),revision:'read3',applied:true,mutatedNodeIds:[nodeId],selectionRevisionAfter:3});
+    await writing;
+    assert.match(get('feedback').textContent,/Figma 已确认写入/);
+    if(!selectionFirst){
+      assert.equal(get('apply').disabled,true);
+      selectBridge([nodeId],{motion:true,revision:3});
+    }
+    assert.equal(get('apply').disabled,false);
+    get('name').value='同一图层的预设';
+    get('name').oninput();
+    const saving=get('save').onclick();
+    assert.deepEqual(requests[3].body,{action:'save',...bridgeTarget,selectionRevision:3,name:'同一图层的预设',revision:'read3'});
+    requests[3].reply({preset});
+    await saving;
+  }
+});
+
+test('a direct Bridge write does not show success for an unrelated newer revision',async()=>{
+  const {elements,requests,selectBridge}=fixture();
+  const get=id=>elements.get('figma-motion-'+id);
+  selectBridge([nodeId],{motion:true});
+  const opening=elements.get('open-figma-motion').onclick();
+  await tick();
+  requests[0].reply(bridgeInspection());
+  requests[1].reply({presets:[preset]});
+  await opening;
+  const writing=get('apply').onclick();
+  selectBridge([nodeId],{motion:true,revision:3});
+  requests[2].reply({...bridgeInspection(),revision:'read3',applied:true,mutatedNodeIds:[nodeId]});
+  await writing;
+  assert.match(get('feedback').textContent,/核对本次动效写入/);
+  assert.equal(get('apply').disabled,true);
+  assert.equal(get('refresh').disabled,false);
 });
 
 test('invalidates stale Bridge reads and writes on a same-node revision change, then refreshes the open panel',async()=>{

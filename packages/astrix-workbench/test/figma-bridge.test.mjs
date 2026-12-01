@@ -1132,3 +1132,91 @@ test('cancelled in-flight commands keep late native receipts separate and never 
   assert.equal((await f.request('ack',{fileKey:FILE,sessionId:SESSION,results:[receipt(command,{changedNodeIds:[],data:{format:'JSON_REST_V1',content:{document:{id:'1:1'}}}})]},{plugin:true,token:pair.token})).status,200);
   const result=(await f.request('results/'+command.id+'?projectId=1&fileKey='+FILE+'&sessionId='+SESSION)).data;assert.equal(result.status,'cancelled');assert.equal(result.result,undefined);assert.equal(result.lateResult.ok,true);
 });
+
+const bridgeMotionTracks=[{field:'OPACITY',keyframes:[
+  {time:0,value:0,easing:'LINEAR'},
+  {time:0.45,value:1,easing:'EASE_OUT'},
+]}];
+const motionSelection=()=>({...snapshot(),nodes:[{...selected,supports:{...selected.supports,motion:true}}]});
+function motionInput(state,type,overrides={}){
+  const nodeId=state.nodes[0].id;
+  return {projectId:1,fileKey:state.fileKey,sessionId:state.sessionId,pageId:state.pageId,selectionRevision:state.revision,
+    targetNodeIds:[nodeId],nodeId,type,...overrides};
+}
+function motionState(overrides={}){
+  return {status:'ready',id:selected.id,name:selected.name,type:selected.type,parentId:'1:10',
+    timeline:{id:'1:10',duration:0.2},tracks:[],trackIdentity:[],blocked:[],styleCount:0,
+    canAnimate:true,locked:false,writeCapable:true,...overrides};
+}
+function motionResult(command,content,overrides={}){
+  return receipt(command,{nodeId:command.nodeId,pageId:command.pageId,selectionRevision:command.selectionRevision,
+    data:{encoding:'json',mimeType:'application/json',nodeId:command.nodeId,content},changedNodeIds:[],...overrides});
+}
+
+test('only the bounded internal motion entry accepts a verified single native motion selection',async t=>{
+  const f=await fixture(t);
+  const selection=motionSelection();
+  const pair=await f.pair({selection});
+  for(const type of ['get-motion','apply-motion']){
+    for(const route of ['commands','manual-commands']){
+      assert.equal((await f.request(route,motionInput(selection,type))).status,403);
+    }
+  }
+  assert.deepEqual((await f.pull(pair)).data.commands,[]);
+  await assert.rejects(f.service.execute(motionInput(selection,'get-motion',{targetNodeIds:[]})),/唯一选区/);
+  await assert.rejects(f.service.execute(motionInput(selection,'get-motion',{pageId:'0:9'})),/动效选区已变化/);
+  await assert.rejects(f.service.execute(motionInput(selection,'apply-motion',{preset:[],expected:'[]'})),/轨道无效/);
+  const unsupported=snapshot(FILE,SESSION,selection.revision+1);
+  assert.equal((await f.request('selection',{fileKey:FILE,sessionId:SESSION,snapshot:unsupported},{plugin:true,token:pair.token})).status,200);
+  await assert.rejects(f.service.execute(motionInput(unsupported,'get-motion')),/未开放插件动效/);
+});
+
+test('native motion read and write receipts must match the original scope and requested tracks',async t=>{
+  const f=await fixture(t,{leaseMs:5,commandTimeoutMs:3000});
+  const selection=motionSelection(),pair=await f.pair({selection});
+  const reading=f.service.execute(motionInput(selection,'get-motion'));
+  const readCommand=await pullCommand(f,pair);
+  const inspected=motionState();
+  assert.equal((await submitAck(f,pair,motionResult(readCommand,inspected,{pageId:'0:9'}))).status,409);
+  assert.equal((await submitAck(f,pair,motionResult(readCommand,inspected,{changedNodeIds:[selected.id]}))).status,409);
+  assert.equal((await submitAck(f,pair,motionResult(readCommand,inspected))).status,200);
+  assert.deepEqual((await reading).result.data.content,inspected);
+
+  const applying=f.service.execute(motionInput(selection,'apply-motion',{preset:bridgeMotionTracks,expected:'[]'}));
+  const applyCommand=await pullCommand(f,pair);
+  assert.equal(applyCommand.expectedType,selected.type);
+  assert.deepEqual(applyCommand.preset,bridgeMotionTracks);
+  await new Promise(resolve=>setTimeout(resolve,10));
+  assert.deepEqual((await f.pull(pair)).data.commands,[],'A possibly executed write is never leased again');
+  const applied=motionState({tracks:bridgeMotionTracks,trackIdentity:[['OPACITY','track',null,['before','after']]],
+    timeline:{id:'1:10',duration:0.45},applied:true,mutatedNodeIds:[selected.id,'1:10']});
+  const confirmation={changedNodeIds:[selected.id],selectionRevisionAfter:selection.revision+1};
+  const unmatching=motionState({...applied,tracks:[{...bridgeMotionTracks[0],keyframes:[
+    ...bridgeMotionTracks[0].keyframes.slice(0,1),{...bridgeMotionTracks[0].keyframes[1],value:0.6},
+  ]}]});
+  assert.equal((await submitAck(f,pair,motionResult(applyCommand,unmatching,confirmation))).status,409);
+  assert.equal((await submitAck(f,pair,motionResult(applyCommand,applied,{...confirmation,selectionRevisionAfter:selection.revision+2}))).status,409);
+  assert.equal((await submitAck(f,pair,motionResult(applyCommand,applied,{...confirmation,changedNodeIds:[selected.id,'1:10']}))).status,409);
+  assert.equal((await submitAck(f,pair,motionResult(applyCommand,applied,confirmation))).status,200);
+  const verified=await applying;
+  assert.equal(verified.result.selectionRevisionAfter,selection.revision+1);
+  assert.deepEqual(verified.result.data.content,applied);
+});
+
+test('a motion write rechecks the latest paired selection after an asynchronous dispatch guard',async t=>{
+  const f=await fixture(t),selection=motionSelection(),pair=await f.pair({selection});
+  let calls=0;
+  const applying=f.service.execute(motionInput(selection,'apply-motion',{preset:bridgeMotionTracks,expected:'[]'}),{
+    async beforeDispatch(){
+      calls++;
+      const moved={...selection,revision:selection.revision+1,pageId:'0:9'};
+      assert.equal((await f.request('selection',{fileKey:FILE,sessionId:SESSION,snapshot:moved},{plugin:true,token:pair.token})).status,200);
+    },
+  });
+  const rejected=assert.rejects(applying,error=>error.status===409&&/选区已变化/.test(error.message));
+  for(let attempt=0;attempt<30&&!calls;attempt++){
+    assert.deepEqual((await f.pull(pair)).data.commands,[]);
+  }
+  await rejected;
+  assert.equal(calls,1);
+});

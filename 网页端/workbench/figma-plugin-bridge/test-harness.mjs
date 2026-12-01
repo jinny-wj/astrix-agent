@@ -2,8 +2,9 @@ import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import {createHash} from 'node:crypto';
 import {EventEmitter} from 'node:events';
+import {createMotionRuntime} from './motion-runtime.mjs';
 const source=await fs.readFile(new URL('./code.js',import.meta.url),'utf8');
-export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false,annotations=false,images=false,gif=images,vectors=false,geometry=false,viewport=false,activity=false,editorType='figma'}={}){
+export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false,annotations=false,images=false,gif=images,vectors=false,geometry=false,viewport=false,activity=false,motion=false,legacyMotion=false,sourceCode,editorType='figma'}={}){
   const nodes=new Map(),messages=[],loadedFonts=[],imageCreations=[],vectorCreations=[],documentWrites={relaunchData:0,createFrame:0,createText:0,commitUndo:0};let counter=0,undos=0;
   const globalEvents=new EventEmitter(),pageEvents=new Map();
   function createPage(id,name='Figma page'){
@@ -54,6 +55,27 @@ export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),p
     return node;
   }
   const text=make('TEXT','1:1'),frame=make('FRAME','1:2');page.appendChild(text);page.appendChild(frame);page.selection=[text];
+  const motionTimeline={id:frame.id,duration:0.2};
+  function enableMotion(node,timeline=motionTimeline){
+    Object.assign(node,{
+      animationStyles:[],
+      timelines:[timeline],
+      manualKeyframeTracks:{},
+      applyManualKeyframeTrack(field,track){
+        if(field.type!=='PROPERTY')throw Error('Unexpected fixture motion field');
+        documentWrites.motion=(documentWrites.motion||0)+1;
+        this.manualKeyframeTracks[field.name]={...track,id:track.id||`${this.id}:${field.name}`,
+          baseValue:track.baseValue||{type:'FLOAT',value:1},
+          keyframes:track.keyframes.map((key,index)=>({...key,id:'frame-'+index}))};
+      },
+      setTimelineDuration(id,duration){
+        if(id!==this.timelines[0].id)throw Error('Unexpected fixture timeline');
+        this.timelines[0].duration=duration;
+      },
+    });
+    return node;
+  }
+  if(motion){frame.appendChild(text);enableMotion(text);enableMotion(frame);}
   const figma={fileKey,editorType,mixed:Symbol('mixed'),root:{name:'Real file fixture',setRelaunchData(){documentWrites.relaunchData++}},currentPage:page,showUI(){},ui:{postMessage(value){messages.push(value)}},on(type,listener){if(activity)globalEvents.on(type,listener)},off(type,listener){globalEvents.off(type,listener)},notify(){},viewport:{scrollAndZoomIntoView(){}},base64Encode:value=>Buffer.from(value).toString('base64'),clientStorage:{async getAsync(key){return storage.get(key)},async setAsync(key,value){storage.set(key,value)},async deleteAsync(key){storage.delete(key)}},async getNodeByIdAsync(id){return pageEvents.get(id)?.page??nodes.get(id)},async loadFontAsync(font){loadedFonts.push(font)},createFrame:()=>create('FRAME','createFrame'),createRectangle:()=>create('RECTANGLE','createRectangle'),createText:()=>create('TEXT','createText'),commitUndo(){undos++;documentWrites.commitUndo++},async setCurrentPageAsync(value){changePage(value)}};
   if(viewport){
     Object.assign(figma.viewport,{bounds:{x:0,y:0,width:800,height:600},zoom:1.25});
@@ -94,11 +116,12 @@ export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),p
     };
   `:'';
   const context=vm.createContext({figma,__html__:'',setTimeout(){},console,Date});
-  new vm.Script(source+legacyGif+'\nglobalThis.testBridge={executeCommand,selectionSnapshot,publishSelection,id:BRIDGE_SESSION_ID};').runInContext(context);
+  const pluginSource=sourceCode??(legacyMotion?source:`const createMotionRuntime = ${createMotionRuntime.toString()};\n`+source);
+  new vm.Script(pluginSource+legacyGif+'\nglobalThis.testBridge={executeCommand,selectionSnapshot,publishSelection,id:BRIDGE_SESSION_ID};').runInContext(context);
   const bridge=context.testBridge;const snapshot=()=>JSON.parse(JSON.stringify(bridge.selectionSnapshot()));
   const execute=async command=>JSON.parse(JSON.stringify(await bridge.executeCommand(command)));
   return {figma,nodes,text,frame,page,messages,loadedFonts,imageCreations,vectorCreations,storage,documentWrites,snapshot,execute,publish:()=>bridge.publishSelection(),id:bridge.id,
-    emitNodeChanges,createPage,changePage,closePlugin:()=>globalEvents.emit('close'),activityListenerCount:owner=>pageEvents.get(owner.id)?.events.listenerCount('nodechange')??0,
+    enableMotion,motionTimeline,emitNodeChanges,createPage,changePage,closePlugin:()=>globalEvents.emit('close'),activityListenerCount:owner=>pageEvents.get(owner.id)?.events.listenerCount('nodechange')??0,
     get undos(){return undos;}};
 }
 

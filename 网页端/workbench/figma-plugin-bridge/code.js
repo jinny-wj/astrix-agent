@@ -15,6 +15,7 @@ const BRIDGE_SESSION_ID = [
 const processedResults = new Map()
 const processingCommands = new Map()
 const prototypeWrites = new Set()
+const nativeMotion = typeof createMotionRuntime === 'function' ? createMotionRuntime() : null
 const MAX_ACTIVITY_IDS = 60
 const MAX_ACTIVITY_EVENT_CHANGES = 1000
 const MAX_BRIDGE_ACTIVITY_IDS = 240
@@ -300,6 +301,7 @@ function serializeSelectedNode(node) {
       prototype: supportsPrototypeLinks(node),
       prototypeActions: supportsPrototypeLinks(node),
       annotations: supportsAnnotations(node),
+      ...(supportsNativeMotion(node) && {motion: true}),
     },
   }
 
@@ -1963,6 +1965,53 @@ function appendAnnotation(command) {
   return annotationReceipt(command, source, page, saved, {annotation: annotationPreview(added[0]), changed: true})
 }
 
+function supportsNativeMotion(node) {
+  return figma.editorType === 'figma' && nativeMotion?.supports(node) === true
+}
+
+function executeMotionCommand(command) {
+  // Refresh even if Figma has not delivered its latest selection event.
+  selectionSnapshot()
+  assertWriteRevision(command)
+  const page = figma.currentPage
+  const [source] = page.selection
+  if (page.id !== command.pageId || page.selection.length !== 1 || source?.id !== command.nodeId ||
+      source.removed || containingPage(source) !== page || (command.expectedType && source.type !== command.expectedType)) {
+    throw new Error('请重新选择当前页面唯一的动效图层')
+  }
+  const applying = command.type === 'apply-motion'
+  if (applying ? !Array.isArray(command.preset) || !command.preset.length || typeof command.expected !== 'string' || !command.expected
+    : command.preset !== undefined || command.expected !== undefined) {
+    throw new Error('Figma 动效命令缺少有效的预设或轨道版本')
+  }
+  const content = supportsNativeMotion(source)
+    ? nativeMotion.execute(source, {pageId: page.id, preset: command.preset, expected: command.expected})
+    : {status: 'unavailable'}
+  const applied = applying && content.status === 'ready' && content.applied === true
+  let selectionRevisionAfter
+  if (applied) {
+    // The runtime has already read back its native tracks. An undo or an
+    // editor lifecycle failure must not cause another attempt at this write.
+    try {
+      if (typeof figma.commitUndo === 'function') figma.commitUndo()
+      if (figma.currentPage === page && page.selection.length === 1 && page.selection[0] === source) {
+        const snapshot = selectionSnapshot()
+        selectionRevisionAfter = snapshot.revision
+        figma.ui.postMessage({type: 'selection-snapshot', snapshot})
+      }
+    } catch { /* Preserve the verified write receipt. */ }
+  }
+  return resultFor(command, {
+    ok: true,
+    nodeId: source.id,
+    pageId: page.id,
+    selectionRevision: command.selectionRevision,
+    ...(selectionRevisionAfter !== undefined && {selectionRevisionAfter}),
+    changedNodeIds: applied ? [source.id] : [],
+    data: {mimeType: 'application/json', encoding: 'json', nodeId: source.id, content},
+  })
+}
+
 async function explicitNode(command) {
   if (typeof command.nodeId !== 'string' || !command.nodeId) throw new Error('必须明确指定 nodeId')
   const node = await figma.getNodeByIdAsync(command.nodeId)
@@ -2160,6 +2209,7 @@ async function applyCommand(command) {
   if(command.type==='set-prototype-link')return writePrototypeLink(command)
   if(command.type==='get-annotations')return readAnnotations(command)
   if(command.type==='append-annotation')return appendAnnotation(command)
+  if(command.type==='get-motion'||command.type==='apply-motion')return executeMotionCommand(command)
   if(command.type==='get-authorship-geometry')return readAuthorshipGeometry(command)
   if(command.type==='get-authorship-viewport')return readAuthorshipViewport(command)
   if(!['create-frame','create-text'].includes(command.type))throw new Error('不支持的桥接命令')

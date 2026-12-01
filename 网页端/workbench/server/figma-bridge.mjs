@@ -5,6 +5,7 @@ import layoutConfig from '../../../packages/astrix-workbench/layout.cjs';
 import {createHash,randomBytes,randomUUID,timingSafeEqual} from 'node:crypto';
 import {maxCaptureImageCount,maxCaptureImageTotalBytes,maxCaptureImagePixels,normalizeCaptureImageAsset} from './web-capture-images.mjs';
 import {maxCaptureVectors,maxCaptureVectorBytes,maxCaptureVectorTotalBytes,serializeCaptureVector} from '../frontend-tools/web-capture-vector.mjs';
+import {createMotionRuntime} from '../figma-plugin-bridge/motion-runtime.mjs';
 
 const fail=(message,status=400,extra={})=>Object.assign(new Error(message),{status,...extra});
 const PREFIX='/__local/figma/bridge/';
@@ -17,6 +18,11 @@ const maxQueuedVectorBytes=4*maxCaptureVectorTotalBytes;
 const maxVectorEditableLeaves=512;
 const authorshipGeometryType='get-authorship-geometry';
 const authorshipViewportType='get-authorship-viewport';
+const readMotionType='get-motion',applyMotionType='apply-motion';
+const motionTypes=new Set([readMotionType,applyMotionType]);
+const motionStatuses=new Set(['ready','invalid-target','unavailable','changed-scope','changed','incompatible']);
+const motionRuntime=createMotionRuntime();
+const maxMotionStateBytes=256*1024;
 const maxAuthorshipNodes=120;
 const maxAuthorshipAnchors=80;
 const maxAuthorshipActivity=60;
@@ -30,9 +36,9 @@ const string=(value,field,max=500)=>{if(typeof value!=='string'||!value.trim()||
 const number=(value,name,min,max)=>{if(typeof value!=='number'||!Number.isFinite(value)||value<min||value>max)throw fail(name+' 数值超出范围');return value;};
 const isObject=value=>value&&typeof value==='object'&&!Array.isArray(value);
 const sourceDir=path.join(layoutConfig.getLayout().webRoot,'figma-plugin-bridge');
-const writeTypes=new Set(['create-frame','create-text','create-layout','patch-nodes','set-prototype-link','append-annotation']);
+const writeTypes=new Set(['create-frame','create-text','create-layout','patch-nodes','set-prototype-link','append-annotation',applyMotionType]);
 const manualWriteTypes=new Set(['patch-nodes','set-prototype-link','append-annotation']);
-const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema','get-prototype-links','get-annotations',authorshipGeometryType,authorshipViewportType]);
+const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema','get-prototype-links','get-annotations',authorshipGeometryType,authorshipViewportType,readMotionType]);
 const safeEqual=(left,right)=>typeof left==='string'&&left.length===right.length&&timingSafeEqual(Buffer.from(left),Buffer.from(right));
 
 export function isFigmaLayerId(value,maxLength=256){
@@ -43,6 +49,73 @@ export function isFigmaLayerId(value,maxLength=256){
 function layerId(value,field){
   if(!isFigmaLayerId(value))throw fail(field+' 无效');
   return value;
+}
+
+function motionContextMatches(command,selection){
+  if(!selection||selection.selectionTruncated||selection.nodes.length!==1||
+    selection.revision!==command.selectionRevision||selection.pageId!==command.pageId)return false;
+  const [node]=selection.nodes;
+  return node.id===command.nodeId&&node.type===command.expectedType&&node.supports?.motion===true;
+}
+
+function normalizeMotionCommand(input,session,command){
+  const {selection}=session;
+  if(input.sessionId!==session.sessionId||!Number.isSafeInteger(input.selectionRevision)||
+    !Array.isArray(input.targetNodeIds)||input.targetNodeIds.length!==1||input.targetNodeIds[0]!==input.nodeId)
+    throw fail('动效需要明确的 Figma 插件会话和唯一选区',409);
+  command.nodeId=layerId(input.nodeId,'动效图层');
+  command.pageId=binding(input.pageId,'页面');
+  command.selectionRevision=input.selectionRevision;
+  command.expectedType=selection.nodes[0]?.type;
+  if(!motionContextMatches(command,selection))
+    throw fail('Figma 动效选区已变化，或当前图层未开放插件动效',409);
+  if(command.type===applyMotionType){
+    if(selection.nodes[0].locked===true)throw fail('请在 Figma 解锁当前图层后再应用动效',409);
+    command.preset=motionRuntime.presetTracks(input.preset);
+    if(!command.preset)throw fail('动效预设轨道无效');
+    if(typeof input.expected!=='string'||!input.expected.trim()||
+      Buffer.byteLength(input.expected)>maxMotionStateBytes)throw fail('请重新读取当前 Figma 动效轨道');
+    command.expected=input.expected;
+  }
+}
+
+function assertMotionReceipt(record,result){
+  const {command}=record,{data,changedNodeIds,selectionRevisionAfter}=result,content=data?.content;
+  const invalid=()=>fail('Figma 动效回执无效或与原选区不符',409);
+  if(!record.leasedUntil)throw invalid();
+  if(!result.ok){
+    if(data!==undefined||changedNodeIds.length||selectionRevisionAfter!==undefined)throw invalid();
+    return;
+  }
+  if(result.selectionRevision!==command.selectionRevision||result.nodeId!==command.nodeId||result.pageId!==command.pageId||
+    data?.nodeId!==command.nodeId||data.encoding!=='json'||data.mimeType!=='application/json'||
+    !isObject(content)||!motionStatuses.has(content.status)||bytes(content)>maxMotionStateBytes)
+    throw invalid();
+  const wrote=command.type===applyMotionType&&content.status==='ready';
+  if(!wrote){
+    if(changedNodeIds.length||selectionRevisionAfter!==undefined||
+      content.applied!==undefined||content.mutatedNodeIds!==undefined)throw invalid();
+  }
+  if(content.status!=='ready')return;
+  const {tracks,trackIdentity,blocked,timeline}=content;
+  if(content.id!==command.nodeId||content.type!==command.expectedType||typeof content.name!=='string'||content.name.length>200||
+    (content.parentId!==null&&!isFigmaLayerId(content.parentId))||!Array.isArray(tracks)||
+    tracks.length>0&&!motionRuntime.presetTracks(tracks)||!Array.isArray(trackIdentity)||trackIdentity.length!==tracks.length||
+    !Array.isArray(blocked)||!blocked.every(field=>typeof field==='string')||!Number.isSafeInteger(content.styleCount)||
+    ['canAnimate','locked','writeCapable'].some(key=>typeof content[key]!=='boolean')||
+    (timeline!==null&&(!isObject(timeline)||typeof timeline.id!=='string'||!timeline.id||
+      !Number.isFinite(timeline.duration)||timeline.duration<0)))throw invalid();
+  if(!wrote)return;
+  const ids=content.mutatedNodeIds;
+  const duration=Math.max(...command.preset.map(track=>track.keyframes.at(-1).time));
+  if(content.applied!==true||!content.canAnimate||content.locked||!content.writeCapable||
+    changedNodeIds.length!==1||changedNodeIds[0]!==command.nodeId||
+    (selectionRevisionAfter!==undefined&&(!Number.isSafeInteger(selectionRevisionAfter)||
+      selectionRevisionAfter<command.selectionRevision||selectionRevisionAfter-command.selectionRevision>1))||
+    !Array.isArray(ids)||ids.length<1||ids.length>2||ids[0]!==command.nodeId||
+    !timeline||timeline.duration+0.0001<duration||
+    (ids.length===2&&(ids[1]!==timeline.id||ids[1]===command.nodeId))||
+    !motionRuntime.tracksMatch(command.preset,tracks))throw invalid();
 }
 
 function authorshipContextMatches(command,selection){
@@ -532,6 +605,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       await directory(pluginDirectory);
       for(const name of ['code.js','ui.html','manifest.json','SOURCES.json','README.md']){
         let text=await fs.readFile(path.join(sourceDir,name),'utf8');
+        if(name==='code.js')text='const createMotionRuntime = '+createMotionRuntime.toString()+';\n'+text;
         if(name==='ui.html'){
           const marker='<!-- ASTRIX_BRIDGE_ENDPOINTS -->';
           if(text.split(marker).length!==2)throw fail('Figma 插件端点配置标记无效',409);
@@ -624,6 +698,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(type==='export-node'){if(!['PNG','SVG','JSON_REST_V1'].includes(input.format))throw fail('导出格式无效');command.format=input.format;}
     if(type==='get-prototype-links'||type==='set-prototype-link')normalizePrototypeCommand(input,session.selection,command);
     if(type==='get-annotations'||type==='append-annotation')normalizeAnnotationCommand(input,session.selection,command);
+    if(motionTypes.has(type))normalizeMotionCommand(input,session,command);
     if(type===authorshipGeometryType)normalizeAuthorshipGeometry(input,session,command);
     if(type===authorshipViewportType)normalizeAuthorshipViewport(input,session,command);
     if(type==='patch-nodes'){
@@ -675,7 +750,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(closed)throw fail('Figma 桥接已关闭',503);if(input.signal?.aborted)throw fail('Figma 任务已取消',499);
     const createdAt=Date.now();
     const record={id:command.id,projectId:project.projectId,projectKey:project.projectKey,pairingId:session.pairingId,command,commandBytes,layoutAssets,manual,status:'pending',createdAt,leasedUntil:0};
-    if(writeTypes.has(type)&&typeof beforeDispatch==='function')record.beforeDispatch=beforeDispatch;
+    if((writeTypes.has(type)||type===readMotionType)&&typeof beforeDispatch==='function')record.beforeDispatch=beforeDispatch;
     if(layoutAssets){
       queuedImageBytes+=layoutAssets.imageBytes;
       queuedVectorBytes+=layoutAssets.vectorBytes;
@@ -737,6 +812,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(selection.supportsAuthorshipViewport!==true)delete selection.supportsAuthorshipViewport;
     for(const {supports} of selection.nodes){
       if(isObject(supports)&&(supports.prototype!==true||supports.prototypeActions!==true))delete supports.prototypeActions;
+      if(isObject(supports)&&supports.motion!==true)delete supports.motion;
     }
     const viewportTracking=selection.supportsAuthorshipViewport&&previous?.selection.pageId===selection.pageId?previous?.viewportTracking:undefined;
     sessions.set(key,{pairingId:pairing.id,projectId:pairing.projectId,projectKey:pairing.projectKey,fileKey:pairing.fileKey,sessionId:pairing.sessionId,selection,seen:Date.now(),viewportTracking});return {ok:true};
@@ -748,19 +824,29 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     session.seen=now;
     let size=bytes({commands:[]});
     for(const value of commands.values()){
-      const priorLease=value.leasedUntil;
+      const priorLease=value.leasedUntil,motion=motionTypes.has(value.command.type);
       if(value.status!=='pending'||value.pairingId!==pairing.id||value.command.fileKey!==body.fileKey||
-        value.command.sessionId!==body.sessionId||priorLease>Date.now())continue;
+        value.command.sessionId!==body.sessionId||priorLease>Date.now()||
+        value.command.type===applyMotionType&&priorLease>0)continue;
       const encoded=value.commandBytes+Number(batch.length>0);
       if(batch.length>=10||size+encoded>maxPullBytes)break;
       const guard=value.beforeDispatch;
-      if(guard){
+      if(guard||motion){
         // Send this write as soon as its asynchronous validation completes.
         // Another pending write must not extend the post-validation window.
         if(batch.length)break;
         const redelivery=priorLease>0;
         let dispatchError;
-        try{await guard({redelivery});}
+        try{
+          if(guard)await guard({redelivery});
+          if(motion){
+            const current=sessions.get(sessionKey(pairing.fileKey,pairing.sessionId));
+            if(current?.pairingId!==pairing.id||Date.now()-current.seen>=selectionTTL||
+              !motionContextMatches(value.command,current.selection)||
+              value.command.type===applyMotionType&&current.selection.nodes[0].locked===true)
+              throw fail('Figma 动效选区已变化，请重新读取轨道',409);
+          }
+        }
         catch(error){dispatchError=error?.message||'无法重新校验 Figma 写入目标';}
         if(value.status!=='pending'||value.leasedUntil!==priorLease)continue;
         if(dispatchError){
@@ -772,7 +858,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       size+=encoded;
       value.leasedUntil=Date.now()+leaseMs;
       batch.push(clone(value.command));
-      if(guard)break;
+      if(guard||motion)break;
     }
     return {commands:batch,...(session.viewportTracking?.until>now&&{pollAfterMs:viewportPollAfterMs})};
   }
@@ -791,6 +877,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
         assertPrototypeReceipt(record.command,result);
       if(result.ok&&['get-annotations','append-annotation'].includes(record.command.type))
         assertAnnotationReceipt(record.command,result);
+      if(motionTypes.has(record.command.type))assertMotionReceipt(record,result);
       if(record.command.type===authorshipGeometryType)assertAuthorshipGeometryReceipt(record.command,result);
       if(record.command.type===authorshipViewportType)assertAuthorshipViewportReceipt(record,result);
       if(record.command.type==='create-layout'&&result.ok)assertLayoutReceipt(record,result);
@@ -856,10 +943,12 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(route==='selection'&&req.method==='GET'&&owner){const context=await getContext(input);return send({...context,selection:context.selection});}
       if(route==='manual-commands'&&req.method==='POST'&&owner){
         if(req.headers['sec-fetch-site']==='cross-site')throw fail('仅可在本机工作区执行手动操作',403);
+        if(motionTypes.has(input.type))throw fail('Figma 动效操作仅可通过动效工作区启动',403);
         const record=await enqueue(input,{manual:true});
         return send({id:record.id,commandId:record.id,status:'pending',pending:true},202);
       }
       if(route==='commands'&&req.method==='POST'&&owner){
+        if(motionTypes.has(input.type))throw fail('Figma 动效操作仅可通过动效工作区启动',403);
         if(input.type===authorshipGeometryType)throw fail('AI 热区只读取本机服务已确认的图层记录',403);
         if(input.type===authorshipViewportType)throw fail('Figma 视口定位仅可通过本机工作区启动',403);
         const record=await enqueue(input);return send({id:record.id,commandId:record.id,status:'pending',pending:true},202);

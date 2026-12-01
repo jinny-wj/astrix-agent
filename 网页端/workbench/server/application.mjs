@@ -65,7 +65,7 @@ if(figmaMcp)nativeFigmaAgent=createFigmaNativeAgent({workspaceService:figmaWorks
 const figmaHeatmap=createFigmaAuthorshipHeatmap({authorship:figmaAuthorship,workspaceService:figmaWorkspace,bridge:figmaBridge,
   nativeGeometry:figmaMcp&&createFigmaNativeAuthorshipGeometry({workspaceService:figmaWorkspace,nativeAgent:nativeFigmaAgent,mcp:figmaMcp})});
 const figmaViewport=createFigmaAuthorshipViewport({workspaceService:figmaWorkspace,bridge:figmaBridge,readHeatmap:figmaHeatmap});
-const figmaMotion=figmaMcp&&createFigmaMotion({workspaceService:figmaWorkspace,mcp:figmaMcp,dataDir});
+const figmaMotion=surface==='desktop'&&createFigmaMotion({workspaceService:figmaWorkspace,bridge:figmaBridge,mcp:figmaMcp,dataDir});
 const figmaWebCapture=createFigmaWebCapture({workspaceService:figmaWorkspace,bridge:figmaBridge,nativeAgent:nativeFigmaAgent});
 let resolveFigmaCatalogFile=options.resolveFigmaCatalogFile;
 const figmaCatalogOpen=createFigmaCatalogOpen({api,workspace:figmaWorkspace,resolveFile:(request,response,url)=>{

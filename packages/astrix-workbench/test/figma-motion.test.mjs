@@ -337,3 +337,77 @@ test('the paired Bridge supplies the exact motion target without a Figma URL sel
   assert.equal((await operate(restored,'apply',{...apply,revision:linked.revision})).status,409);
   assert.equal(f.writes,1,'a revision is never transferable between independent selection sources');
 });
+
+test('an advertised Bridge edits native tracks without MCP and binds the result to its verified successor',async t=>{
+  const f=await httpFixture(t);
+  const {send,root,project}=f;
+  assert.equal((await send('/__local/figma/workspace','PUT',{url:url.split('?')[0]})).status,200);
+  const {code,pluginDirectory}=await send('/__local/figma/bridge/pair','POST',{action:'create',projectId:project.id}).then(result=>result.json());
+  const sourceCode=await fs.readFile(path.join(pluginDirectory,'code.js'),'utf8');
+  const plugin=createPluginHarness(fileKey,{sourceCode});
+  const node=plugin.text;
+  const changedTracks={};
+  let nativeWrites=0,officialCalls=0,failNativeWrite=false;
+  f.beforeDispatch(()=>{officialCalls++;throw Error('The direct path must not call MCP');});
+  Object.assign(node,{
+    manualKeyframeTracks:changedTracks,animationStyles:[],timelines:[{id:node.id,duration:0.2}],
+    applyManualKeyframeTrack(field,track){
+      nativeWrites++;
+      changedTracks[field.name]={...track,id:'native-track',baseValue:{type:'FLOAT',value:0.8},
+        keyframes:track.keyframes.map((key,index)=>({...key,id:'native-'+index}))};
+      if(failNativeWrite)throw Error('Life cycle interrupted after a native write');
+      this.opacity=0.8;
+    },
+    setTimelineDuration(id,duration){assert.equal(id,node.id);this.timelines[0].duration=duration;},
+  });
+  const ui=await createPluginUiHarness({plugin,baseUrl:root});
+  await ui.pair(code);
+  let ticking=false;
+  const poll=setInterval(async()=>{
+    if(ticking)return;
+    ticking=true;
+    try{await ui.tick();}finally{ticking=false;}
+  },10);
+  t.after(()=>clearInterval(poll));
+  async function awaitSelection(minimum=1){
+    for(let count=0;count<100;count++){
+      const data=await send('/__local/figma/bridge/status','GET').then(result=>result.json());
+      const selection=data.sessions?.find(session=>session.online&&session.sessionId===plugin.id)?.selection;
+      if(selection?.nodes[0]?.supports?.motion===true&&selection.revision>=minimum){
+        return {source:'bridge',fileKey,nodeId:node.id,sessionId:selection.sessionId,
+          pageId:selection.pageId,selectionRevision:selection.revision,targetNodeIds:[node.id]};
+      }
+      await new Promise(resolve=>setTimeout(resolve,5));
+    }
+    throw Error('Fixture did not publish native motion support');
+  }
+  const operate=(selection,action,details={})=>send('/__local/figma/motion','POST',{action,...selection,...details});
+  const original=await awaitSelection();
+  const inspect=await operate(original,'inspect').then(result=>result.json());
+  assert.equal(inspect.canApply,true);
+  const apply={revision:inspect.revision,presetId:'astrix-fade-in'};
+  const applied=await operate(original,'apply',apply).then(result=>result.json());
+  assert.equal(applied.applied,true);
+  assert.equal(applied.target.selectionRevision,original.selectionRevision);
+  assert.equal(applied.selectionRevisionAfter,original.selectionRevision+1);
+  assert.equal(node.timelines[0].duration,0.45);
+  assert.equal(changedTracks.OPACITY.keyframes.length,2);
+  assert.equal(nativeWrites,1);
+  assert.equal(officialCalls,0);
+
+  const successor=await awaitSelection(applied.selectionRevisionAfter);
+  assert.equal(successor.selectionRevision,applied.selectionRevisionAfter);
+  const details={revision:applied.revision,name:'从插件收录',preview};
+  assert.equal((await operate(original,'save',details)).status,409);
+  const stored=await operate(successor,'save',details).then(result=>result.json());
+  assert.deepEqual(stored.preset.tracks,applied.tracks);
+  assert.deepEqual(stored.preset.preview,preview);
+  assert.equal(nativeWrites,1);
+
+  failNativeWrite=true;
+  const failed=await operate(successor,'apply',{revision:applied.revision,presetId:'astrix-slide-in'});
+  assert.equal(failed.status,502);
+  assert.match((await failed.json()).error,/回到画布核对/);
+  assert.equal(nativeWrites,2,'a potentially partial write must not be replayed');
+  assert.equal(officialCalls,0,'a rejected direct receipt never falls back to MCP');
+});

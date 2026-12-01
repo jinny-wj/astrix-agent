@@ -800,20 +800,28 @@ function renderMotionControls(){
       stopMotionPreview(panel);
       motionFeedback(panel.busy==='apply'?'选区已变化。请在原稿核对本次写入。':'选区已变化，请重新打开动效面板。',true);
     }else if(target.selectionRevision!==panel.target.selectionRevision){
-      const applying=panel.busy==='apply';
-      panel.controller.abort();
-      panel.controller=new AbortController();
-      panel.target=target;
-      panel.inspection=null;
-      panel.busy='';
-      stopMotionPreview(panel);
-      $('figma-motion-target').textContent=selectedMotionName(target);
-      motionFeedback(applying?'请重新读取当前轨道，核对本次动效写入。':'选区内容已变化，请重新读取动效轨道。',true);
+      if(panel.pendingInspection?.selectionRevisionAfter===target.selectionRevision){
+        panel.target=target;
+        panel.inspection=panel.pendingInspection;
+        panel.pendingInspection=null;
+      }else if(!panel.allowSuccessor||target.selectionRevision!==panel.target.selectionRevision+1){
+        const applying=panel.busy==='apply'||Boolean(panel.pendingInspection);
+        panel.controller.abort();
+        panel.controller=new AbortController();
+        panel.target=target;
+        panel.inspection=null;
+        panel.pendingInspection=null;
+        panel.allowSuccessor=false;
+        panel.busy='';
+        stopMotionPreview(panel);
+        $('figma-motion-target').textContent=selectedMotionName(target);
+        motionFeedback(applying?'请重新读取当前轨道，核对本次动效写入。':'选区内容已变化，请重新读取动效轨道。',true);
+      }
     }
   }
   const current=!panel.invalid;
   const preset=currentMotionPreset(panel),inspection=panel.inspection;
-  const ready=current&&!panel.busy;
+  const ready=current&&!panel.busy&&!panel.pendingInspection;
   const replace=preset?.tracks.filter(track=>inspection?.tracks.some(currentTrack=>currentTrack.field===track.field))||[];
   $('figma-motion-tracks').textContent=inspection?(inspection.tracks.length
     ?'当前轨道 · '+motionTrackNames(inspection.tracks):'暂无可用轨道'):'';
@@ -856,10 +864,16 @@ function acceptMotionInspection(panel,result){
   $('figma-motion-target').textContent=result.target.name||result.target.id;
 }
 async function runMotion(panel,action,details={}){
-  if(!panel||!isCurrentMotion(panel)||panel.busy)return;
+  if(!panel||!isCurrentMotion(panel)||panel.busy||panel.pendingInspection)return;
   const {target,controller}=panel;
-  const isCurrent=()=>panel.controller===controller&&isCurrentMotion(panel,target);
   panel.busy=action;
+  panel.allowSuccessor=action==='apply'&&target.source==='bridge'&&state.selection?.nodes[0]?.supports?.motion===true;
+  const isCurrent=()=>{
+    if(motionPanel!==panel||panel.invalid||panel.controller!==controller)return false;
+    const current=selectedMotionTarget();
+    return sameMotionTarget(current,target)&&(current.selectionRevision===target.selectionRevision||
+      panel.allowSuccessor&&current.selectionRevision===target.selectionRevision+1);
+  };
   stopMotionPreview(panel);
   motionFeedback({inspect:'正在读取…',apply:'正在写入 Figma…',save:'正在保存预设…'}[action]);
   renderMotionControls();
@@ -889,7 +903,19 @@ async function runMotion(panel,action,details={}){
     if(!isCurrent())return;
     if(action==='apply'){
       if(result.applied!==true||!Array.isArray(result.mutatedNodeIds)||!result.mutatedNodeIds.includes(nodeId))throw Error('Figma 尚未确认动效写入。');
+      const current=selectedMotionTarget(),successor=result.selectionRevisionAfter;
+      if(successor!==undefined&&(!panel.allowSuccessor||successor!==target.selectionRevision+1)||
+        current.selectionRevision!==target.selectionRevision&&current.selectionRevision!==successor){
+        throw Error('请重新读取当前轨道，核对本次动效写入。');
+      }
       acceptMotionInspection(panel,result);
+      if(successor!==undefined){
+        if(current.selectionRevision===successor)panel.target=current;
+        else{
+          panel.pendingInspection=result;
+          panel.inspection=null;
+        }
+      }
       motionFeedback(`Figma 已确认写入 ${result.target.name||nodeId} 的动效。`);
     }else{
       if(!verifiedMotionPreset(result.preset))throw Error('未收到有效的预设保存结果。');
@@ -901,11 +927,16 @@ async function runMotion(panel,action,details={}){
     }
   }catch(error){
     if(!isCurrent())return;
+    if(panel.allowSuccessor)panel.target=selectedMotionTarget();
     if(action==='apply'||action==='inspect'||error.status===409)panel.inspection=null;
     const timedOut=signal.aborted||error.name==='TimeoutError';
     motionFeedback(timedOut?(action==='apply'?'未及时收到 Figma 回执，请先读取原稿轨道核对。':'动效请求超时，请重新读取。'):error.message,true);
   }finally{
-    if(motionPanel===panel&&panel.controller===controller){panel.busy='';renderMotionControls();}
+    if(motionPanel===panel&&panel.controller===controller){
+      panel.allowSuccessor=false;
+      panel.busy='';
+      renderMotionControls();
+    }
   }
 }
 async function makeMotionThumbnail(image,signal){
