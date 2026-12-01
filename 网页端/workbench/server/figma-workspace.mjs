@@ -117,21 +117,23 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     const created=api.createProject({mode:'spark',projectName:'未命名设计稿'},{figmaDraft:draft});
     return {projectId:created.id,route:figmaWorkspaceRoute(api,created)};
   }
-  async function capture(projectId,raw,{requireSingleSelection=false}={}){
+  async function capture(projectId,raw,{requireSingleSelection=false,refreshReadRevision=false}={}){
     const binding=await get(projectId);
     if(!raw||String(raw.projectId)!==String(binding.projectId)||!binding.fileKey||raw.fileKey!==binding.fileKey||typeof raw.sessionId!=='string')throw fail('Figma 上下文与当前项目文件不一致，请重新选择图层',409);
     const live=await bridge.getContext({projectId:binding.projectId,fileKey:binding.fileKey,sessionId:raw.sessionId});
     const revision=raw.selectionRevision??raw.selectionVersion;
-    if(!Number.isInteger(revision)||revision!==live.selectionRevision)throw fail('Figma 选区已变化，请确认当前选区后重新发送',409);
+    const canRefresh=refreshReadRevision&&requireSingleSelection&&revision>0&&revision<live.selectionRevision;
+    if(!Number.isInteger(revision)||revision!==live.selectionRevision&&!canRefresh)
+      throw fail('Figma 选区已变化，请确认当前选区后重新发送',409);
     const ids=raw.targetNodeIds??raw.nodes?.map(node=>node.id)??[];
     if(!Array.isArray(ids)||ids.length>100||ids.some(id=>typeof id!=='string'||!live.nodes.some(node=>node.id===id)))throw fail('Figma 目标图层不在当前选区内',409);
     const targetKind=raw.targetKind??'selection';
     if(!['page','selection'].includes(targetKind))throw fail('Figma 目标类型无效');
-    if(requireSingleSelection&&(targetKind!=='selection'||ids.length!==1||live.nodes.length!==1||live.selection?.truncated===true))
+    if(requireSingleSelection&&(targetKind!=='selection'||ids.length!==1||live.nodes.length!==1||live.selection?.selectionTruncated===true))
       throw fail('请先选中一个需要导出的 Figma 图层',409);
     if(raw.pageId!==undefined&&raw.pageId!==live.pageId)throw fail('Figma 页面已变化，请重新发送',409);
     if(targetKind==='page'&&(ids.length||live.nodes.length||!raw.pageId||raw.pageId!==live.pageId))throw fail('请先取消选区，再对当前页面发起新建',409);
-    return {projectId:binding.projectId,fileKey:binding.fileKey,sessionId:live.sessionId,selectionRevision:revision,
+    return {projectId:binding.projectId,fileKey:binding.fileKey,sessionId:live.sessionId,selectionRevision:live.selectionRevision,
       pageId:live.pageId,pageName:live.pageName,targetKind,targetNodeIds:[...new Set(ids)],
       nodes:live.nodes.filter(node=>ids.includes(node.id)).map(node=>({
         id:node.id,name:String(node.name||'').slice(0,200),type:node.type,
@@ -145,8 +147,8 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
       throw fail('Figma 稿件已切换，请重新选择图层',409);
     return binding;
   }
-  async function captureExport(binding,body){
-    const captured=await capture(binding.projectId,{...body,projectId:binding.projectId},{requireSingleSelection:true});
+  async function captureExport(binding,body,{refreshReadRevision=false}={}){
+    const captured=await capture(binding.projectId,{...body,projectId:binding.projectId},{requireSingleSelection:true,refreshReadRevision});
     if(captured.targetNodeIds[0]!==body.nodeId)throw fail('请先选中一个需要导出的 Figma 图层',409);
     return captured;
   }
@@ -190,12 +192,15 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     const binding=await requireExportBinding(projectId,body||{});
     let asset,name;
     if(source==='bridge'){
-      const captured=await captureExport(binding,body),node=captured.nodes[0];
+      // File, session and the sole selected node stay exact. A new read-only
+      // snapshot of that same node can arrive between the click and export.
+      const captureOptions={refreshReadRevision:true};
+      const captured=await captureExport(binding,body,captureOptions),node=captured.nodes[0];
       const ack=await bridge.execute({...captured,type:'export-node',nodeId,format,expectedType:node.type,signal});
       if(!ack.ok)throw fail(ack.result?.message||'Figma 插件未能导出所选素材',409);
       if(ack.result?.nodeId!==nodeId||ack.result?.fileKey!==fileKey||ack.result?.sessionId!==captured.sessionId)
         throw fail('Figma 插件回执与当前选区不符',409);
-      await captureExport(binding,body);
+      await captureExport(binding,body,captureOptions);
       asset=encodeFigmaBridgeAsset(ack.result.data,format,nodeId);
       name=node.name;
     }else if(source==='native-link'){

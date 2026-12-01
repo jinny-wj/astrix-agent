@@ -177,6 +177,8 @@ test('export panel uses the latest revision when Figma reports the same selected
   const pending=button.onclick();
   assert.equal(f.requests[0].body.selectionRevision,2);
   assert.equal(f.requests[0].body.nodeId,'3:2');
+  f.actions.bridge(['3:2'],3);
+  assert.equal(f.requests[0].signal.aborted,false);
   f.requests[0].resolve(Response.json({fileKey,nodeId:'3:2',format:'PNG',contentType:'image/png',content:'AQID',name:'Frame'}));
   await pending;
   assert.equal(f.downloads.length,1);

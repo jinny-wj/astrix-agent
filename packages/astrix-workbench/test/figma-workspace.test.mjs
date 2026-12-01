@@ -119,6 +119,12 @@ test('Bridge PNG and SVG downloads use the captured layer and actual plugin payl
   const payload={source:'bridge',...live.captured,nodeId:live.plugin.text.id};
   const originalExport=live.plugin.text.exportAsync.bind(live.plugin.text);
   live.plugin.text.exportAsync=async settings=>settings.format==='PNG'?Buffer.from(VALID_PNG,'base64'):originalExport(settings);
+  live.plugin.publish();
+  await until(async()=>{
+    await live.ui.tick();
+    const context=await f.bridge.getContext(live.captured);
+    return context.selectionRevision>payload.selectionRevision;
+  });
   const png=await pumpUi(live.ui,f.workspace.exportAsset(1,{...payload,format:'PNG'}));
   assert.deepEqual(png,{fileKey:FILE,nodeId:live.plugin.text.id,format:'PNG',contentType:'image/png',
     name:live.plugin.text.name,content:VALID_PNG});

@@ -208,9 +208,12 @@ function sameAssetSelection(opened,current=selectedExportTarget()){
   return Boolean(opened&&current&&opened.source===current.source&&opened.fileKey===current.fileKey&&
     opened.sessionId===current.sessionId&&opened.nodeId===current.nodeId);
 }
+function exportStillMatches(operation,current=selectedExportTarget()){
+  return operation.format==='HTML'?JSON.stringify(current)===operation.key:sameAssetSelection(operation.target,current);
+}
 function renderExportControls(){
   const target=selectedExportTarget();
-  if(selectionExport&&JSON.stringify(target)!==selectionExport.key)selectionExport.controller.abort();
+  if(selectionExport&&!exportStillMatches(selectionExport,target))selectionExport.controller.abort();
   const button=$('copy-figma-html');
   const copying=selectionExport?.format==='HTML';
   button.disabled=!target||Boolean(selectionExport);
@@ -461,12 +464,12 @@ function assetStatus(message,error=false){
 }
 async function runSelectionExport({target,format,accept,onStatus=exportStatus}){
   if(!sameExportTarget(target)||selectionExport)return;
-  const operation={controller:new AbortController(),key:JSON.stringify(target),format};
+  const operation={controller:new AbortController(),key:JSON.stringify(target),target,format};
   selectionExport=operation;
   const html=format==='HTML';
   onStatus(html?'':'正在导出 '+format+'…');
   renderExportControls();
-  const stillSelected=()=>!operation.controller.signal.aborted&&sameExportTarget(target);
+  const stillSelected=()=>!operation.controller.signal.aborted&&exportStillMatches(operation);
   try{
     const signal=AbortSignal.any([operation.controller.signal,AbortSignal.timeout(45000)]);
     const result=await api('/__local/figma/'+(html?'export-html':'export-assets')+'?'+query(),{
