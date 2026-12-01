@@ -474,14 +474,25 @@
     const frames=()=>[...document.querySelectorAll('[data-m0-figma-workspace-frame]')];
     const schedule=()=>{if(!raf)raf=requestAnimationFrame(update);};
     async function hide(){sequence++;shown=false;lastKey='';if(native)await native.hide().catch(()=>{});}
-    function isBlocked(frame,record){return !frame||!visible(frame)||document.hidden||record?.suspended||[...document.querySelectorAll('dialog[open],.arco-modal-wrapper,.arco-drawer,.ks-dialog,[role="dialog"]')].some(visible);}
+    function isBlocked(frame,record,bounds){
+      if(!frame||!visible(frame)||document.hidden||record?.suspended)return true;
+      const modals='dialog[open],.arco-modal-wrapper,.arco-drawer,.ks-dialog,[aria-modal="true"]';
+      if([...document.querySelectorAll(modals)].some(visible))return true;
+      return [...document.querySelectorAll('[role="dialog"]')].some(dialog=>{
+        if(!visible(dialog))return false;
+        const rect=dialog.getBoundingClientRect();
+        return rect.x<bounds.x+bounds.width&&rect.x+rect.width>bounds.x&&
+          rect.y<bounds.y+bounds.height&&rect.y+rect.height>bounds.y;
+      });
+    }
     async function update(){
       raf=0;const frame=frames().find(frame=>visible(frame)&&records.has(frame)),record=frame&&records.get(frame);
-      if(!available||isBlocked(frame,record)||!record?.requested){current=null;if(shown)await hide();return;}
+      if(!available||!record?.requested){current=null;if(shown)await hide();return;}
       if(record.failedVersion===record.version)return;
       let host;try{host=frame.contentDocument?.querySelector('[data-m0-figma-host]');}catch{}
       if(!host||!visible(host)){if(shown)await hide();return;}
       const outer=frame.getBoundingClientRect(),inner=host.getBoundingClientRect(),bounds={x:Math.max(0,Math.round(outer.x+frame.clientLeft+inner.x)),y:Math.max(0,Math.round(outer.y+frame.clientTop+inner.y)),width:Math.round(Math.min(inner.width,outer.width)),height:Math.round(Math.min(inner.height,outer.height))};
+      if(isBlocked(frame,record,bounds)){current=null;if(shown)await hide();return;}
       const key=JSON.stringify({bounds,url:record.url,projectId:record.projectId});
       if(pending)return;if(shown&&current===frame&&lastKey===key&&!record.workspaceOpenId)return;
       const same=!record.workspaceOpenId&&shown&&current===frame&&record.shownURL===record.url;
@@ -496,7 +507,7 @@
           if(status?.fileKey&&!status.loading&&!status.error&&status.url)record.url=record.shownURL=status.url;
           send(frame,'host-status',workspaceOpenId?{...status,workspaceOpenId}:status);
         }
-        if(superseded||token!==sequence||isBlocked(frame,record)||!frame.isConnected){shown=false;await native.hide();}
+        if(superseded||token!==sequence||isBlocked(frame,record,bounds)||!frame.isConnected){shown=false;await native.hide();}
       }catch(error){
         shown=false;
         if(version===record.version&&token===sequence){

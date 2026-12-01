@@ -5,7 +5,7 @@ import {createFiles} from './files.mjs';
 import {createFigmaAgentScope,createFigmaMcpGateway} from './figma-agent.mjs';
 import {isFigmaLayerId} from './figma-bridge.mjs';
 import {chatImageIdPattern} from './chat-images.mjs';
-import {createConversationStore,conversationId,conversationError,clarificationQuestions,beginConversationTurn,knownMissingQuestions,pauseConversation,conversationSnapshot,resolvedTaskPrompt} from './conversations.mjs';
+import {createConversationStore,conversationId,conversationError,clarificationQuestions,beginConversationTurn,knownMissingQuestions,pauseConversation,conversationSnapshot,resolvedTaskPrompt,confirmedFigmaReceiptText,matchingFigmaReceipt} from './conversations.mjs';
 
 const tools = [
   {type:'function',function:{name:'list_files',description:'List files inside the local workspace',parameters:{type:'object',properties:{path:{type:'string'}}}}},
@@ -177,12 +177,12 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
     if(turn.replay){
       res.writeHead(200,{'content-type':'text/event-stream; charset=utf-8','cache-control':'no-cache'});
       for(const event of turn.replay.events||[])res.write(`data: ${JSON.stringify(event)}\n\n`);
-      if(!turn.replay.events?.length)res.write(`data: ${JSON.stringify({type:'RUN_ERROR',message:'原请求执行中或被中断。为避免重复操作，本次没有重新执行；请查看会话记录。',code:'REQUEST_ALREADY_STARTED'})}\n\n`);
+      if(!turn.replay.events?.length||turn.replay.state==='running')res.write(`data: ${JSON.stringify({type:'RUN_ERROR',message:'原请求执行中或被中断。为避免重复操作，本次没有重新执行；请查看会话记录。',code:'REQUEST_ALREADY_STARTED'})}\n\n`);
       res.write(`data: ${JSON.stringify({type:'CUSTOM',name:'local-conversation',value:conversationSnapshot(record)})}\n\n`);
       res.end();return;
     }
     const capturedFigma=record.task.context.figmaContext;
-    let figmaReadPreview;
+    let figmaReadPreview,request;
     const controller=new AbortController();active.set(sessionId,controller);
     res.on('close',()=>{if(!res.writableEnded)controller.abort({code:'TRANSPORT_CLOSED'});});
     try{
@@ -191,7 +191,7 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
         if(!figmaReadPreview)throw conversationError('当前 Figma 图层引用无法验证，请重新选择',409);
         if(res.destroyed){active.delete(sessionId);return;}
       }
-      if(turn.requestId){record.requests.push({id:turn.requestId,fingerprint:turn.fingerprint,state:'running',events:[]});record.requests=record.requests.slice(-32);}
+      if(turn.requestId){request={id:turn.requestId,fingerprint:turn.fingerprint,state:'running',events:[]};record.requests.push(request);record.requests=record.requests.slice(-32);}
       conversations.write(record);
     }catch(error){
       active.delete(sessionId);
@@ -216,6 +216,17 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
     const send=data=>{messageEvents.push(data);if(!res.destroyed)res.write(`data: ${JSON.stringify(data)}\n\n`);};
     const chunk={chunkDetailId:'local-'+messageId,chunkDetailSessionId:sessionId,chunkDetailMessageId:messageId};
     const resultLayers=new Map();
+    const resultValue=nodes=>({projectId:record.projectId,fileKey:capturedFigma.fileKey,
+      source:capturedFigma.source==='native-link'?'native-link':'bridge',nodes});
+    const resultEvent=nodes=>({type:'CUSTOM',name:'local-figma-result',value:resultValue(nodes)});
+    const layerList=layers=>[...layers].map(([id,name])=>({id,name}));
+    const receiptEvents=(text,nodes)=>[
+      {type:'RUN_STARTED',threadId:sessionId,runId},
+      {type:'TEXT_MESSAGE_START',messageId,role:'assistant',...chunk},
+      resultEvent(nodes),
+      {type:'TEXT_MESSAGE_CONTENT',messageId,delta:text,...chunk},
+      {type:'TEXT_MESSAGE_END',messageId,...chunk},
+    ];
     const persistAssistant=(text,events)=>{
       if(!api?.appendMessage)return;
       api.appendMessage(sessionId,{id:messageId,parentId:user.id,messageRole:'assistant',messageContent:text,messageEvents:events,messageContext:{}});
@@ -249,19 +260,15 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
           figmaWriteQueue=confirmation.catch(()=>{});
           return confirmation;
         };
-        text=await respond(resolvedTaskPrompt(record.task),history,tool=>send({type:'CUSTOM',name:'local-tool',value:tool}),controller.signal,{
+        text=await respond(resolvedTaskPrompt(record.task,record.projectId),history,tool=>send({type:'CUSTOM',name:'local-tool',value:tool}),controller.signal,{
           sessionId,workspace,projectId:record.projectId,figmaContext:record.task.context.figmaContext,figmaReadPreview,
           figmaImageIds:record.task.context.figmaImageIds,confirmFigmaWrite,onText,
           onFigmaWrite:value=>{
             if(!capturedFigma?.fileKey||value.fileKey!==capturedFigma.fileKey||
                String(value.projectId)!==String(record.projectId))return;
             if(value.status==='partial'||value.status==='unconfirmed')figmaBatchReport=value.message;
-            if(value.status!=='unconfirmed'&&value.nodeId)send({type:'CUSTOM',name:'local-figma-written',value:{
-              projectId:value.projectId,fileKey:value.fileKey,nodeId:value.nodeId,
-            }});
-            if(value.status==='unconfirmed'||!Array.isArray(value.nodes))return;
             const nodes=[];
-            for(const node of value.nodes.slice(0,maxFigmaResultNodes)){
+            for(const node of value.status!=='unconfirmed'&&Array.isArray(value.nodes)?value.nodes.slice(0,maxFigmaResultNodes):[]){
               const id=node?.id;
               if(!isFigmaLayerId(id,200)||
                  !resultLayers.has(id)&&resultLayers.size>=maxFigmaResultNodes)continue;
@@ -270,10 +277,25 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
               resultLayers.set(id,name);
               nodes.push({id,name});
             }
-            if(nodes.length)send({type:'CUSTOM',name:'local-figma-result',value:{
-              projectId:record.projectId,fileKey:value.fileKey,
-              source:capturedFigma.source==='native-link'?'native-link':'bridge',nodes,
+            if(nodes.length){
+              // The model's final response and the SSE connection may both be
+              // lost after Figma has confirmed the write. Save the exact result
+              // before sending the first notification, then upsert the same
+              // assistant message when the model finishes.
+              const priorReceipt=matchingFigmaReceipt(record.task.confirmedFigma,capturedFigma.fileKey,record.projectId);
+              const taskLayers=new Map((priorReceipt?.nodes||[]).map(({id,name})=>[id,name]));
+              for(const {id,name} of nodes){if(taskLayers.size<maxFigmaResultNodes||taskLayers.has(id))taskLayers.set(id,name);}
+              record.task.confirmedFigma=resultValue(layerList(taskLayers));
+              const confirmedNodes=layerList(resultLayers),summary=confirmedFigmaReceiptText(resultValue(confirmedNodes));
+              const events=receiptEvents(summary,confirmedNodes);
+              if(request)request.events=events;
+              conversations.write(record);
+              persistAssistant(summary,[...events,{type:'RUN_FINISHED',threadId:sessionId,runId}]);
+            }
+            if(value.status!=='unconfirmed'&&value.nodeId)send({type:'CUSTOM',name:'local-figma-written',value:{
+              projectId:value.projectId,fileKey:value.fileKey,nodeId:value.nodeId,
             }});
+            if(nodes.length)send(resultEvent(nodes));
           },
           workflow:record.task.context.workflow,onStep:step=>send({type:'CUSTOM',name:'local-workflow',value:step}),
         });
@@ -290,17 +312,26 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
       const finished={type:'RUN_FINISHED',threadId:sessionId,runId};
       persistAssistant(text,[...messageEvents,finished]);
       send(finished);
-      if(turn.requestId){Object.assign(record.requests.find(item=>item.id===turn.requestId),{state:'finished',events:messageEvents});conversations.write(record);}
+      if(request){Object.assign(request,{state:'finished',events:messageEvents});conversations.write(record);}
     } catch(error) {
       const cancelled=controller.signal.aborted&&controller.signal.reason?.code==='USER_CANCELLED';
       record.status=cancelled?'cancelled':controller.signal.aborted?'interrupted':'error';
       record.error=cancelled?'任务已停止':controller.signal.aborted?'连接或服务已中断，任务上下文已保留。请查看实际执行结果后继续。':error.message;
       if(figmaBatchReport)record.error+='\n\n'+figmaBatchReport;
       conversations.write(record);
-      send({type:'CUSTOM',name:'local-conversation',value:conversationSnapshot(record)});
-      send({type:'RUN_ERROR',message:record.error,code:'LOCAL_MODEL_ERROR'});
-      if(resultLayers.size)persistAssistant(streamedText||record.error,[...messageEvents]);
-      if(turn.requestId){Object.assign(record.requests.find(item=>item.id===turn.requestId),{state:'error',events:messageEvents});conversations.write(record);}
+      const snapshot=conversationSnapshot(record);
+      send({type:'CUSTOM',name:'local-conversation',value:snapshot});
+      const failure={type:'RUN_ERROR',message:snapshot.error,code:'LOCAL_MODEL_ERROR'};
+      send(failure);
+      let replayEvents=messageEvents;
+      if(resultLayers.size){
+        const confirmedNodes=layerList(resultLayers);
+        const text=[streamedText,confirmedFigmaReceiptText(resultValue(confirmedNodes)),record.error].filter(Boolean).join('\n\n');
+        const events=receiptEvents(text,confirmedNodes);
+        persistAssistant(text,[...events,{type:'RUN_FINISHED',threadId:sessionId,runId}]);
+        replayEvents=[...events,{type:'CUSTOM',name:'local-conversation',value:snapshot},failure];
+      }
+      if(request){Object.assign(request,{state:'error',events:replayEvents});conversations.write(record);}
     }
     finally {active.delete(sessionId);}
     res.end();

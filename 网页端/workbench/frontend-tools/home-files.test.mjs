@@ -125,12 +125,12 @@ test('embedded Figma host keeps explicit opens ahead of old status and retries t
     getBoundingClientRect:()=>bounds,
     contentDocument:{querySelector:()=>({getBoundingClientRect:()=>bounds})},
   };
-  let onStatus;
+  let onStatus,popup,hidden=0;
   const native={
     available:async()=>true,onStatus:fn=>{onStatus=fn;},
     show:request=>new Promise(resolve=>opens.push({request,resolve})),
     updateBounds(){assert.fail('An explicit open should call show even for the current URL');},
-    hide:async()=>{},
+    hide:async()=>{hidden++;},
   };
   const window={open(){},fetch:async()=>Response.json({}),XMLHttpRequest:class {},m0LocalDesktop:{figmaHost:native}};
   const source=fs.readFileSync(new URL('./local-runtime.js',import.meta.url),'utf8');
@@ -140,7 +140,8 @@ test('embedded Figma host keeps explicit opens ahead of old status and retries t
     addEventListener(type,callback){callbacks.set(type,[...(callbacks.get(type)||[]),callback]);},
     document:{
       addEventListener(){},body:{},hidden:false,
-      querySelectorAll:selector=>selector==='[data-m0-figma-workspace-frame]'?[frame]:[],
+      querySelectorAll:selector=>selector==='[data-m0-figma-workspace-frame]'?[frame]:
+        selector==='[role="dialog"]'&&popup?[{getBoundingClientRect:()=>popup}]:[],
     },
     getComputedStyle:()=>({visibility:'visible'}),
     localStorage:{getItem:()=>null,setItem(){}},
@@ -177,6 +178,18 @@ test('embedded Figma host keeps explicit opens ahead of old status and retries t
   opens[2].resolve(newStatus);
   await settle();
   assert.equal(messages.filter(message=>message.type==='host-status').at(-1).payload.workspaceOpenId,2);
+
+  popup={x:330,y:35,width:75,height:100};
+  runFrame();
+  await settle();
+  assert.equal(hidden,0,'The right-hand chat popup must leave the canvas visible');
+  assert.equal(opens.length,3);
+
+  popup={...popup,x:230};
+  await Promise.all(callbacks.get('resize').map(callback=>callback()));
+  runFrame();
+  await settle();
+  assert.equal(hidden,1,'A popup that overlaps the native canvas must hide the native view');
 });
 
 test('native Figma selection ignores tracking changes and drops results after the real target changes',async()=>{

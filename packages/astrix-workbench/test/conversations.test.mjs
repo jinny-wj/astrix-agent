@@ -6,7 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import {createChatService} from '../../../网页端/workbench/server/chat.mjs';
 import {createM0Api} from '../../../网页端/workbench/server/m0-api.mjs';
-import {beginConversationTurn,createConversationStore,knownMissingQuestions,resolvedTaskPrompt} from '../../../网页端/workbench/server/conversations.mjs';
+import {beginConversationTurn,createConversationStore,conversationSnapshot,knownMissingQuestions,resolvedTaskPrompt} from '../../../网页端/workbench/server/conversations.mjs';
 
 async function fixture(t,handler,{mode='compatible',figmaIntegration}={}){
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'astrix-conversation-'));
@@ -209,8 +209,13 @@ test('an empty Figma page can receive new design, while an existing-layer edit a
 
 test('restart marks in-flight records interrupted while same process reads remain running',async t=>{
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'astrix-conversation-restart-'));t.after(()=>fs.rm(directory,{recursive:true,force:true}));
-  const store=createConversationStore(directory);store.write({sessionId:'running',status:'running',task:{id:'task'}});
-  assert.equal(store.read('running').status,'running');assert.equal(createConversationStore(directory).read('running').status,'interrupted');
+  const store=createConversationStore(directory);
+  store.write({sessionId:'running',projectId:1,status:'running',task:{id:'task',context:{figmaContext:{fileKey:'Fixture'}},
+    confirmedFigma:{projectId:1,fileKey:'Fixture',nodes:[{id:'2:4',name:'已写入图层'}]}}});
+  assert.equal(store.read('running').status,'running');
+  const restarted=createConversationStore(directory).read('running');
+  assert.equal(restarted.status,'interrupted');
+  assert.match(conversationSnapshot(restarted).error,/Figma 已确认写入 已写入图层（2:4）/);
 });
 
 test('execution retains original and supplemental attachment metadata across followups',()=>{
@@ -244,4 +249,89 @@ test('a disconnected request keeps its original task and cannot replay a reserve
   const count=f.requests.length;await f.post(body);assert.equal(f.requests.length,count);
   f.config.mode='demo';await f.post({message:'继续',requestId:'resume-after-disconnect'});
   const resumed=(await f.get()).data;assert.equal(resumed.originalRequest,'整理活动方案');assert.equal(resumed.taskId,snapshot.taskId);assert.equal(resumed.status,'ready');
+});
+
+test('a confirmed Figma receipt remains in the task and chat even if the stream ends before the model replies',async t=>{
+  let release;
+  const waitingForReply=new Promise(resolve=>release=resolve);
+  t.after(release);
+  const node={id:'7:11',name:'Astrix Recovery Check'};
+  const otherNode={id:'4:8',name:'Second file result'};
+  let writes=0;
+  const nativeAgent={async createScope({projectId,context,onWrite}){
+    const {fileKey}=context;
+    const nodes=[fileKey==='Fixture'?node:otherNode];
+    return {
+      prompt:'Figma test scope.',tools:[{type:'function',function:{name:'figma_create_layout',parameters:{type:'object'}}}],
+      async call(){
+        writes++;
+        onWrite({projectId,fileKey,nodeId:'0:1',nodes});
+        return {acknowledged:true,fileKey,data:{nodes}};
+      },
+    };
+  }};
+  const f=await fixture(t,async body=>{
+    if(assess(body))return ready();
+    if(body.messages.some(item=>item.role==='tool')){
+      await waitingForReply;
+      return {content:'Finished after the stream closed.'};
+    }
+    return {content:null,tool_calls:[{id:'positive-receipt',type:'function',function:{name:'figma_create_layout',arguments:'{}'}}]};
+  },{figmaIntegration:{nativeAgent}});
+  const body={sessionId:'session-a',projectId:f.project.id,requestId:'persist-figma',message:'在 Figma 当前页面新建画框',
+    figmaContext:{projectId:f.project.id,fileKey:'Fixture',source:'native-link',pageId:'0:1',targetKind:'page',targetNodeIds:[]}};
+  const stream=await fetch(f.base+'/__local/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  const reader=stream.body.getReader(),decoder=new TextDecoder();
+  let received='';
+  while(!received.includes('local-figma-result')){
+    const next=await reader.read();
+    assert.equal(next.done,false);
+    received+=decoder.decode(next.value,{stream:true});
+  }
+  const taskFile=path.join(f.directory,'state','conversation-tasks','session-a.json');
+  const provisional=JSON.parse(await fs.readFile(taskFile,'utf8'));
+  assert.deepEqual(provisional.task.confirmedFigma.nodes,[node]);
+  assert.deepEqual(provisional.requests[0].events.find(event=>event.name==='local-figma-result').value.nodes,[node]);
+  const inFlight=(await f.get()).data;
+  assert.equal(inFlight.status,'running');
+  assert.match(inFlight.messages.at(-1).content,/Astrix Recovery Check（7:11）/);
+
+  await reader.cancel();
+  let snapshot;
+  for(let i=0;i<100;i++){
+    snapshot=(await f.get()).data;
+    if(snapshot.status==='interrupted')break;
+    await new Promise(resolve=>setTimeout(resolve,5));
+  }
+  release();
+  assert.equal(snapshot.status,'interrupted');
+  assert.match(snapshot.error,/已确认写入 Astrix Recovery Check（7:11）/);
+  assert.doesNotMatch(snapshot.error,/0:1/);
+  f.restart();
+  const restarted=(await f.get()).data;
+  assert.equal(restarted.messages.filter(message=>message.role==='assistant').length,1);
+  assert.match(restarted.messages.at(-1).content,/Astrix Recovery Check（7:11）/);
+  const replay=await f.post(body);
+  assert.deepEqual(replay.events.find(event=>event.name==='local-figma-result').value.nodes,[node]);
+  assert.match(replay.events.find(event=>event.type==='RUN_ERROR').message,/Astrix Recovery Check（7:11）/);
+  assert.equal(writes,1);
+  assert.match(resolvedTaskPrompt(provisional.task),/避免再次执行[\s\S]*7:11/);
+
+  // A recovered task can point to a new file while retaining an older receipt.
+  // Old history still belongs to its file, even when the same task continues.
+  const rebound=JSON.parse(await fs.readFile(taskFile,'utf8'));
+  const nextContext={...body.figmaContext,fileKey:'OtherFixture'};
+  rebound.task.context.figmaContext=nextContext;
+  await fs.writeFile(taskFile,JSON.stringify(rebound));
+  assert.doesNotMatch(resolvedTaskPrompt(rebound.task),/<confirmed-figma>/);
+  const continued=await f.post({requestId:'resume-after-rebind',message:'继续',figmaContext:nextContext});
+  const nextResult=continued.events.find(event=>event.name==='local-figma-result');
+  assert.deepEqual(nextResult.value,{projectId:f.project.id,fileKey:'OtherFixture',source:'native-link',nodes:[otherNode]});
+  const saved=JSON.parse(await fs.readFile(taskFile,'utf8'));
+  assert.equal(saved.task.id,provisional.task.id);
+  assert.deepEqual(saved.task.confirmedFigma,nextResult.value);
+  const oldMessage=f.api.state.messages['session-a'].find(message=>message.messageRole==='assistant');
+  const previousResult=oldMessage.messageEvents.find(event=>event.name==='local-figma-result');
+  assert.equal(previousResult.value.fileKey,'Fixture');
+  assert.deepEqual(previousResult.value.nodes,[node]);
 });
