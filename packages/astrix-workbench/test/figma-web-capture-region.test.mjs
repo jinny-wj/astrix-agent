@@ -40,6 +40,7 @@ function fixture({capture=page,vectorReceiptCount=1}={}) {
           id: `8:${index}`, name:node.name, type:node.type,
           ...(node.vector&&{vectorId:createHash('sha256').update(serializeCaptureVector(node.vector,node)).digest('hex'),
             vectorNodeCount:vectorReceiptCount}),
+          ...(node.imageId&&{imageId:node.imageId,imageScaleMode:node.imageScaleMode,imageHash:'stored-image'}),
         })) } },
       } };
     },
@@ -98,6 +99,38 @@ test('cropping retains SVG identity and requires an editable native vector recei
   unproven.setTarget(live);
   const original=await unproven.full();
   await assert.rejects(unproven.submit(original.id),{status:502});
+});
+
+test('retains the full GIF at crop and checks the active Bridge before sending any write', async () => {
+  const base64 = 'R0lGODlhBgAEAIEAAMMfFgAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQJCQABACwAAAAABgAEAAAIDAADABhIsKDBgwMDAgAh+QQJEwABACwAAAAABgAEAIEeeNwAAAAAAAAAAAAIDAADABhIsKDBgwMDAgA7';
+  const id = createHash('sha256').update(Buffer.from(base64, 'base64')).digest('hex');
+  const asset = { id, contentType: 'image/gif', width: 6, height: 4, base64 };
+  const capture = { ...page, images: [asset], nodes: [
+    { type: 'RECTANGLE', name: 'Animation', x: 120, y: 70, width: 80, height: 65, imageId: id, imageScaleMode: 'FIT' },
+  ] };
+  const f = fixture({ capture });
+  const legacy = { selection: { supportsLayoutImages: true } };
+  const capable = { selection: { supportsLayoutImages: true, supportsLayoutGif: true } };
+  f.setTarget(legacy);
+  await assert.rejects(f.full(), /支持网页 GIF/);
+  f.setTarget(capable);
+  const full = await f.full();
+  f.setTarget(legacy);
+  await assert.rejects(f.crop(full.id), /支持网页 GIF/);
+  f.setTarget(capable);
+  const clipped = await f.crop(full.id);
+  assert.deepEqual(clipped.images, [asset]);
+  assert.deepEqual([clipped.nodes[0].x, clipped.nodes[0].y, clipped.nodes[0].width], [-10, 10, 80]);
+  f.setTarget(legacy);
+  await assert.rejects(f.submit(clipped.id), /支持网页 GIF/);
+  assert.equal(f.writes.length, 0);
+  f.setTarget(capable);
+  const refreshed = await f.full();
+  const cropped = await f.crop(refreshed.id);
+  const result = await f.submit(cropped.id);
+  assert.deepEqual(f.writes[0].imageAssets, [asset]);
+  assert.equal(result.nodes[1].imageId, id);
+  assert.equal(result.nodes[1].imageHash, 'stored-image');
 });
 
 test('cropping rebases only the first level and leaves partial layers editable', async () => {

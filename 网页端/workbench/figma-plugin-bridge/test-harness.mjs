@@ -3,7 +3,7 @@ import vm from 'node:vm';
 import {createHash} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 const source=await fs.readFile(new URL('./code.js',import.meta.url),'utf8');
-export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false,annotations=false,images=false,vectors=false,geometry=false,viewport=false,activity=false,editorType='figma'}={}){
+export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false,annotations=false,images=false,gif=images,vectors=false,geometry=false,viewport=false,activity=false,editorType='figma'}={}){
   const nodes=new Map(),messages=[],loadedFonts=[],imageCreations=[],vectorCreations=[],documentWrites={relaunchData:0,createFrame:0,createText:0,commitUndo:0};let counter=0,undos=0;
   const globalEvents=new EventEmitter(),pageEvents=new Map();
   function createPage(id,name='Figma page'){
@@ -62,8 +62,10 @@ export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),p
   if(images){
     figma.base64Decode=value=>Uint8Array.from(Buffer.from(value,'base64'));
     figma.createImage=bytes=>{
-      const hash=createHash('sha1').update(bytes).digest('hex');
-      imageCreations.push({hash,bytes:Buffer.from(bytes)});
+      const image=Buffer.from(bytes);
+      if(!gif&&image.toString('ascii',0,3)==='GIF')throw Error('Legacy image fixture does not accept GIF');
+      const hash=createHash('sha1').update(image).digest('hex');
+      imageCreations.push({hash,bytes:image});
       return figma.getImageByHash(hash);
     };
     figma.getImageByHash=hash=>{
@@ -84,7 +86,15 @@ export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),p
     vectorCreations.push({markup,root});
     return root;
   };
-  const context=vm.createContext({figma,__html__:'',setTimeout(){},console,Date});new vm.Script(source+'\nglobalThis.testBridge={executeCommand,selectionSnapshot,publishSelection,id:BRIDGE_SESSION_ID};').runInContext(context);
+  const legacyGif=images&&!gif?`
+    const snapshotWithGif = selectionSnapshot;
+    selectionSnapshot = options => {
+      const {supportsLayoutGif, ...snapshot} = snapshotWithGif(options);
+      return snapshot;
+    };
+  `:'';
+  const context=vm.createContext({figma,__html__:'',setTimeout(){},console,Date});
+  new vm.Script(source+legacyGif+'\nglobalThis.testBridge={executeCommand,selectionSnapshot,publishSelection,id:BRIDGE_SESSION_ID};').runInContext(context);
   const bridge=context.testBridge;const snapshot=()=>JSON.parse(JSON.stringify(bridge.selectionSnapshot()));
   const execute=async command=>JSON.parse(JSON.stringify(await bridge.executeCommand(command)));
   return {figma,nodes,text,frame,page,messages,loadedFonts,imageCreations,vectorCreations,storage,documentWrites,snapshot,execute,publish:()=>bridge.publishSelection(),id:bridge.id,

@@ -85,11 +85,11 @@ function fixture({embedded=false,holdCancel=false}={}){
 state.ready=true;
 globalThis.openFile=key=>setTargetURL('https://www.figma.com/design/'+key);
 openFile('${fileKey}');
-globalThis.bridgePage=(pageId,ids=[],supportsLayoutImages=false,supportsLayoutVectors=false)=>{
+globalThis.bridgePage=(pageId,ids=[],supportsLayoutImages=false,supportsLayoutVectors=false,supportsLayoutGif=false)=>{
   state.online=true;
   state.sessionId='${sessionId}';
   state.sessions=[{sessionId:state.sessionId,fileKey:state.fileKey,online:true}];
-  state.selection={pageId,pageName:'验收页面',revision:(state.selection?.revision||0)+1,supportsLayoutImages,supportsLayoutVectors,
+  state.selection={pageId,pageName:'验收页面',revision:(state.selection?.revision||0)+1,supportsLayoutImages,supportsLayoutVectors,supportsLayoutGif,
     nodes:ids.map(id=>({id,name:'现有图层',type:'FRAME'}))};
   renderSelection();
 };
@@ -170,12 +170,14 @@ test('a capable Bridge previews image bytes locally and requires the Figma image
   const option=f.get('figma-web-capture-images');
   assert.equal(option.disabled,false);
   assert.equal(option.checked,true);
+  assert.doesNotMatch(f.get('figma-web-capture-image-note').textContent,/GIF/);
   const asset={id:'1'.repeat(64),contentType:'image/png',width:1,height:1,
     base64:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC'};
   const picture={type:'RECTANGLE',name:'Illustration',x:10,y:40,width:160,height:100,imageId:asset.id,imageScaleMode:'FIT'};
   const measured={...capture,images:[asset],nodes:[capture.nodes[0],picture]};
   const loading=f.submit();
   assert.equal(f.measures[0].includeImages,true);
+  assert.equal(f.measures[0].includeGif,undefined);
   f.measures[0].reply(measured);
   await tick();
   f.reads[0].reply(preview({...measured,totalLayers:4}));
@@ -199,6 +201,57 @@ test('a capable Bridge previews image bytes locally and requires the Figma image
   f.reads[1].reply(preview());
   await retry;
   assert.equal(f.get('figma-web-capture-import').disabled,false);
+});
+
+test('GIF capability enables original animated bytes in the full and cropped capture previews',async()=>{
+  const f=fixture();
+  f.bridgePage(pageId,[],true,false,true);
+  await f.open();
+  assert.match(f.get('figma-web-capture-image-note').textContent,/GIF（保留原始动图）/);
+  const base64='R0lGODlhAQABAIAAAAAAAP///yH/C05FVFNDQVBFMi4wAwEAAAAh+QQABQAAACwAAAAAAQABAAACAkQBACH5BAAFAAAALAAAAAABAAEAAAICTAEAOw==';
+  const asset={id:createHash('sha256').update(Buffer.from(base64,'base64')).digest('hex'),contentType:'image/gif',width:1,height:1,base64};
+  const picture={type:'RECTANGLE',name:'Animated illustration',x:10,y:40,width:160,height:100,imageId:asset.id,imageScaleMode:'FILL'};
+  const measured={...capture,images:[asset],nodes:[picture]};
+  const loading=f.submit();
+  assert.equal(f.measures[0].includeImages,true);
+  assert.equal(f.measures[0].includeGif,true);
+  f.measures[0].reply(measured);
+  await tick();
+  f.reads[0].reply(preview({...measured,totalLayers:2}));
+  await loading;
+  const full=f.get('figma-web-capture-viewport').children[0].children[0].children[0];
+  assert.equal(full.src,`data:image/gif;base64,${base64}`);
+  assert.equal(full.style.objectFit,'cover');
+
+  const form=f.get('figma-web-capture-region-form'),region={x:12,y:42,width:8,height:8};
+  f.get('figma-web-capture-region-mode').onclick();
+  for(const [field,value] of Object.entries(region))f.get('figma-web-capture-region-'+field).value=String(value);
+  form.oninput();
+  const pending=form.onsubmit({preventDefault(){}});
+  assert.deepEqual(f.regions[0].body,{previewId:'approved-preview',region});
+  f.regions[0].reply(regionPreview(region,{images:[asset],nodes:[{...picture,x:-2,y:-2}]}));
+  await pending;
+  const regionLayer=f.get('figma-web-capture-region-viewport').children[0].children[0];
+  assert.equal(regionLayer.style.left,'-2px');
+  assert.equal(regionLayer.children[0].src,full.src);
+  assert.equal(regionLayer.children[0].style.objectFit,'cover');
+  const writing=f.import();
+  assert.deepEqual(f.writes[0].body,{previewId:'region-approved'});
+  f.writes[0].reply({...receipt,nodes:[receipt.nodes[0],{id:'9:2',name:picture.name,type:'RECTANGLE',
+    imageId:asset.id,imageScaleMode:picture.imageScaleMode,imageHash:'figma-image-hash'}]});
+  await writing;
+  assert.match(f.get('figma-web-capture-feedback').textContent,/Figma 已确认.*1 个图片图层/);
+
+  const option=f.get('figma-web-capture-images');
+  option.checked=false;
+  option.oninput();
+  const disabled=f.submit();
+  assert.equal(f.measures[1].includeImages,undefined);
+  assert.equal(f.measures[1].includeGif,undefined);
+  f.measures[1].reply(capture);
+  await tick();
+  f.reads[1].reply(preview());
+  await disabled;
 });
 
 function captureIcon(){

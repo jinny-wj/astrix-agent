@@ -749,6 +749,44 @@ test('one layout stages image fills once per asset, keeps editable nodes, and on
   assert.deepEqual((await f.pull(paired)).data.commands,[]);
 });
 
+test('GIF layout advertises its capability and uses one original animated asset for editable fills',async()=>{
+  const p=plugin(FILE,{images:true}),legacy=plugin(FILE,{images:true,gif:false});
+  assert.equal(p.snapshot().supportsLayoutGif,true);
+  assert.equal(legacy.snapshot().supportsLayoutImages,true);
+  assert.equal(legacy.snapshot().supportsLayoutGif,undefined);
+  legacy.publish();
+  assert.equal(legacy.messages.at(-1).snapshot.supportsLayoutGif,undefined);
+  assert.equal(plugin(FILE).snapshot().supportsLayoutGif,false);
+
+  // Two 1×1 frames, each with its own color, and a looping extension.
+  const base64='R0lGODlhAQABAIAAAAAAAP///yH/C05FVFNDQVBFMi4wAwEAAAAh+QQABQAAACwAAAAAAQABAAACAkQBACH5BAAFAAAALAAAAAABAAEAAAICTAEAOw==';
+  const bytes=Buffer.from(base64,'base64');
+  const asset={id:createHash('sha256').update(bytes).digest('hex'),contentType:'image/gif',width:1,height:1,base64};
+  const execute=(id,image)=>p.execute({...imageLayout([image],[asset.id,asset.id]),id,fileKey:FILE,
+    sessionId:p.id,selectionRevision:p.snapshot().revision});
+  for(const [index,invalid] of [
+    {...asset,base64:pngAsset().base64},
+    {...asset,base64:bytes.subarray(0,-1).toString('base64')},
+    {...asset,width:2},
+  ].entries()){
+    const rejected=await execute(`invalid-gif-${index}`,invalid);
+    assert.equal(rejected.ok,false);
+    assert.match(rejected.message,/GIF 数据或尺寸无效/);
+  }
+  assert.equal(p.imageCreations.length,0);
+  assert.equal(p.documentWrites.createFrame,0);
+  const result=await execute('animated-gif',asset);
+  assert.equal(result.ok,true,result.message);
+  const [root,...pictures]=result.data.content.nodes;
+  assert.deepEqual(pictures.map(node=>node.imageScaleMode),['FILL','FIT']);
+  assert.ok(pictures.every(node=>node.type==='RECTANGLE'&&node.parentId===root.id&&node.imageId===asset.id&&
+    node.imageHash===p.imageCreations[0].hash));
+  assert.equal(p.imageCreations.length,1);
+  assert.deepEqual(p.imageCreations[0].bytes,bytes);
+  assert.deepEqual(Buffer.from(await p.figma.getImageByHash(pictures[0].imageHash).getBytesAsync()),bytes);
+  assert.equal(p.undos,1);
+});
+
 test('a native image fill mismatch removes the whole staging tree and leaves the existing page intact',async()=>{
   const p=plugin(FILE,{images:true}),asset=pngAsset();
   const createRectangle=p.figma.createRectangle;

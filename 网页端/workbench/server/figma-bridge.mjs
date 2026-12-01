@@ -644,6 +644,8 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(vectorBytes&&session.selection.supportsLayoutVectors!==true)
         throw fail('请在当前 Figma 稿件重新运行支持网页 SVG 的 Astrix Bridge',409);
       const {assets,imageBytes}=normalizeLayoutImages(input.imageAssets,command.nodes);
+      if(assets.some(asset=>asset.contentType==='image/gif')&&session.selection.supportsLayoutGif!==true)
+        throw fail('请在当前 Figma 稿件重新运行支持网页 GIF 的 Astrix Bridge',409);
       if(assets.length)command.imageAssets=assets;
       if(imageBytes||vectorBytes){
         layoutAssets={imageBytes,vectorBytes,previousIds:new Set(session.selection.nodes.map(node=>node.id))};
@@ -719,6 +721,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const key=sessionKey(pairing.fileKey,pairing.sessionId),previous=sessions.get(key);if(previous&&previous.pairingId!==pairing.id)throw fail('该插件会话已绑定其他项目',409);if(previous&&snapshot.revision<previous.selection.revision)throw fail('选区版本已过期',409);
     const selection=clone(snapshot);
     if(selection.supportsLayoutImages!==true)delete selection.supportsLayoutImages;
+    if(selection.supportsLayoutImages!==true||selection.supportsLayoutGif!==true)delete selection.supportsLayoutGif;
     if(selection.supportsLayoutVectors!==true)delete selection.supportsLayoutVectors;
     if(selection.supportsAuthorshipGeometry!==true)delete selection.supportsAuthorshipGeometry;
     if(selection.supportsAuthorshipActivity!==true)delete selection.supportsAuthorshipActivity;

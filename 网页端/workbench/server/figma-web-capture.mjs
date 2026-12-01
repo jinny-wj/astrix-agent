@@ -156,9 +156,10 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
       !['bridge', 'native-link'].includes(target.source)) throw fail('请先连接要导入的 Figma 页面', 409);
   }
 
-  async function verifyTarget(projectId, target, signal, { fresh = false, requireImages = false, requireVectors = false } = {}) {
+  async function verifyTarget(projectId, target, signal, { fresh = false, images = [], requireVectors = false } = {}) {
     checkTarget(projectId, target);
     signal?.throwIfAborted();
+    const requireImages = images.length > 0;
     if ((requireImages || requireVectors) && target.source !== 'bridge') throw fail('请在当前稿件运行新版 Astrix Bridge 保留网页图像', 409);
     if (target.source === 'bridge') {
       const captured = await workspaceService.capture(projectId, target);
@@ -169,6 +170,8 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
           throw fail('Figma 页面或选区已变更，请重新预览', 409);
         }
         if (requireImages && live.selection?.supportsLayoutImages !== true) throw fail('请在当前稿件重新运行新版 Astrix Bridge 保留网页图片', 409);
+        if (images.some(image => image.contentType === 'image/gif') && live.selection?.supportsLayoutGif !== true)
+          throw fail('请在当前稿件重新运行支持网页 GIF 的 Astrix Bridge', 409);
         if (requireVectors && live.selection?.supportsLayoutVectors !== true) throw fail('请在当前稿件重新运行新版 Astrix Bridge 导入 SVG 矢量', 409);
       }
       return { ...captured, source: 'bridge' };
@@ -207,7 +210,7 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
     checkTarget(projectId, target);
     const { flat, ...content } = captureLayout(capture);
     const verified = await verifyTarget(projectId, target, signal, {
-      requireImages: Boolean(content.images?.length), requireVectors: flat.some(node => node.vector),
+      images: content.images, requireVectors: flat.some(node => node.vector),
     });
     signal?.throwIfAborted();
     return savePreview({ projectId, target: verified, flat, content, submission: { state: 'ready' }, expiresAt: Date.now() + previewTTL });
@@ -233,7 +236,7 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
     const { bounds, nodes } = captureRegion(body?.region, original.preview);
     const { flat, ...content } = captureLayout({ ...original.preview, width: bounds.width, height: bounds.height, nodes }, { region: true });
     const target = await verifyTarget(projectId, original.target, signal, {
-      fresh: true, requireImages: Boolean(content.images?.length), requireVectors: flat.some(node => node.vector),
+      fresh: true, images: content.images, requireVectors: flat.some(node => node.vector),
     });
     signal?.throwIfAborted();
     checkUnsubmitted(requirePreview(projectId, id));
@@ -263,7 +266,7 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
       const imageAssets = entry.preview.images;
       const requireVectors = entry.flat.some(node => node.vector);
       const target = await verifyTarget(projectId, entry.target, signal, {
-        fresh: true, requireImages: Boolean(imageAssets?.length), requireVectors,
+        fresh: true, images: imageAssets, requireVectors,
       });
       const operationSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000);
       let nodes;

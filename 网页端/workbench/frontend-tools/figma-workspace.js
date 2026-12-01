@@ -1302,6 +1302,9 @@ function figmaPageContextKey(target){
 function webCaptureSupportsImages(target){
   return target?.source==='bridge'&&state.selection?.supportsLayoutImages===true;
 }
+function webCaptureSupportsGif(target){
+  return webCaptureSupportsImages(target)&&state.selection?.supportsLayoutGif===true;
+}
 function webCaptureSupportsVectors(target){
   return target?.source==='bridge'&&state.selection?.supportsLayoutVectors===true;
 }
@@ -1365,7 +1368,10 @@ function renderWebCaptureControls(){
   $('figma-web-capture-url').disabled=writing;
   $('figma-web-capture-width').disabled=writing;
   const media=[];
-  if(webCaptureSupportsImages(target))media.push('公开 PNG、JPEG、静态 WebP，含部分背景图');
+  if(webCaptureSupportsImages(target)){
+    const gif=webCaptureSupportsGif(target)?'、GIF（保留原始动图）':'';
+    media.push(`公开 PNG、JPEG、静态 WebP${gif}，含部分背景图`);
+  }
   if(webCaptureSupportsVectors(target))media.push('SVG 导入为可编辑矢量');
   $('figma-web-capture-images').disabled=writing||!media.length;
   $('figma-web-capture-image-note').textContent=media.join(' · ')||'需要在当前稿件运行新版 Astrix Bridge';
@@ -1478,7 +1484,7 @@ function buildWebCaptureStage(detail,viewport,zoom='fit'){
   const images=new Map();
   for(const asset of assets){
     if(typeof asset?.id!=='string'||!/^[0-9a-f]{64}$/.test(asset.id)||images.has(asset.id)||
-      !['image/png','image/jpeg'].includes(asset.contentType)||typeof asset.base64!=='string'||
+      !['image/png','image/jpeg','image/gif'].includes(asset.contentType)||typeof asset.base64!=='string'||
       !asset.base64.length||asset.base64.length>699052||asset.base64.length%4!==0||!/^[A-Za-z0-9+/]+={0,2}$/.test(asset.base64)){
       throw Error('网页预览的图片数据无效。');
     }
@@ -1699,6 +1705,7 @@ async function previewWebCapture(event){
   const read={id:crypto.randomUUID(),desktop,controller:new AbortController(),key:figmaPageContextKey(target),measuring:false};
   const includeMedia=$('figma-web-capture-images').checked===true;
   const includeImages=includeMedia&&webCaptureSupportsImages(target);
+  const includeGif=includeMedia&&webCaptureSupportsGif(target);
   const includeVectors=includeMedia&&webCaptureSupportsVectors(target);
   panel.read=read;
   const isCurrent=()=>currentWebCaptureRead(panel,read);
@@ -1710,7 +1717,8 @@ async function previewWebCapture(event){
       if(!isCurrent())return;
     }
     read.measuring=true;
-    const capture=await desktop.measure({id:read.id,url,width,...(includeImages&&{includeImages:true}),...(includeVectors&&{includeVectors:true})});
+    const capture=await desktop.measure({id:read.id,url,width,...(includeImages&&{includeImages:true}),
+      ...(includeGif&&{includeGif:true}),...(includeVectors&&{includeVectors:true})});
     read.measuring=false;
     if(!isCurrent())return;
     await persistTail;

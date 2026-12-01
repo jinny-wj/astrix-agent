@@ -1,6 +1,7 @@
 'use strict';
 
 const {createHash,randomUUID}=require('node:crypto');
+const {gifSize}=require('../../../网页端/workbench/server/web-capture-gif.cjs');
 const {staticWebpSize}=require('../../../网页端/workbench/server/web-capture-webp.cjs');
 
 const maxHTMLBytes=2*1024*1024;
@@ -51,7 +52,11 @@ function jpegSize(bytes){
   return null;
 }
 
-function normalizeImages(rows,page,includeVectors){
+const rasterSizeParsers=new Map([
+  ['image/png',staticPngSize],['image/jpeg',jpegSize],['image/webp',staticWebpSize],['image/gif',gifSize],
+]);
+
+function normalizeImages(rows,page,{includeVectors,includeGif}){
   if(!Array.isArray(rows)||rows.length>4)throw fail('最多捕获 4 张网页图片');
   const seen=new Set();
   let totalBytes=0,totalPixels=0;
@@ -72,7 +77,9 @@ function normalizeImages(rows,page,includeVectors){
       return {url:url.href,vectorSource:row.vectorSource};
     }
     const {id,contentType,width,height,base64}=row;
-    if(typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id)||!['image/png','image/jpeg','image/webp'].includes(contentType)||
+    if(contentType==='image/gif'&&!includeGif)throw fail('未启用 GIF 捕获');
+    const readSize=rasterSizeParsers.get(contentType);
+    if(typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id)||!readSize||
       ![width,height].every(size=>Number.isInteger(size)&&size>=1&&size<=4096)||
       typeof base64!=='string'||!base64||base64.length>Math.ceil(maxImageBytes/3)*4)
       throw fail('网页图片的格式、尺寸或数据无效');
@@ -81,10 +88,10 @@ function normalizeImages(rows,page,includeVectors){
     totalPixels+=width*height;
     if(bytes.length>maxImageBytes||totalBytes>maxImageBatchBytes||totalPixels>maxImagePixels)
       throw fail('网页图片超出可导入容量',413);
-    const size=contentType==='image/webp'?staticWebpSize(bytes):contentType==='image/png'?staticPngSize(bytes):jpegSize(bytes);
+    const size=readSize(bytes);
     if(bytes.toString('base64')!==base64||createHash('sha256').update(bytes).digest('hex')!==id||
       size?.width!==width||size.height!==height)
-      throw fail('网页图片校验失败或包含动画');
+      throw fail(contentType==='image/gif'?'网页 GIF 校验失败或超出动画限制':'网页图片校验失败或包含动画');
     return {url:url.href,id,contentType,width,height,dataURL:'data:'+contentType+';base64,'+base64};
   });
 }
@@ -115,9 +122,11 @@ function normalizeCaptureInput(input){
   });
   if(cssBytes>maxCSSBytes)throw fail('样式表合计超过 512 KB',413);
   if(input.includeVectors!==undefined&&typeof input.includeVectors!=='boolean')throw fail('矢量捕获选项无效');
+  if(input.includeGif!==undefined&&typeof input.includeGif!=='boolean')throw fail('GIF 捕获选项无效');
   const includeVectors=input.includeVectors===true;
-  const images=normalizeImages(input.images??[],page,includeVectors);
-  return {html:input.html,url:page.href,width:input.width,stylesheets:safeStylesheets,images,includeVectors,maxImageBytes};
+  const includeGif=input.includeGif===true;
+  const images=normalizeImages(input.images??[],page,{includeVectors,includeGif});
+  return {html:input.html,url:page.href,width:input.width,stylesheets:safeStylesheets,images,includeVectors,includeGif,maxImageBytes};
 }
 
 const vectorSizingPrefix='data:image/svg+xml;charset=utf-8,';
@@ -401,7 +410,8 @@ async function captureLayout(input){
     return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(xml);
   }
   const responsiveWarning='无法精确重建的响应式图片未纳入捕获';
-  const responsiveTypes=new Set(['image/png','image/jpeg','image/webp',...(input.includeVectors?['image/svg+xml']:[])]);
+  const responsiveTypes=new Set(['image/png','image/jpeg','image/webp',
+    ...(input.includeGif?['image/gif']:[]),...(input.includeVectors?['image/svg+xml']:[])]);
   let responsiveToken=0;
   function parseSrcset(value){
     if(value.length>8192)return null;
@@ -483,12 +493,13 @@ async function captureLayout(input){
       let valid=true;
       for(const original of config.sources){
         const media=original.getAttribute('media')||'',sizes=original.getAttribute('sizes')||'';
-        const type=(original.getAttribute('type')||'').trim();
+        const type=(original.getAttribute('type')||'').trim().toLowerCase();
         if(media.length>2048||type.length>128){valid=false;break;}
         // An inactive media query cannot affect this measurement or exhaust
         // the budget for the current visible viewport.
         if(media&&!window.matchMedia(media).matches)continue;
-        const sourceSet=rewrite(original.getAttribute('srcset'),sizes,!type||responsiveTypes.has(type.toLowerCase()));
+        if(type==='image/gif'&&!input.includeGif)continue;
+        const sourceSet=rewrite(original.getAttribute('srcset'),sizes,!type||responsiveTypes.has(type));
         if(sourceSet===null){valid=false;break;}
         const source=document.createElement('source');
         if(media)source.media=media;

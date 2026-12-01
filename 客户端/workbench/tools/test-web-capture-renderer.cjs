@@ -26,6 +26,40 @@ function fixtureImage(url,format){
   return {url,id:createHash('sha256').update(bytes).digest('hex'),contentType:'image/'+format,width,height,base64:bytes.toString('base64')};
 }
 
+async function testAnimatedGif(capture,page,address){
+  // A 6 by 4 GIF with different colors and delays in its two frames.
+  const bytes=Buffer.from('R0lGODlhBgAEAIEAAMMfFgAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQJCQABACwAAAAABgAEAAAIDAADABhIsKDBgwMDAgAh+QQJEwABACwAAAAABgAEAIEeeNwAAAAAAAAAAAAIDAADABhIsKDBgwMDAgA7','base64');
+  const asset=source=>({url:address+'/animation.gif',id:createHash('sha256').update(source).digest('hex'),
+    contentType:'image/gif',width:6,height:4,base64:source.toString('base64')});
+  const gif=asset(bytes),animatedPage={...page,width:600,html:`<style>
+    img{object-fit:contain} #gif-bg{width:150px;height:100px;background:url(/animation.gif) center/contain no-repeat}
+  </style><img alt="Animated foreground" width="60" height="40" src="/animation.gif">
+  <div id="gif-bg"></div>
+  <picture><source media="(min-width:500px)" type="image/gif" srcset="/animation.gif 2x">
+    <img alt="Animated responsive" src="/gif-fallback.png"></picture>`};
+  assert.deepEqual((await capture(animatedPage)).imageUrls,[gif.url,address+'/gif-fallback.png']);
+  await assert.rejects(capture({...animatedPage,images:[gif]}),/未启用 GIF/);
+  const measured=await capture({...animatedPage,includeGif:true,images:[gif]});
+  assert.deepEqual(measured.imageUrls,[gif.url]);
+  assert.deepEqual(flatten(measured.nodes).filter(node=>node.imageId).map(({name,imageId,width,height})=>[name,imageId,width,height]),[
+    ['Animated foreground',gif.id,60,40],
+    ['gif-bg 背景图片',gif.id,150,100],
+    ['Animated responsive',gif.id,3,2],
+  ]);
+  assert.equal(measured.convertedImages,undefined);
+
+  const graphicsControl=Buffer.from([0x21,0xf9,0x04]);
+  const first=bytes.indexOf(graphicsControl),second=bytes.lastIndexOf(graphicsControl);
+  assert.ok(first>=0&&second>first);
+  const frame=bytes.subarray(first,second);
+  const excessiveFrames=Buffer.concat([bytes.subarray(0,first),...Array(241).fill(frame),Buffer.from([0x3b])]);
+  for(const malformed of [bytes.subarray(0,-1),excessiveFrames]){
+    await assert.rejects(capture({...animatedPage,includeGif:true,images:[asset(malformed)]}),/校验失败/);
+  }
+  const excessiveBytes=Buffer.concat([bytes,Buffer.alloc(512*1024+1-bytes.length)]);
+  await assert.rejects(capture({...animatedPage,includeGif:true,images:[asset(excessiveBytes)]}),error=>error.status===413);
+}
+
 async function test(){
   const requests=[];
   const server=http.createServer((req,res)=>{requests.push(req.url);res.end('UNEXPECTED NETWORK');});
@@ -284,6 +318,7 @@ async function test(){
       html:'<svg width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>'.repeat(13)});
     assert.equal(flatten(vectorHeavy.nodes).filter(node=>node.vector).length,12);
     assert.ok(vectorHeavy.warnings.includes('最多捕获 12 个符合条件的可编辑 SVG'));
+    await testAnimatedGif(capture,page,address);
     assert.deepEqual(requests,[]);
 
     const controller=new AbortController();

@@ -280,9 +280,10 @@ function installBridge() {
     }
     const senderURL=new URL(event.senderFrame.url);
     if(method!=='measure'||!canShowSurface(event)||!['/aicode-v2','/figma-workspace.html'].includes(senderURL.pathname))throw new Error('请从设计工作区打开网页捕获。');
-    const {url,width,includeImages=false,includeVectors=false}=input;
+    const {url,width,includeImages=false,includeVectors=false,includeGif=false}=input;
     if(typeof url!=='string'||url.length>2048||!Number.isInteger(width)||width<320||width>1920)throw new Error('请填写有效的公开网页链接和预览宽度。');
-    if(typeof includeImages!=='boolean'||typeof includeVectors!=='boolean')throw new Error('网页图片选项无效。');
+    if(typeof includeImages!=='boolean'||typeof includeVectors!=='boolean'||typeof includeGif!=='boolean'||
+       includeGif&&!includeImages)throw new Error('网页图片选项无效。');
     requireLocalService();
     if(webCaptureRequest)throw new Error('另一次网页预览仍在读取，请稍候。');
     let release;
@@ -291,20 +292,22 @@ function installBridge() {
     webCaptureRequest=request;
     try{
       const document=await fetchWebCapturePart('document',{url},signal);
-      const captured=await renderWebCapture({...document,width,includeVectors},{signal});
+      const captured=await renderWebCapture({...document,width,includeVectors,includeGif},{signal});
       const stylesheetUrls=captured.stylesheetUrls||[];
       const css=stylesheetUrls.length
         ? await fetchWebCapturePart('stylesheets',{url:document.url,urls:stylesheetUrls},signal)
         : {stylesheets:[],skipped:0};
-      const styledDocument={...document,stylesheets:css.stylesheets,width,includeVectors};
+      const styledDocument={...document,stylesheets:css.stylesheets,width,includeVectors,includeGif};
       // External styles can hide earlier image candidates or reveal new ones.
       const styled=css.stylesheets.length?await renderWebCapture(styledDocument,{signal}):captured;
       signal.throwIfAborted();
       const imageUrls=includeImages||includeVectors?styled.imageUrls||[]:[];
       const pictures=imageUrls.length
-        ? await fetchWebCapturePart('images',{url:document.url,urls:imageUrls,...(includeVectors&&{includeVectors:true})},signal)
+        ? await fetchWebCapturePart('images',{url:document.url,urls:imageUrls,
+          ...(includeVectors&&{includeVectors:true}),...(includeGif&&{includeGif:true})},signal)
         : {images:[],skipped:0};
-      const allowedPictures=pictures.images.filter(image=>image.vectorSource!==undefined?includeVectors:includeImages);
+      const allowedPictures=pictures.images.filter(image=>image.vectorSource!==undefined
+        ? includeVectors : includeImages&&(image.contentType!=='image/gif'||includeGif));
       const measured=allowedPictures.length?await renderWebCapture({...styledDocument,images:allowedPictures},{signal}):styled;
       signal.throwIfAborted();
       const {stylesheetUrls:_styles,imageUrls:_images,convertedImages=[],warnings=[],...result}=measured;

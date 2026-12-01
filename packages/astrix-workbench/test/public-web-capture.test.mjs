@@ -6,6 +6,7 @@ import test from 'node:test';
 import * as zlib from 'node:zlib';
 import {createPublicWebCapture} from '../../../网页端/workbench/server/public-web-capture.mjs';
 import {normalizeCaptureImageAsset} from '../../../网页端/workbench/server/web-capture-images.mjs';
+import {gifSize} from '../../../网页端/workbench/server/web-capture-gif.cjs';
 import {staticWebpSize} from '../../../网页端/workbench/server/web-capture-webp.cjs';
 
 const {brotliCompressSync,deflateSync,gzipSync}=zlib;
@@ -16,6 +17,8 @@ const PRIVATE_IPV4={address:'10.24.30.40',family:4};
 const PAGE_URL='https://capture.example.org/base/index.html';
 const markup='<main>测试设计</main>';
 const PNG=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC','base64');
+const GIF=Buffer.from('R0lGODlhAQABAIAAAAUEBAAAACwAAAAAAQABAAACAkQBADs=','base64');
+const ANIMATED_GIF=Buffer.from('R0lGODlhBgAEAIEAAMMfFgAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQJCQABACwAAAAABgAEAAAIDAADABhIsKDBgwMDAgAh+QQJEwABACwAAAAABgAEAIEeeNwAAAAAAAAAAAAIDAADABhIsKDBgwMDAgA7','base64');
 const WEBP=Buffer.from('UklGRjgAAABXRUJQVlA4ICwAAABwAQCdASoHAAUAAUAmJaACdAFAAAD+72SRV6vMq//DlP/8OU//w5T/hfwAAA==','base64');
 const TRANSPARENT_WEBP=Buffer.from('UklGRlgAAABXRUJQVlA4WAoAAAAQAAAABwAABQAAQUxQSA8AAAABB1DAiAgABOF/20RE/0MAVlA4ICIAAABwAQCdASoIAAYAAUAmJZQCdAFAAAD+/DeG0iEGIwzrAAAA','base64');
 const LOSSLESS_WEBP=Buffer.from('UklGRlQAAABXRUJQVlA4TEgAAAAvP8AIAA/wkuEvULwIbv4DDwwi2WpzdBlIBWmRhIAO6YmAiP5PAP+bWmvNQ14C1KVB2xVxTx1te+65uKeO2BPUHchLgLR4/hM=','base64');
@@ -299,6 +302,73 @@ test('public WebP capture verifies static bytes and leaves Figma raster input un
   assert.throws(()=>normalizeCaptureImageAsset(expected),error=>error.status===415);
   assert.deepEqual(await f.fetchCaptureImages(PAGE_URL,[expected.url],{includeVectors:true}),{images:[expected],skipped:0});
   assert.ok(f.requests.every(request=>request.headers.Host==='cdn.example.net'&&request.hostname===PUBLIC_IPV4.address));
+});
+
+test('GIF verifies both versions, animation, palettes and bounded LZW frame geometry',()=>{
+  const change=(bytes,edit)=>{
+    const copy=Buffer.from(bytes);
+    edit(copy);
+    return copy;
+  };
+  const frame=GIF.subarray(19,-1),trailer=GIF.subarray(-1);
+  const legacy=change(GIF,bytes=>bytes.write('GIF87a'));
+  const padded=Buffer.concat([GIF.subarray(0,29),Buffer.from([7,4,128,0,129,0,0,0x3b])]);
+  const paddedPartialByte=Buffer.concat([GIF.subarray(0,30),Buffer.from([3,0x44,1,0,0,0x3b])]);
+  const frameArray=count=>Buffer.concat([GIF.subarray(0,19),...Array(count).fill(frame),trailer]);
+  assert.deepEqual(gifSize(legacy),{width:1,height:1});
+  assert.deepEqual(gifSize(ANIMATED_GIF),{width:6,height:4});
+  assert.deepEqual(gifSize(padded),{width:1,height:1});
+  assert.deepEqual(gifSize(paddedPartialByte),{width:1,height:1});
+  assert.deepEqual(gifSize(frameArray(240)),{width:1,height:1});
+  const invalid=[
+    GIF.subarray(0,-1),
+    Buffer.concat([GIF,Buffer.of(0)]),
+    Buffer.concat([GIF.subarray(0,-1),GIF]),
+    Buffer.concat([GIF.subarray(0,19),trailer]),
+    Buffer.concat([GIF.subarray(0,19),GIF.subarray(19),Buffer.alloc(512*1024)]),
+    change(GIF,bytes=>bytes.writeUInt16LE(4097,6)),
+    change(GIF,bytes=>bytes[10]=0), // Missing global and local palettes.
+    change(GIF,bytes=>bytes.writeUInt16LE(1,20)), // Frame outside the canvas.
+    change(GIF,bytes=>{bytes.writeUInt16LE(2,6);bytes.writeUInt16LE(2,24);}), // LZW underfills the declared width.
+    change(GIF,bytes=>bytes[31]=0x54), // Palette index 2 is absent.
+    change(GIF,bytes=>bytes[32]=0), // Missing LZW stop code.
+    change(GIF,bytes=>bytes[30]=255), // Truncated sub-block.
+    change(padded,bytes=>bytes[34]=0xfc), // Non-padding bytes after the stop code.
+    change(ANIMATED_GIF,bytes=>bytes[27]=10), // Truncated application header.
+    change(ANIMATED_GIF,bytes=>bytes[51]=1), // Missing graphics control terminator.
+    change(ANIMATED_GIF,bytes=>bytes[50]=4), // Out-of-range transparent index.
+    change(frameArray(2),bytes=>{bytes.writeUInt16LE(4096,6);bytes.writeUInt16LE(4096,8);}),
+    frameArray(241),
+  ];
+  for(const [index,bytes] of invalid.entries())assert.equal(gifSize(bytes),null,`invalid GIF ${index}`);
+});
+
+test('public GIF capture is opt-in and preserves the original animated file for Figma',async()=>{
+  const gif=value=>response(value,{'content-type':'image/gif'});
+  const f=fixture({routes:{
+    'capture.example.org/base/motion.gif':()=>gif(ANIMATED_GIF),
+    'cdn.example.net/bad.gif':()=>gif(PNG),
+    'cdn.example.net/private.gif':()=>redirect('https://127.0.0.1/motion.gif'),
+    'cdn.example.net/icon.svg':()=>response('<svg/>',{'content-type':'image/svg+xml'}),
+  }});
+  const result={url:'https://capture.example.org/base/motion.gif',id:sha256(ANIMATED_GIF),contentType:'image/gif',
+    width:6,height:4,base64:ANIMATED_GIF.toString('base64')};
+  for(const options of [{},{includeVectors:true}]){
+    assert.deepEqual(await f.fetchCaptureImages(PAGE_URL,['motion.gif'],options),{images:[],skipped:1});
+    assert.doesNotMatch(f.requests.at(-1).headers.Accept,/image\/gif/);
+  }
+  await assert.rejects(f.fetchCaptureImages(PAGE_URL,['motion.gif'],{includeGif:'true'}),{status:400});
+  const urls=['motion.gif','https://cdn.example.net/bad.gif','https://cdn.example.net/private.gif'];
+  assert.deepEqual(await f.fetchCaptureImages(PAGE_URL,urls,{includeGif:true}),{images:[result],skipped:2});
+  assert.equal(f.requests.at(-1).headers.Accept,'image/png, image/jpeg, image/webp, image/gif');
+  const vectorUrl='https://cdn.example.net/icon.svg';
+  assert.deepEqual(await f.fetchCaptureImages(PAGE_URL,['motion.gif',vectorUrl],{includeGif:true,includeVectors:true}),{
+    images:[result,{url:vectorUrl,vectorSource:'<svg/>'}],skipped:0,
+  });
+  assert.equal(f.requests.at(-1).headers.Accept,'image/png, image/jpeg, image/webp, image/gif, image/svg+xml');
+  const {url:_url,...normalized}=result;
+  assert.deepEqual(normalizeCaptureImageAsset(result),normalized);
+  assert.throws(()=>normalizeCaptureImageAsset({...result,width:7}),{status:400});
 });
 
 test('CDN images reject insecure, local and private destinations including redirect hops',async()=>{

@@ -337,6 +337,7 @@ function selectionSnapshot({documentChanged = false} = {}) {
     selectionTruncated: selected.length>100,
     supportsLayoutClipping: true,
     supportsLayoutImages: layoutImagesAvailable(),
+    supportsLayoutGif: layoutImagesAvailable(),
     supportsLayoutVectors: layoutVectorsAvailable(),
     supportsAuthorshipGeometry: typeof figma.getNodeByIdAsync === 'function',
     supportsAuthorshipViewport: typeof figma.ui.getPosition === 'function',
@@ -1585,6 +1586,16 @@ function layoutImagesAvailable() {
   return typeof figma.createImage === 'function' && typeof figma.base64Decode === 'function'
 }
 
+function validateLayoutGif(asset, bytes) {
+  const signature = String.fromCharCode(...bytes.subarray(0, 6))
+  const width = bytes[6] | (bytes[7] << 8)
+  const height = bytes[8] | (bytes[9] << 8)
+  if (bytes.length < 14 || !['GIF87a', 'GIF89a'].includes(signature) || bytes[bytes.length - 1] !== 0x3b ||
+      width !== asset.width || height !== asset.height || width > 4096 || height > 4096) {
+    throw new Error('布局 GIF 数据或尺寸无效')
+  }
+}
+
 function validateLayoutImages(nodes, assets = []) {
   const required = new Set(nodes.filter(node => node.imageId).map(node => node.imageId))
   if (!Array.isArray(assets) || assets.length > LAYOUT_IMAGE_COUNT || assets.length !== required.size) {
@@ -1594,7 +1605,7 @@ function validateLayoutImages(nodes, assets = []) {
   let totalBytes = 0
   let totalPixels = 0
   for (const asset of assets) {
-    if (!asset || !required.delete(asset.id) || !['image/png', 'image/jpeg'].includes(asset.contentType) ||
+    if (!asset || !required.delete(asset.id) || !['image/png', 'image/jpeg', 'image/gif'].includes(asset.contentType) ||
         !Number.isSafeInteger(asset.width) || asset.width < 1 || !Number.isSafeInteger(asset.height) || asset.height < 1 ||
         typeof asset.base64 !== 'string' || !asset.base64 || asset.base64.length % 4 !== 0 ||
         asset.base64.length > 4 * Math.ceil(LAYOUT_IMAGE_BYTES / 3)) {
@@ -1609,7 +1620,11 @@ function validateLayoutImages(nodes, assets = []) {
       throw new Error('布局图片超过体积或像素限制')
     }
   }
-  return assets
+  return assets.map(asset => {
+    const bytes = figma.base64Decode(asset.base64)
+    if (asset.contentType === 'image/gif') validateLayoutGif(asset, bytes)
+    return {id: asset.id, bytes}
+  })
 }
 
 async function loadLayoutFont(weight) {
@@ -1778,7 +1793,7 @@ async function applyCreateLayout(command) {
     staging.visible = false
     const imageHashes = new Map()
     for (const asset of imageAssets) {
-      const image = figma.createImage(figma.base64Decode(asset.base64))
+      const image = figma.createImage(asset.bytes)
       if (typeof image?.hash !== 'string' || !image.hash.trim()) throw new Error('Figma 未创建有效的图片资产')
       imageHashes.set(asset.id, image.hash)
     }

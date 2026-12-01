@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {pngDimensions} from './figma-png.mjs';
+import {gifSize} from './web-capture-gif.cjs';
 
 export const maxCaptureImageCount=4;
 export const maxCaptureImageBytes=512*1024;
@@ -71,8 +72,9 @@ function jpegDimensions(bytes) {
 export function captureImageAssetFromBytes(bytes,contentType) {
   if(!Buffer.isBuffer(bytes))throw fail('网页图片缺少有效字节。');
   if(bytes.length>maxCaptureImageBytes)throw fail('单张网页图片超过 512 KiB。',413);
-  const dimensions=contentType==='image/png'?staticPngDimensions(bytes):contentType==='image/jpeg'?jpegDimensions(bytes):null;
-  if(!dimensions)throw fail('网页图片需要有效的静态 PNG 或 JPEG。',415);
+  const dimensions=contentType==='image/png'?staticPngDimensions(bytes):contentType==='image/jpeg'?jpegDimensions(bytes):
+    contentType==='image/gif'?gifSize(bytes):null;
+  if(!dimensions)throw fail('网页图片需要有效的 PNG、JPEG 或 GIF。',415);
   const {width,height}=dimensions;
   if(width>maxEdge||height>maxEdge||width*height>maxCaptureImagePixels)throw fail('网页图片尺寸超过 4096 像素或像素预算。',413);
   return {id:createHash('sha256').update(bytes).digest('hex'),contentType,width,height,base64:bytes.toString('base64')};

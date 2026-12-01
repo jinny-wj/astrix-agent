@@ -223,7 +223,9 @@ async function handle(req,res) {
         let result;
         if(captureRoute==='document')result=await fetchCaptureDocument(body?.url,{signal:controller.signal});
         else if(captureRoute==='stylesheets')result=await fetchCaptureStylesheets(body?.url,body?.urls,{signal:controller.signal});
-        else if(captureRoute==='images')result=await fetchCaptureImages(body?.url,body?.urls,{signal:controller.signal,includeVectors:body?.includeVectors});
+        else if(captureRoute==='images')result=await fetchCaptureImages(body?.url,body?.urls,{
+          signal:controller.signal,includeVectors:body?.includeVectors,includeGif:body?.includeGif,
+        });
         else{
           const projectId=url.searchParams.get('projectId');
           if(url.searchParams.size!==1||!projectId)return json(res,{error:'请先选择要导入的项目'},400);

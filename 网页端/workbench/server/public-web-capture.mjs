@@ -23,9 +23,11 @@ const RESERVED_SUFFIXES=new Set(['localhost','local','internal','lan','corp','ho
 const LEGACY_PRIVATE_HOST_PREFIX=/^(?:10\.|127\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[0-1])\.)/;
 const rasterContentTypes=['image/png','image/jpeg','image/webp'];
 const contentTypes={html:['text/html','application/xhtml+xml'],css:['text/css'],image:rasterContentTypes,
-  vectorImage:[...rasterContentTypes,'image/svg+xml']};
+  vectorImage:[...rasterContentTypes,'image/svg+xml'],gifImage:[...rasterContentTypes,'image/gif'],
+  vectorGifImage:[...rasterContentTypes,'image/gif','image/svg+xml']};
 const mimeErrors={html:'该链接未返回 HTML 网页。',css:'该链接未返回 CSS 样式表。',image:'该链接未返回 PNG、JPEG 或 WebP 图片。',
-  vectorImage:'该链接未返回 PNG、JPEG、WebP 或 SVG 图像。'};
+  vectorImage:'该链接未返回 PNG、JPEG、WebP 或 SVG 图像。',gifImage:'该链接未返回 PNG、JPEG、WebP 或 GIF 图像。',
+  vectorGifImage:'该链接未返回 PNG、JPEG、WebP、GIF 或 SVG 图像。'};
 
 const restricted=new BlockList();
 for(const [address,prefix] of [
@@ -134,7 +136,7 @@ async function readBody(response,kind,maxBytes,signal,budget) {
   const readers=decode?[limitBytes(maxBytes),decode(),limitBytes(maxBytes,budget)]:[limitBytes(maxBytes,budget)];
   await pipeline(response,...readers,sink,{signal});
   const body=Buffer.concat(chunks);
-  if(kind==='image'||kind==='vectorImage')return {bytes:body,contentType:mime};
+  if(kind!=='html'&&kind!=='css')return {bytes:body,contentType:mime};
   const charset=type.match(/;\s*charset\s*=\s*["']?([a-z\d._:-]+)/i)?.[1];
   let decoder;
   try{decoder=new TextDecoder(charset);}catch{decoder=new TextDecoder();}
@@ -196,11 +198,13 @@ export function createPublicWebCapture({lookup=dnsLookup,request=optionsRequest,
       signal?.throwIfAborted();
       return {stylesheets,skipped:urls.length-stylesheets.length};
     },
-    async fetchCaptureImages(pageUrl,urls,{signal,includeVectors=false}={}){
+    async fetchCaptureImages(pageUrl,urls,{signal,includeVectors=false,includeGif=false}={}){
       signal?.throwIfAborted();
       const page=parseURL(pageUrl);
       if(!Array.isArray(urls))throw captureError(400,'图片链接格式无效。');
       if(typeof includeVectors!=='boolean')throw captureError(400,'网页矢量选项无效。');
+      if(typeof includeGif!=='boolean')throw captureError(400,'网页 GIF 选项无效。');
+      const kind=includeVectors?(includeGif?'vectorGifImage':'vectorImage'):(includeGif?'gifImage':'image');
       const deadline=AbortSignal.timeout(timeoutMs),scope=signal?AbortSignal.any([signal,deadline]):deadline;
       const images=[],seen=new Set(),budget={remaining:maxCaptureImageTotalBytes};
       let pixels=0;
@@ -212,7 +216,7 @@ export function createPublicWebCapture({lookup=dnsLookup,request=optionsRequest,
           seen.add(url.href);
           // A public CDN can serve an image declared by the page. Each hop
           // still uses the anonymous, DNS-checked numeric connection.
-          const {bytes,contentType}=await download(url,{kind:includeVectors?'vectorImage':'image',maxBytes:maxCaptureImageBytes,signal:scope,budget});
+          const {bytes,contentType}=await download(url,{kind,maxBytes:maxCaptureImageBytes,signal:scope,budget});
           if(contentType==='image/svg+xml'){
             const vectorSource=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
             if(!vectorSource.trim()||/<!(?:DOCTYPE|ENTITY)\b/i.test(vectorSource)||vectorSource.includes('\0'))continue;
