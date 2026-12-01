@@ -25,7 +25,7 @@ export function extractPrompt(body) {
   return typeof content==='string'?content:JSON.stringify(content);
 }
 
-export function createChatService({getModelConfig,files,getWorkspace,dataDir,getFigmaIntegration,readChatImage}) {
+export function createChatService({getModelConfig,files,getWorkspace,dataDir,getFigmaIntegration,readChatImage,recordFigmaAuthorship}) {
   const active=new Map(),figmaApprovals=new Map();
   function waitForFigmaApproval({sessionId,projectId,change,signal,send}){
     signal.throwIfAborted();
@@ -268,7 +268,7 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
         text=await respond(resolvedTaskPrompt(record.task,record.projectId),history,tool=>send({type:'CUSTOM',name:'local-tool',value:tool}),controller.signal,{
           sessionId,workspace,projectId:record.projectId,figmaContext:record.task.context.figmaContext,figmaReadPreview,
           figmaImageIds:record.task.context.figmaImageIds,confirmFigmaWrite,onText,
-          onFigmaWrite:value=>{
+          onFigmaWrite:(value,authorship)=>{
             if(!capturedFigma?.fileKey||value.fileKey!==capturedFigma.fileKey||
                String(value.projectId)!==String(record.projectId))return;
             if(value.status==='partial'||value.status==='unconfirmed')figmaBatchReport=value.message;
@@ -296,6 +296,14 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
               if(request)request.events=events;
               conversations.write(record);
               persistAssistant(summary,[...events,{type:'RUN_FINISHED',threadId:sessionId,runId}]);
+            }
+            if(recordFigmaAuthorship&&value.status!=='unconfirmed'&&Array.isArray(value.nodes)&&Array.isArray(authorship?.nodeIds)){
+              const confirmed=new Set(authorship.nodeIds);
+              try{
+                recordFigmaAuthorship({...resultValue(value.nodes.filter(node=>confirmed.has(node?.id))),operation:authorship.operation});
+              }catch(error){
+                console.warn('Could not persist confirmed Figma authorship:',error.code||error.name);
+              }
             }
             if(value.status!=='unconfirmed'&&value.nodeId)send({type:'CUSTOM',name:'local-figma-written',value:{
               projectId:value.projectId,fileKey:value.fileKey,nodeId:value.nodeId,

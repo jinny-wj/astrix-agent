@@ -74,10 +74,10 @@ test('a repeated native selection notification does not discard a confirmed crea
 });
 
 test('creation locators come from the Bridge receipt and navigation selects the exact generated layer',async t=>{
-  const f=await fixture(t,{initialSelection:'page'}),writes=[];
+  const f=await fixture(t,{initialSelection:'page'}),writes=[],authorship=[];
   const scope=await createFigmaAgentScope({
     bridge:f.bridge,workspaceService:f.workspaceService,projectId:1,context:f.context,allowWrite:true,
-    onWrite:receipt=>writes.push(receipt),
+    onWrite:(receipt,record)=>{writes.push(receipt);authorship.push(record);},
   });
   const result=await scope.call('figma_create_layout',{nodes:[
     {type:'FRAME',name:'新画框',width:160,height:120},
@@ -85,6 +85,7 @@ test('creation locators come from the Bridge receipt and navigation selects the 
   ]});
   const nodes=result.data.content.nodes.map(({id,name})=>({id,name}));
   assert.deepEqual(writes,[{projectId:1,fileKey:f.context.fileKey,nodes}]);
+  assert.deepEqual(authorship,[{operation:'create',nodeIds:nodes.map(({id})=>id)}]);
   assert.notEqual(nodes[1].id,'1:1');
 
   const locating=await f.bridge.execute({...f.context,type:'select-node',nodeId:nodes[1].id});

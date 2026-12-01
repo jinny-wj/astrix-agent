@@ -194,5 +194,5 @@ export async function writeFigmaImage({mcp,fileKey,node,asset,beforeCall,signal,
   if(verification?.applied!==true||verification.id!==id||verification.imageHash!==receipt.imageHash){
     throw fail('Figma 已返回图片回执，但无法核对目标图层及填充设置，请先核对原稿。',502);
   }
-  return verification;
+  return {...verification,changed:!selected||oldPaint?.imageHash!==verification.imageHash};
 }

@@ -249,11 +249,11 @@ function sceneValueMatches(actual,expected){
   return actual===expected;
 }
 
-async function readAppliedSceneProperties(node,properties){
+async function readAppliedSceneProperties(node,properties,differences){
   const current=await figma.getNodeByIdAsync(node.id);
   if(!current||current.type!==node.type)return {id:node.id,problem:'target'};
   const applied=Object.keys(properties).filter(key=>sceneValueMatches(current[key],properties[key]));
-  return {id:current.id,type:current.type,name:current.name,applied,
+  return {id:current.id,type:current.type,name:current.name,applied,changed:applied.filter(key=>differences.includes(key)),
     ...(('width' in properties||'height' in properties)&&{width:current.width,height:current.height})};
 }
 
@@ -263,9 +263,10 @@ async function editScene(input){
   const {target:node,page}=bound;
   const prepared=await prepareSceneProperties(node,page,input);
   if(prepared.problem)return prepared;
+  const differences=Object.keys(prepared.properties).filter(key=>!sceneValueMatches(node[key],prepared.properties[key]));
   $fig.get(node.id).set(prepared.properties);
   await $fig.done();
-  return readAppliedSceneProperties(node,prepared.properties);
+  return readAppliedSceneProperties(node,prepared.properties,differences);
 }
 
 async function editSubtree(input){
@@ -296,11 +297,15 @@ async function editSubtree(input){
       if(parent.locked)return {problem:'locked',nodeId:node.id};
     }
   }
-  for(const {node,properties} of pending)$fig.get(node.id).set(properties);
+  for(const item of pending){
+    const {node,properties}=item;
+    item.differences=Object.keys(properties).filter(key=>!sceneValueMatches(node[key],properties[key]));
+    $fig.get(node.id).set(properties);
+  }
   await $fig.done();
   const results=[];
-  for(const {node,properties} of pending){
-    results.push(stillInScope(node)?await readAppliedSceneProperties(node,properties):{problem:'moved',id:node.id});
+  for(const {node,properties,differences} of pending){
+    results.push(stillInScope(node)?await readAppliedSceneProperties(node,properties,differences):{problem:'moved',id:node.id});
   }
   return {rootId:root.id,results};
 }
@@ -337,6 +342,10 @@ function validateSceneEdit(args,target,definitions){
   return {
     input,
     summary:keys.map(key=>definitions[key][0]+'改为 '+String(changes[key]).slice(0,120)),
+    didChange(receipt){
+      const confirmed=confirmedFields(receipt);
+      return Array.isArray(receipt?.changed)&&receipt.changed.some(key=>confirmed.has(key));
+    },
     describeProgress(receipt){
       const confirmed=confirmedFields(receipt);
       const confirmedProperties=[],unconfirmedProperties=[];
@@ -376,6 +385,10 @@ export function prepareFigmaSubtreeEdit(args,root,children){
   return {
     targets:plans.map(({node,plan})=>({name:node.name,changes:plan.summary})),
     code:sceneProgram+'\n'+editSubtree.toString()+'\nreturn await editSubtree('+JSON.stringify(input)+');',
+    changedNodeIds(receipt){
+      const rows=new Map(receipt.results.map(row=>[row.id,row]));
+      return plans.filter(({node,plan})=>plan.didChange(rows.get(node.id))).map(({node})=>node.id);
+    },
     verify(receipt){
       if(Object.hasOwn(problems,receipt?.problem)){
         const node=children.get(receipt.nodeId);

@@ -110,21 +110,24 @@ if (resizing) {
     throw Error('按比例计算出的尺寸超出支持范围');
   }
 }
-$fig.get(node.id).set(properties);
-await $fig.done();
-const current = await figma.getNodeByIdAsync(input.id);
-if (!current || current.type !== input.type) throw Error('Figma 未返回目标图层');
-const applied = Object.entries(properties).every(([property, value]) => {
-  const actual = current[property];
+const matches = (target, [property, value]) => {
+  const actual = target[property];
   if (property === 'fills') {
-    return actual.length === 1 && actual[0].type === 'SOLID' &&
+    return Array.isArray(actual) && actual.length === 1 && actual[0].type === 'SOLID' &&
       (actual[0].opacity ?? 1) === (value[0].opacity ?? 1) &&
       ['r','g','b'].every(channel => Math.abs(actual[0].color[channel] - value[0].color[channel]) < 0.00001);
   }
   const tolerance = property === 'width' || property === 'height' ? Math.max(0.001, Math.abs(value) * 0.000001) : 0.00001;
   return typeof value === 'number' ? Math.abs(actual - value) < tolerance : actual === value;
-});
-return {id:current.id,type:current.type,name:current.name,applied,
+};
+const fields = Object.entries(properties);
+const changed = fields.some(field => !matches(node, field));
+$fig.get(node.id).set(properties);
+await $fig.done();
+const current = await figma.getNodeByIdAsync(input.id);
+if (!current || current.type !== input.type) throw Error('Figma 未返回目标图层');
+const applied = fields.every(field => matches(current, field));
+return {id:current.id,type:current.type,name:current.name,applied,changed,
   width:current.width,height:current.height,
   characters:current.type==='TEXT'?current.characters.slice(0,4000):undefined};
 `;
@@ -329,16 +332,21 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
               if(current?.fileKey===captured.fileKey&&current.id===captured.pageId)refreshNodeId=current.id;
             }catch{} // A later workspace lookup cannot invalidate the write receipt.
           }
-          let nodes;
+          let nodes,authorship;
           if(batch){
             nodes=[...data.updates,...(data.unconfirmed||[]).filter(row=>row.confirmedProperties.length>0)]
               .map(({nodeId:id,name})=>({id,name}));
-          }else if(name===createLayoutTool.function.name)nodes=data.nodes;
-          else if(name===editLayerTool.function.name||name===manageLayerTool.function.name){
+            authorship={operation:'edit',nodeIds:plan.changedNodeIds(receipt)};
+          }else if(name===createLayoutTool.function.name){
+            nodes=data.nodes;
+            authorship={operation:'create',nodeIds:nodes.map(({id})=>id)};
+          }else if(name===editLayerTool.function.name||name===manageLayerTool.function.name){
             nodes=data.newNodeId?[{id:data.newNodeId,name:data.newName}]:[{id:data.nodeId,name:data.name}];
+            const changed=name===editLayerTool.function.name?plan.didChange(receipt):!data.alreadyApplied;
+            if(changed)authorship={operation:data.newNodeId?'create':'edit',nodeIds:nodes.map(({id})=>id)};
           }
           onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:refreshNodeId,...(status&&{status,message}),
-            ...(nodes?.length&&{nodes})});
+            ...(nodes?.length&&{nodes})},authorship);
           return result;
         }
         if(svg){
@@ -347,7 +355,8 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
           const result={acknowledged:true,fileKey:captured.fileKey,data:{nodeId:receipt.id,name:receipt.name,
             type:receipt.type,width:receipt.width,height:receipt.height,vectorCount:receipt.vectorCount}};
           attemptedImages.set(asset.id,result);
-          onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:node.id,nodes:[{id:receipt.id,name:receipt.name}]});
+          onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:node.id,nodes:[{id:receipt.id,name:receipt.name}]},
+            {operation:'create',nodeIds:[receipt.id]});
           return result;
         }
         if(image){
@@ -356,7 +365,8 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
           const result={acknowledged:true,fileKey:captured.fileKey,data:{nodeId:receipt.id,name:receipt.name,
             imageHash:receipt.imageHash,width:receipt.width,height:receipt.height}};
           attemptedImages.set(asset.id,result);
-          onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:node.id,nodes:[{id:receipt.id,name:receipt.name}]});
+          onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:node.id,nodes:[{id:receipt.id,name:receipt.name}]},
+            receipt.changed===true?{operation:node.type==='PAGE'?'create':'edit',nodeIds:[receipt.id]}:undefined);
           return result;
         }
         const receipt=await mcp.use({fileKey:captured.fileKey,code:changeScript(node,change),
@@ -369,7 +379,8 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
             ...(typeof receipt.characters==='string'&&{characters:receipt.characters.slice(0,4000)}),
           }]}});
         }
-        onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:node.id,nodes:[{id:node.id,name:receipt.name||node.name}]});
+        onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:node.id,nodes:[{id:node.id,name:receipt.name||node.name}]},
+          receipt.changed===true?{operation:'edit',nodeIds:[node.id]}:undefined);
         return {acknowledged:true,fileKey:captured.fileKey,data:{nodeId:node.id,changes:change,
           ...((change.width!==undefined||change.height!==undefined)&&{width:receipt.width,height:receipt.height})}};
       }finally{

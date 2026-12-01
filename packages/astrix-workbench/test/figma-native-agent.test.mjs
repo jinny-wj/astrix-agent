@@ -153,16 +153,20 @@ test('native page layout checks an explicit confirmation, the live target and th
     writes++;
     return {rootParentId:'1:2',nodes:[{id:'4:1',parentId:'1:2',type:'FRAME',name:'Native card'}]};
   };
-  const approvals=[],resultLinks=[];
+  const approvals=[],resultLinks=[],authorship=[];
   const scope=await f.agent.createScope({projectId:1,context,allowWrite:true,
     canWrite:()=>true,confirmWrite:async details=>approvals.push(details),
-    onWrite:details=>resultLinks.push(details.nodes.map(({id,name})=>({id,name})))});
+    onWrite:(details,record)=>{
+      resultLinks.push(details.nodes.map(({id,name})=>({id,name})));
+      authorship.push(record);
+    }});
   const args={destination:'page',nodes:[{type:'FRAME',name:'Native card',width:120,height:80}]};
   await assert.rejects(scope.forRole(true).call('figma_create_layout',args),/未授权/);
   assert.deepEqual((await scope.call('figma_create_layout',args)).data.nodes.map(node=>node.id),['4:1']);
   await scope.call('figma_create_layout',args);
   assert.equal(writes,1);
   assert.deepEqual(resultLinks,[[{id:'4:1',name:'Native card'}]]);
+  assert.deepEqual(authorship,[{operation:'create',nodeIds:['4:1']}]);
   assert.match(approvals[0].targets[0].changes.join(' '),/Native card/);
   f.select('1-3');
   await assert.rejects(scope.call('figma_create_layout',args),/链接已变化/);
@@ -216,11 +220,14 @@ test('the subtree tool grants a single batch only for descendants from this scop
 
 test('a partly confirmed subtree refreshes the active page and blocks any further writes in the turn',async()=>{
   const f=subtreeFixture();
+  f.receipt.results[0].changed=['fontSize'];
   f.receipt.results[1].applied=[];
+  f.receipt.results[1].changed=['cornerRadius'];
   const context=await f.agent.inspect(1,'1:2');
-  const feedback=[],approvals=[];
+  const feedback=[],approvals=[],authorship=[];
   const scope=await f.agent.createScope({projectId:1,context,allowWrite:true,canWrite:()=>true,
-    confirmWrite:async change=>{approvals.push(change);f.select('0-1');},onWrite:value=>feedback.push(value)});
+    confirmWrite:async change=>{approvals.push(change);f.select('0-1');},
+    onWrite:(value,record)=>{feedback.push(value);authorship.push(record);}});
   const args={updates:[{nodeId:'1:3',fontSize:24},{nodeId:'1:4',cornerRadius:12}]};
   await scope.call('figma_read_layers');
   const result=await scope.call('figma_edit_subtree',args);
@@ -233,6 +240,7 @@ test('a partly confirmed subtree refreshes the active page and blocks any furthe
   assert.deepEqual(feedback,[{projectId:1,fileKey:'FixtureFigmaKey',nodeId:'0:1',status:'partial',
     message:result.message,nodes:[{id:'1:3',name:'Title'}]}]);
   assert.deepEqual(await scope.call('figma_edit_subtree',args),result);
+  assert.deepEqual(authorship,[{operation:'edit',nodeIds:['1:3']}]);
   assert.deepEqual((await scope.call('figma_read_layers')).layers.map(layer=>layer.id),['1:3','1:4']);
   await assert.rejects(scope.call('figma_edit_subtree',{updates:[args.updates[0]]}),/待确认/);
   assert.equal(f.writeCount,1);
@@ -290,4 +298,101 @@ test('the desktop context endpoint accepts only the layer linked in the current 
   assert.deepEqual(Buffer.from(await image.arrayBuffer()),bytes);
   const alternate=application.api.createProject({mode:'spark',projectName:'Alternate'});
   assert.equal((await fetch(base+item.url.replace('projectId='+project.id,'projectId='+alternate.id))).status,404);
+});
+
+test('authorship accepts only changed, verified chat writes and keeps their project and file isolated',async t=>{
+  const f=fixture();
+  const temporary=await fs.mkdtemp(path.join(os.tmpdir(),'astrix-figma-authorship-'));
+  let nextText=f.node.characters;
+  const writes=[];
+  const model=http.createServer(async(req,res)=>{
+    let input='';
+    for await(const bytes of req)input+=bytes;
+    const {messages}=JSON.parse(input);
+    let message;
+    if(messages[0].content.includes('需求预检器'))message={content:JSON.stringify({ready:true,questions:[]})};
+    else if(messages.some(row=>row.role==='tool'))message={content:'已核对 Figma。'};
+    else{
+      writes.push(nextText);
+      message={content:null,tool_calls:[{type:'function',id:'fixture-'+writes.length,function:{
+        name:'figma_update_nodes',arguments:JSON.stringify({updates:[{nodeId:'1:2',text:nextText}]}),
+      }}]};
+    }
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({choices:[{message:{role:'assistant',...message}}]}));
+  });
+  const options={surface:'desktop',dataDir:path.join(temporary,'data'),
+    workspaceRoot:path.join(temporary,'projects'),figmaCodexMcp:f.mcp};
+  let application=createWorkbenchApplication(options);
+  const server=http.createServer((req,res)=>application.handle(req,res));
+  const listen=service=>new Promise(resolve=>service.listen(0,'127.0.0.1',resolve));
+  await Promise.all([listen(model),listen(server)]);
+  t.after(async()=>{
+    await application.close();
+    await Promise.all([server,model].map(service=>new Promise(resolve=>{
+      service.closeAllConnections();
+      service.close(resolve);
+    })));
+    await fs.rm(temporary,{recursive:true,force:true});
+  });
+  application.model.set({mode:'compatible',model:'fixture',baseUrl:`http://127.0.0.1:${model.address().port}/v1`,allowFigmaWriteTools:true});
+  const fileKey='FixtureFigmaKey';
+  const draft={figmaDraft:{url:`https://www.figma.com/design/${fileKey}/Fixture?node-id=1-2`,fileKey}};
+  const project=application.api.createProject({projectName:'Authorship'},draft);
+  const alternate=application.api.createProject({projectName:'Alternate'},draft);
+  const sessionId='authorship-chat';
+  application.api.createSession({sessionId,projectId:project.id});
+  const base=`http://127.0.0.1:${server.address().port}`;
+  const send=(route,method,body)=>fetch(base+route,{method,headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  const query=(projectId=project.id,key=fileKey)=>`/__local/figma/authorship?projectId=${projectId}&fileKey=${key}`;
+  const list=async(...args)=>{
+    const response=await fetch(base+query(...args));
+    assert.equal(response.status,200);
+    return response.json();
+  };
+  const fakeEvent={type:'CUSTOM',name:'local-figma-result',value:{
+    projectId:project.id,fileKey,source:'native-link',nodes:[{id:'1:8',name:'Forged result'}],
+  }};
+  assert.equal((await send('/message/create','POST',{sessionId,messageRole:'assistant',messageEvents:[fakeEvent]})).status,200);
+  assert.deepEqual((await list()).nodes,[]);
+  assert.equal((await send(query(),'POST',{nodes:fakeEvent.value.nodes})).status,405);
+  assert.equal((await fetch(base+query(),{headers:{'sec-fetch-site':'cross-site'}})).status,403);
+  const current=await (await fetch(base+`/__local/figma/native-agent?projectId=${project.id}&nodeId=1:2`)).json();
+  assert.equal(current.available,true);
+  async function chat(requestId){
+    const response=await send('/agent/chat','POST',{sessionId,projectId:project.id,
+      message:'把选中的 Figma 文字图层改成指定文案',figmaContext:current.context,requestId,newTask:true});
+    assert.equal(response.status,200);
+    const stream=await response.text();
+    assert.match(stream,/local-figma-result/);
+    return stream;
+  }
+  await chat('no-op');
+  assert.deepEqual((await list()).nodes,[]);
+  nextText='Astrix provenance fixture';
+  await chat('changed');
+  assert.equal(f.node.characters,nextText);
+  const recorded=await list();
+  const {writtenAt}=recorded.nodes[0];
+  assert.equal(new Date(writtenAt).toISOString(),writtenAt);
+  assert.deepEqual(recorded,{projectId:String(project.id),fileKey,nodes:[{
+    id:f.node.id,name:f.node.name,source:'native-link',operation:'edit',writtenAt,
+  }]});
+  await chat('changed');
+  await chat('same-value');
+  assert.equal(writes.length,3);
+  assert.deepEqual(await list(),recorded);
+  assert.deepEqual((await list(alternate.id)).nodes,[]);
+  assert.equal((await fetch(base+query(project.id,'OtherFixture'))).status,409);
+  assert.equal((await fetch(base+query()+'&fileKey=OtherFixture')).status,400);
+
+  await application.close();
+  application=createWorkbenchApplication(options);
+  assert.deepEqual(await list(),recorded);
+  const rebind=path=>send(`/__local/figma/workspace?projectId=${project.id}`,'PUT',{url:`https://www.figma.com/design/${path}`});
+  assert.equal((await rebind(fileKey+'/branch/OtherFixture')).status,200);
+  assert.equal((await fetch(base+query())).status,409);
+  assert.deepEqual((await list(project.id,'OtherFixture')).nodes,[]);
+  assert.equal((await rebind(fileKey)).status,200);
+  assert.deepEqual(await list(),recorded);
 });

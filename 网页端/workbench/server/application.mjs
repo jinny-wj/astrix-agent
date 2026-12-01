@@ -16,6 +16,7 @@ import {createCanvasService} from './canvas.mjs';
 import {createFigmaBridge} from './figma-bridge.mjs';
 import {createFigmaWorkspace} from './figma-workspace.mjs';
 import {createFigmaNativeAgent} from './figma-native-agent.mjs';
+import {createFigmaAuthorship} from './figma-authorship.mjs';
 import {createFigmaMotion} from './figma-motion.mjs';
 import {createFigmaCodexMcp} from './figma-codex-mcp.mjs';
 import {createFigmaCatalogOpen,figmaCatalogLaunchURL} from './figma-catalog-open.mjs';
@@ -40,10 +41,11 @@ const identity={app:'astrix-workbench',product:'astrix-workbench',version:projec
 fs.mkdirSync(dataDir,{recursive:true,mode:0o700});fs.mkdirSync(workspaceRoot,{recursive:true});
 const model=createModelConfig(dataDir);
 const chatImages=createChatImageStore(dataDir);
+const figmaAuthorship=createFigmaAuthorship(dataDir);
 let api,figmaBridge,figmaWorkspace,nativeFigmaAgent;
 const workspaceFiles=()=>createFiles(api?.state.workspace||workspaceRoot,{trashDir:path.join(dataDir,'trash')});
 const files=Object.fromEntries(['list','read','write','mkdir','rename','remove','restore','importProject','exportProject'].map(method=>[method,(...args)=>workspaceFiles()[method](...args)]));
-const chat=createChatService({getModelConfig:model.get,files,getWorkspace:()=>api?.state.workspace||workspaceRoot,dataDir,readChatImage:chatImages.readImage,getFigmaIntegration:()=>({
+const chat=createChatService({getModelConfig:model.get,files,getWorkspace:()=>api?.state.workspace||workspaceRoot,dataDir,readChatImage:chatImages.readImage,recordFigmaAuthorship:figmaAuthorship.record,getFigmaIntegration:()=>({
   bridge:figmaBridge,workspaceService:figmaWorkspace,nativeAgent:nativeFigmaAgent,
   readPreview:(req,res,projectId,nodeId,signal)=>nativeFigmaAgent?.inspect(projectId,nodeId,signal,{
     resolveNode:figmaNodeReader(req,res),previewOnly:true,
@@ -174,6 +176,13 @@ async function handle(req,res) {
         });
         if(!res.destroyed)return json(res,context?{available:true,context}:{available:false});
       }finally{res.removeListener('close',onClose);}
+    }
+    if(url.pathname==='/__local/figma/authorship'){
+      if(req.headers['sec-fetch-site']==='cross-site')return json(res,{error:'Cross-origin requests are disabled'},403);
+      if(req.method!=='GET')return json(res,{error:'Method not allowed'},405);
+      if(url.searchParams.size!==2||url.searchParams.getAll('projectId').length!==1||url.searchParams.getAll('fileKey').length!==1)
+        return json(res,{error:'请指定当前 Astrix 项目和 Figma 文件'},400);
+      return json(res,await figmaAuthorship.list(url.searchParams.get('projectId'),url.searchParams.get('fileKey'),figmaWorkspace.get));
     }
     if(url.pathname==='/__local/figma/motion'){
       if(!figmaMotion)return json(res,{error:'请在 Astrix 客户端操作 Figma 动效。'},403);

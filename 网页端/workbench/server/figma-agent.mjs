@@ -132,7 +132,16 @@ export async function createFigmaAgentScope({bridge,workspaceService,projectId,c
     }
     if(write&&ack.result?.fileKey===captured.fileKey&&ack.result.sessionId===captured.sessionId){
       const nodes=verifiedResultLayers(command,ack.result,allowed);
-      if(nodes.length)onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodes});
+      if(nodes.length){
+        // Older Bridge patch receipts list attempted assignments, even when the
+        // value was already set. Creation, annotation and prototype receipts
+        // report a concrete change.
+        const authorship=command.type==='patch-nodes'?undefined:{
+          operation:command.type.startsWith('create-')?'create':'edit',
+          nodeIds:nodes.map(({id})=>id),
+        };
+        onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodes},authorship);
+      }
     }
     let data=ack.result?.data??ack.result??ack.data;
     const serialized=JSON.stringify(data);

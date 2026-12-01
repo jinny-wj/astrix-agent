@@ -346,6 +346,21 @@ async function checkChatWrite(sessionId) {
     await until(()=>plugin.page.selection[0]?.id===generatedTitle.id,'Clicking the live result selects its exact Figma layer');
     report.assertions.chatResultLocatesGeneratedLayer=true;
     console.log('Step: chat result selected its generated fixture layer');
+    const authorshipQuery=await frame(`(() => {
+      const {projectId,fileKey}=window.m0FigmaWorkspace.getStatus();
+      return new URLSearchParams({projectId,fileKey}).toString();
+    })()`);
+    const activity=await request('/__local/figma/authorship?'+authorshipQuery);
+    report.assertions.authorshipUsesConfirmedChatWrite=activity.nodes.some(node=>
+      node.id===generatedTitle.id&&node.source==='bridge'&&node.operation==='create')&&
+      !activity.nodes.some(node=>node.id===plugin.text.id);
+    await until(()=>main(`window.__astrixFigmaChatContext()?.targetNodeIds.join()===${JSON.stringify(generatedTitle.id)}`),
+      'The new Figma selection reaches the workbench before opening write history');
+    await frame("document.getElementById('open-figma-authorship').click()");
+    await until(()=>frame("document.getElementById('figma-authorship-dialog').open&&document.getElementById('figma-authorship-list').textContent.includes('Layout title')"),
+      'Confirmed chat layer is displayed in the AI write history');
+    report.assertions.authorshipPanelShowsSelectedLayer=await frame("document.getElementById('figma-authorship-scope').value==='selection'&&document.querySelectorAll('#figma-authorship-list li').length===1");
+    await frame("document.getElementById('figma-authorship-dialog').close()");
     await until(async()=>{
       const history=await request('/api/session/history_message?sessionId='+encodeURIComponent(sessionId));
       return history.some(message=>message.messageRole==='assistant'&&message.messageEvents?.some(event=>
