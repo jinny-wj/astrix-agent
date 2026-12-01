@@ -170,7 +170,7 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     const created=api.createProject({mode:'spark',projectName:'未命名设计稿'},{figmaDraft:draft});
     return {projectId:created.id,route:figmaWorkspaceRoute(api,created)};
   }
-  async function capture(projectId,raw,{requireSingleSelection=false,refreshReadRevision=false}={}){
+  async function capture(projectId,raw,{requireSingleSelection=false,requireExactSelection=false,refreshReadRevision=false}={}){
     const binding=await get(projectId);
     if(!raw||String(raw.projectId)!==String(binding.projectId)||!binding.fileKey||raw.fileKey!==binding.fileKey||typeof raw.sessionId!=='string')throw fail('Figma 上下文与当前项目文件不一致，请重新选择图层',409);
     const live=await bridge.getContext({projectId:binding.projectId,fileKey:binding.fileKey,sessionId:raw.sessionId});
@@ -180,6 +180,8 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
       throw fail('Figma 选区已变化，请确认当前选区后重新发送',409);
     const ids=raw.targetNodeIds??raw.nodes?.map(node=>node.id)??[];
     if(!Array.isArray(ids)||ids.length>100||ids.some(id=>typeof id!=='string'||!live.nodes.some(node=>node.id===id)))throw fail('Figma 目标图层不在当前选区内',409);
+    if(requireExactSelection&&(live.selection?.selectionTruncated===true||ids.length!==live.nodes.length||
+      new Set(ids).size!==live.nodes.length))throw fail('请恢复原来的完整 Figma 选区后继续',409);
     const targetKind=raw.targetKind??'selection';
     if(!['page','selection'].includes(targetKind))throw fail('Figma 目标类型无效');
     if(requireSingleSelection&&(targetKind!=='selection'||ids.length!==1||live.nodes.length!==1||live.selection?.selectionTruncated===true))

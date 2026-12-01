@@ -897,6 +897,7 @@ async function checkChatWrite(sessionId) {
   ]};
   let layoutTools;
   let replacement = '';
+  let askForReplacement=false;
   const provider = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -906,7 +907,10 @@ async function checkChatWrite(sessionId) {
     const canWrite = body.tools?.some(tool => tool.function.name === 'figma_update_nodes');
     let message;
     if (body.messages[0].content.includes('需求预检器')) {
-      message = {role:'assistant',content:'{"ready":true,"questions":[]}'};
+      const verdict=askForReplacement?{ready:false,questions:[{id:'replacement',prompt:'请输入要写入的文字',required:true}]}:
+        {ready:true,questions:[]};
+      askForReplacement=false;
+      message = {role:'assistant',content:JSON.stringify(verdict)};
     } else if (receipt) {
       const confirmed = receipt.content.includes('"acknowledged":true');
       message = {role:'assistant',content:confirmed
@@ -971,8 +975,20 @@ async function checkChatWrite(sessionId) {
     await until(()=>chatHas('已收到 Figma 写入回执。'),'Confirmed write returns a receipt');
     await until(()=>main(`window.__astrixFigmaChatContext()?.selectionRevision > ${beforeWriteRevision}`),'Refreshed Figma selection');
 
-    await send('allow_all','ASTRIX LINK TEST');
+    const clarificationRevision=await main('window.__astrixFigmaChatContext()?.selectionRevision');
+    askForReplacement=true;
+    await send('allow_all','ASTRIX LINK TEST','修改当前选中文字图层，具体内容等我补充。');
+    const conversationRoute='/__local/conversations/'+encodeURIComponent(sessionId);
+    await until(async()=>(await request(conversationRoute)).status==='awaiting_user','The chat waits for the replacement text');
+    selectFixtureLayers([plugin.frame]);
+    await until(()=>main(`window.__astrixFigmaChatContext()?.targetNodeIds[0]===${JSON.stringify(plugin.frame.id)}`),
+      'The Figma selection changes while the task waits');
+    selectFixtureLayers([plugin.text]);
+    await until(()=>main(`window.__astrixFigmaChatContext()?.targetNodeIds[0]===${JSON.stringify(plugin.text.id)}&&
+      window.__astrixFigmaChatContext()?.selectionRevision>${clarificationRevision}`),'The exact original layer is selected again');
+    await send('allow_all','ASTRIX LINK TEST','补充文字是 ASTRIX LINK TEST。');
     await until(()=>plugin.text.characters==='ASTRIX LINK TEST','Automatic mode writes without asking');
+    report.assertions.chatResumesAfterReselectingSameLayer=plugin.frame.name===frameName&&plugin.undos===2;
     await until(()=>main(`document.querySelectorAll('.user-message-context').length >= 4`),'Sent messages show their Figma references');
     const history=await request('/api/session/history_message?sessionId='+encodeURIComponent(sessionId));
     report.assertions.chatReferenceHistory = Array.isArray(history) && history.some(message =>

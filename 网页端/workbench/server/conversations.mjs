@@ -46,10 +46,25 @@ export function createConversationStore(dataDir){
 export function requestFingerprint(body){
   return createHash('sha256').update(JSON.stringify({message:body.humanMessage??body.message??body.content??body.messageContent??body.prompt,answer:body.clarificationAnswer,newTask:body.newTask===true,projectId:body.projectId,figmaWriteMode:body.figmaWriteMode,context:body.figmaContext??body.attachmentContext?.figma,figmaImageIds:body.figmaImageIds})).digest('hex');
 }
-export function sameFigmaTarget(left,right){
+function sameFigmaTargetIdentity(left,right){
   if(!left||!right)return false;
   const leftKind=left.targetKind??'selection',rightKind=right.targetKind??'selection';
-  return left.source===right.source&&leftKind===rightKind&&(!left.pageId||!right.pageId||left.pageId===right.pageId)&&left.fileKey===right.fileKey&&left.sessionId===right.sessionId&&String(left.selectionRevision??left.selectionVersion)===String(right.selectionRevision??right.selectionVersion)&&JSON.stringify([...(left.targetNodeIds||[])].sort())===JSON.stringify([...(right.targetNodeIds||[])].sort());
+  const leftIds=left.targetNodeIds??[],rightIds=right.targetNodeIds??[];
+  return Array.isArray(leftIds)&&Array.isArray(rightIds)&&left.source===right.source&&leftKind===rightKind&&
+    (!left.pageId||!right.pageId||left.pageId===right.pageId)&&left.fileKey===right.fileKey&&left.sessionId===right.sessionId&&
+    JSON.stringify([...leftIds].sort())===JSON.stringify([...rightIds].sort());
+}
+export function sameFigmaTarget(left,right){
+  return sameFigmaTargetIdentity(left,right)&&
+    String(left.selectionRevision??left.selectionVersion)===String(right.selectionRevision??right.selectionVersion);
+}
+function renewedBridgeRevision(previous,incoming,projectId){
+  if(!sameFigmaTargetIdentity(previous,incoming)||![undefined,'bridge'].includes(previous.source)||
+    !previous.fileKey||!previous.sessionId||!previous.pageId||incoming.pageId!==previous.pageId||
+    projectId==null||String(previous.projectId)!==String(projectId)||String(incoming.projectId)!==String(projectId))return null;
+  const oldRevision=previous.selectionRevision??previous.selectionVersion;
+  const newRevision=incoming.selectionRevision??incoming.selectionVersion;
+  return Number.isSafeInteger(oldRevision)&&oldRevision>=0&&Number.isSafeInteger(newRevision)&&newRevision>oldRevision?newRevision:null;
 }
 function withFigmaWriteMode(context,...reportedModes){
   if(!context)return context;
@@ -77,6 +92,7 @@ export function beginConversationTurn(previous,{sessionId,projectId,workspace,pr
   const continuing=!body.newTask&&(Boolean(pending)||(['ready','interrupted','error'].includes(record.status)&&/^(继续|重试|执行|开始|按这个做)[。！!\s]*$/.test(prompt.trim())));
   if(body.clarificationAnswer&&!pending)throw conversationError('该问题已经结束或不存在，请刷新当前会话');
   const incoming=body.figmaContext||body.attachmentContext?.figma;
+  let refreshedFigmaTarget=false;
   if(continuing){
     const previousTarget=record.task.context.figmaContext;
     // A task waiting for its first real selection can bind the chosen layers
@@ -84,11 +100,14 @@ export function beginConversationTurn(previous,{sessionId,projectId,workspace,pr
     const attachRequestedSelection=previousTarget?.targetKind==='page'&&incoming?.targetKind==='selection'&&
       pending?.questions.some(question=>question.id==='selection')&&incoming.targetNodeIds?.length&&
       previousTarget.fileKey===incoming.fileKey&&previousTarget.sessionId===incoming.sessionId&&previousTarget.pageId===incoming.pageId;
-    if(previousTarget&&incoming&&!attachRequestedSelection&&!sameFigmaTarget(previousTarget,incoming)){
+    const revision=pending?renewedBridgeRevision(previousTarget,incoming,projectId):null;
+    if(previousTarget&&incoming&&!attachRequestedSelection&&revision===null&&!sameFigmaTarget(previousTarget,incoming)){
       throw conversationError('Figma 文件或选区已变化。请恢复原选区，或明确发起新任务');
     }
+    refreshedFigmaTarget=revision!==null;
     record.task.context.figmaContext=withFigmaWriteMode(
-      attachRequestedSelection||!previousTarget?clone(incoming):previousTarget,
+      attachRequestedSelection||!previousTarget?clone(incoming):
+        refreshedFigmaTarget?{...previousTarget,selectionRevision:revision}:previousTarget,
       previousTarget?.writeMode,incoming?.writeMode,body.figmaWriteMode);
     if(incoming?.source==='native-link'&&incoming.readOnly===true&&record.task.context.figmaContext){
       record.task.context.figmaContext.readOnly=true;
@@ -114,7 +133,7 @@ export function beginConversationTurn(previous,{sessionId,projectId,workspace,pr
     record.task={id:randomUUID(),originalRequest:prompt,answers:[],context:{figmaContext:withFigmaWriteMode(clone(incoming),body.figmaWriteMode),attachmentContext:attachments,...(body.figmaImageIds?.length&&{figmaImageIds:body.figmaImageIds}),workflow:body.workflow},history:clone(history)};
   }
   record.pending=null;record.error=undefined;record.status='running';
-  return {record,requestId,fingerprint:requestFingerprint(body)};
+  return {record,requestId,fingerprint:requestFingerprint(body),refreshedFigmaTarget};
 }
 export function knownMissingQuestions(task){
   const source=task.originalRequest,answers=task.answers.flatMap(item=>Object.values(item.answers)).join('\n');

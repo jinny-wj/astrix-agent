@@ -191,6 +191,12 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
     const controller=new AbortController();active.set(sessionId,controller);
     res.on('close',()=>{if(!res.writableEnded)controller.abort({code:'TRANSPORT_CLOSED'});});
     try{
+      if(turn.refreshedFigmaTarget){
+        const workspaceService=getFigmaIntegration?.()?.workspaceService;
+        if(!workspaceService)throw conversationError('当前 Figma 选区无法验证，请重新选择',409);
+        await workspaceService.capture(record.projectId,capturedFigma,{requireExactSelection:true});
+        if(res.destroyed){active.delete(sessionId);return;}
+      }
       if(capturedFigma?.source==='native-link'&&capturedFigma.readOnly===true){
         figmaReadPreview=await getFigmaIntegration?.().readPreview?.(req,res,record.projectId,capturedFigma.targetNodeIds?.[0]||capturedFigma.pageId,controller.signal);
         if(!figmaReadPreview)throw conversationError('当前 Figma 图层引用无法验证，请重新选择',409);

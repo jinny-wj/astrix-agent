@@ -1036,6 +1036,97 @@ test('a lost receipt can still be recovered on command lease redelivery after a 
   const promise=f.service.execute({projectId:1,fileKey:FILE,sessionId:p.id,selectionRevision:context.selectionRevision,type:'patch-nodes',targets:[{nodeId:'1:1',expectedType:'TEXT',patches:[{kind:'replace-text',value:'First execution'}]}]});await new Promise(resolve=>setTimeout(resolve,2));await ui.tick();await new Promise(resolve=>setTimeout(resolve,10));assert.equal(p.undos,1);p.text.characters='Peer change after execution';await ui.tick();const result=await promise;assert.equal(result.ok,true);assert.equal(p.undos,1);assert.equal(p.text.characters,'Peer change after execution');assert.match(ui.log,/回执提交失败/);
 });
 
+test('a scoped write rejected at first Bridge delivery never reaches the old plugin',async t=>{
+  const f=await fixture(t),p=plugin(),state=p.snapshot();
+  const pair=await f.pair({sessionId:p.id,selection:state});
+  const project=f.projects.get('1');
+  project.figmaKey=FILE;
+  const attempts=[];
+  const pending=f.service.execute(manualPatch(state,[{nodeId:p.text.id,expectedType:'TEXT',
+    patches:[{kind:'replace-text',value:'Astrix pending write'}]}]),{
+    beforeDispatch({redelivery}){
+      attempts.push(redelivery);
+      if(project.figmaKey!==FILE)throw Error('当前项目已切换 Figma 文件');
+    },
+  });
+  const rejected=assert.rejects(pending,error=>error.status===409&&/切换 Figma 文件/.test(error.message));
+  project.figmaKey=OTHER;
+  for(let attempt=0;attempt<30&&!attempts.length;attempt++){
+    assert.deepEqual((await f.pull(pair)).data.commands,[]);
+  }
+  assert.deepEqual(attempts,[false]);
+  await rejected;
+  assert.equal(p.text.characters,'Initial');
+  assert.equal(p.undos,0);
+
+  const queuedRead=await f.command({sessionId:p.id,type:'get-node',nodeId:p.text.id});
+  const pulled=await f.pull(pair);
+  assert.deepEqual(pulled.data.commands.map(({id})=>id),[queuedRead.data.id]);
+});
+
+test('a scoped write that cannot be redelivered keeps late receipts without reporting the first delivery as cancelled',async t=>{
+  const f=await fixture(t,{leaseMs:5}),p=plugin(),state=p.snapshot();
+  const pair=await f.pair({sessionId:p.id,selection:state});
+  const attempts=[];
+  let stillBound=true;
+  const pending=f.service.execute(manualPatch(state,[{nodeId:p.text.id,expectedType:'TEXT',
+    patches:[{kind:'replace-text',value:'Previously delivered'}]}]),{
+    beforeDispatch({redelivery}){
+      attempts.push(redelivery);
+      if(!stillBound)throw Error('Figma 文件已变化，本次修改没有执行');
+    },
+  });
+  const rejected=assert.rejects(pending,error=>{
+    assert.equal(error.status,409);
+    assert.match(error.message,/上次发送的结果尚未确认/);
+    assert.doesNotMatch(error.message,/没有执行/);
+    return true;
+  });
+  const command=await pullCommand(f,pair),pluginReceipt=await p.execute(command);
+  assert.equal(pluginReceipt.ok,true);
+  assert.equal(p.text.characters,'Previously delivered');
+  stillBound=false;
+  await new Promise(resolve=>setTimeout(resolve,10));
+  assert.deepEqual((await f.pull(pair)).data.commands,[]);
+  assert.deepEqual(attempts,[false,true]);
+  await rejected;
+  assert.equal((await submitAck(f,pair,pluginReceipt)).status,200);
+  const response=await f.request('results/'+command.id+'?'+new URLSearchParams({projectId:1,fileKey:FILE,sessionId:p.id}));
+  assert.equal(response.data.status,'rejected');
+  assert.equal(response.data.result.ok,false);
+  assert.equal(response.data.lateResult.ok,true);
+  assert.equal(p.undos,1);
+});
+
+test('a scoped write stopped during its asynchronous delivery check is never leased',async t=>{
+  const f=await fixture(t),pair=await f.pair();
+  const controller=new AbortController();
+  let markEntered,finishCheck,checking=false;
+  const entered=new Promise(resolve=>{markEntered=resolve;});
+  const check=new Promise(resolve=>{finishCheck=resolve;});
+  const pending=f.service.execute(manualPatch(snapshot(),[{nodeId:selected.id,expectedType:'TEXT',
+    patches:[{kind:'replace-text',value:'Cancelled operation'}]}],{signal:controller.signal}),{
+    beforeDispatch(){
+      checking=true;
+      markEntered();
+      return check;
+    },
+  });
+  const rejected=assert.rejects(pending,error=>error.status===499);
+  const pulling=(async()=>{
+    for(let attempt=0;attempt<30;attempt++){
+      const response=await f.pull(pair);
+      if(checking)return response;
+    }
+    assert.fail('Expected a scoped write to reach the delivery check');
+  })();
+  await Promise.race([entered,pulling]);
+  controller.abort();
+  finishCheck();
+  await rejected;
+  assert.deepEqual((await pulling).data.commands,[]);
+});
+
 test('cancelled in-flight commands keep late native receipts separate and never resurrect a successful promise',async t=>{
   const f=await fixture(t),pair=await f.pair(),controller=new AbortController(),promise=f.service.execute({projectId:1,fileKey:FILE,sessionId:SESSION,type:'get-node',nodeId:'1:1',signal:controller.signal});await new Promise(resolve=>setTimeout(resolve,2));const command=(await f.pull(pair)).data.commands[0];controller.abort();await assert.rejects(promise,error=>error.status===499);
   assert.equal((await f.request('ack',{fileKey:FILE,sessionId:SESSION,results:[receipt(command,{changedNodeIds:[],data:{format:'JSON_REST_V1',content:{document:{id:'1:1'}}}})]},{plugin:true,token:pair.token})).status,200);

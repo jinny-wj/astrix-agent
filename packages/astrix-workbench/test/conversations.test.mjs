@@ -7,6 +7,8 @@ import http from 'node:http';
 import {createChatService} from '../../../网页端/workbench/server/chat.mjs';
 import {createM0Api} from '../../../网页端/workbench/server/m0-api.mjs';
 import {beginConversationTurn,createConversationStore,conversationSnapshot,knownMissingQuestions,resolvedTaskPrompt} from '../../../网页端/workbench/server/conversations.mjs';
+import {createFigmaWorkspace} from '../../../网页端/workbench/server/figma-workspace.mjs';
+import {createPluginHarness} from '../../../网页端/workbench/figma-plugin-bridge/test-harness.mjs';
 
 async function fixture(t,handler,{mode='compatible',figmaIntegration}={}){
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'astrix-conversation-'));
@@ -177,6 +179,103 @@ test('captured file/selection is not replaced by an answer from a different targ
   first.status='awaiting_user';first.pending={id:'pending',questions:[{id:'color',prompt:'什么颜色？',required:true}]};
   assert.throws(()=>beginConversationTurn(first,{sessionId:'a',projectId:1,workspace:'/workspace',prompt:'红色',body:{figmaContext:{...context,fileKey:'file-b'}}}),/选区已变化/);
   assert.equal(first.task.context.figmaContext.fileKey,'file-a');
+});
+
+test('an explicit clarification can refresh only the newer revision of the same Bridge target',()=>{
+  const context={projectId:1,fileKey:'file-a',sessionId:'bridge-a',pageId:'0:1',targetKind:'selection',
+    targetNodeIds:['1:2','1:3'],selectionRevision:4,writeMode:'ask_each_time',
+    references:[{id:'1:2',name:'Original reference'}]};
+  const options={sessionId:'a',projectId:1,workspace:'/workspace'};
+  const first=beginConversationTurn(null,{...options,prompt:'修改选中图层',body:{figmaContext:context}}).record;
+  first.status='awaiting_user';
+  first.pending={id:'pending',questions:[{id:'color',prompt:'什么颜色？',required:true}]};
+  const restored={...context,targetNodeIds:['1:3','1:2'],selectionRevision:6,writeMode:'allow_all',
+    references:[{id:'1:2',name:'Changed reference'}]};
+  const answer={id:'pending',answers:{color:'红色'}};
+  const reply=(figmaContext,clarificationAnswer=answer)=>beginConversationTurn(structuredClone(first),{
+    ...options,prompt:'红色',body:{figmaContext,clarificationAnswer},
+  });
+  const changes=[
+    {projectId:2},{fileKey:'file-b'},{sessionId:'bridge-b'},{pageId:'0:2'},{pageId:undefined},
+    {targetNodeIds:['1:2']},{targetNodeIds:['1:2','1:4']},{source:'native-link'},
+    {selectionRevision:3},{selectionRevision:Number.MAX_SAFE_INTEGER+1},
+  ];
+  for(const change of changes)assert.throws(()=>reply({...restored,...change}),/选区已变化/);
+  const interrupted={...structuredClone(first),status:'interrupted',pending:undefined};
+  assert.throws(()=>beginConversationTurn(interrupted,{
+    ...options,prompt:'继续',body:{figmaContext:restored},
+  }),/选区已变化/);
+
+  const turn=reply(restored);
+  assert.equal(turn.refreshedFigmaTarget,true);
+  assert.equal(turn.record.task.id,first.task.id);
+  assert.deepEqual(turn.record.task.context.figmaContext,{...context,selectionRevision:6});
+  assert.equal(turn.record.task.answers.at(-1).answers.color,'红色');
+
+  const plainReply=beginConversationTurn(structuredClone(first),{
+    ...options,prompt:'红色',body:{figmaContext:restored},
+  });
+  assert.equal(plainReply.refreshedFigmaTarget,true);
+  assert.equal(plainReply.record.task.id,first.task.id);
+  assert.equal(plainReply.record.task.answers.at(-1).answers.color,'红色');
+});
+
+test('restoring the original Figma layers resumes a clarification only after checking the live Bridge revision',async t=>{
+  const plugin=createPluginHarness();
+  const bridge={
+    async getContext(binding){
+      const live=plugin.snapshot();
+      assert.equal(binding.fileKey,live.fileKey);
+      assert.equal(binding.sessionId,live.sessionId);
+      return {...binding,...live,selectionRevision:live.revision,selection:live};
+    },
+    execute(){assert.fail('clarification should not execute any Figma write in this test');},
+  };
+  const scope={bridge};
+  const f=await fixture(t,body=>{
+    if(assess(body)){
+      const input=JSON.parse(body.messages.at(-1).content);
+      assert.equal(input.originalRequest,'修改选中的 Figma 图层颜色');
+      return input.answers.length?ready():question();
+    }
+    return {content:'已恢复原任务。'};
+  },{figmaIntegration:scope});
+  scope.workspaceService=createFigmaWorkspace({
+    api:f.api,bridge,canvas:{target:async projectId=>({projectId})},
+  });
+  const target=()=>{
+    const live=plugin.snapshot();
+    return {projectId:f.project.id,fileKey:live.fileKey,sessionId:live.sessionId,pageId:live.pageId,
+      targetKind:'selection',targetNodeIds:live.nodes.map(node=>node.id),selectionRevision:live.revision,writeMode:'deny'};
+  };
+  const original=target();
+  await scope.workspaceService.set(f.project.id,{url:'https://www.figma.com/design/'+original.fileKey+'/Fixture'});
+  const first=await f.post({message:'修改选中的 Figma 图层颜色',figmaContext:original,requestId:'original-figma-selection'});
+  const pending=first.events.find(event=>event.name==='local-clarification').value;
+  const recordFile=path.join(f.directory,'state','conversation-tasks','session-a.json');
+  const saved=await fs.readFile(recordFile,'utf8'),requestCount=f.requests.length;
+
+  plugin.page.selection=[plugin.frame];const different=target();
+  plugin.page.selection=[plugin.text];const restored=target();
+  assert.deepEqual(original.targetNodeIds,restored.targetNodeIds);
+  assert.ok(original.selectionRevision<different.selectionRevision&&different.selectionRevision<restored.selectionRevision);
+  const answer={message:'原有内容保留。',requestId:'resume-figma-selection',
+    clarificationAnswer:{id:pending.id,answers:{date:'原有内容保留。'}}};
+  const forged=await f.post({...answer,figmaContext:{...restored,selectionRevision:restored.selectionRevision+1}});
+  assert.equal(forged.status,409);
+  assert.match(forged.raw,/Figma 选区已变化/);
+  assert.equal(await fs.readFile(recordFile,'utf8'),saved);
+  assert.equal(f.requests.length,requestCount);
+
+  const done=await f.post({...answer,figmaContext:restored});
+  assert.equal(done.status,200);
+  assert.ok(done.events.some(event=>event.type==='RUN_FINISHED'));
+  const state=JSON.parse(await fs.readFile(recordFile,'utf8'));
+  assert.equal(state.task.id,pending.taskId);
+  assert.equal(state.status,'completed');
+  assert.equal(state.task.context.figmaContext.selectionRevision,restored.selectionRevision);
+  assert.deepEqual(state.task.context.figmaContext.targetNodeIds,original.targetNodeIds);
+  assert.equal(state.task.context.figmaContext.writeMode,'deny');
 });
 
 test('continuing a Figma task after clarification keeps the stricter write mode',()=>{

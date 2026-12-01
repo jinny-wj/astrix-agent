@@ -89,13 +89,17 @@ export async function createFigmaAgentScope({bridge,workspaceService,projectId,c
   const annotationToolInScope=({function:{name}})=>
     annotationSource||!['figma_get_annotations','figma_append_annotation'].includes(name);
   const tools=(allowWrite?[...scopedReadTools,...scopedWriteTools]:scopedReadTools).filter(annotationToolInScope);
-  const assertLive=async(write=false,operationSignal=signal)=>{
+  const assertLive=async(write=false,operationSignal=signal,{redelivery=false,expectedRevision=selectionRevision}={})=>{
     operationSignal?.throwIfAborted();
     if(write&&canWrite&&!canWrite())throw failure('Figma 写入权限已关闭，本次修改没有执行');
+    const live=await bridge.getContext(captured);
     const binding=await workspaceService.get(captured.projectId);
     if(binding.fileKey!==captured.fileKey)throw failure('当前项目已切换 Figma 文件，原请求未继续执行');
-    const live=await bridge.getContext(captured);
-    if(live.sessionId!==captured.sessionId||write&&(live.selectionRevision!==selectionRevision||captured.pageId&&live.pageId!==captured.pageId))throw failure('Figma 文件会话或选区已变化，请重新选择后发送');
+    if(live.sessionId!==captured.sessionId||write&&(
+      !redelivery&&live.selectionRevision!==expectedRevision||captured.pageId&&live.pageId!==captured.pageId
+    ))throw failure('Figma 文件会话或选区已变化，请重新选择后发送');
+    operationSignal?.throwIfAborted();
+    if(write&&canWrite&&!canWrite())throw failure('Figma 写入权限已关闭，本次修改没有执行');
     return live;
   };
   const execute=async(command,write=false,operationSignal=signal)=>{
@@ -121,7 +125,11 @@ export async function createFigmaAgentScope({bridge,workspaceService,projectId,c
       live=await assertLive(true,operationSignal);
     }
     if(write&&canWrite&&!canWrite())throw failure('Figma 写入权限已关闭，本次修改没有执行');
-    const ack=await bridge.execute({...captured,selectionRevision:write?selectionRevision:live.selectionRevision,...command,signal:operationSignal});
+    const commandRevision=write?selectionRevision:live.selectionRevision;
+    const ack=await bridge.execute(
+      {...captured,selectionRevision:commandRevision,...command,signal:operationSignal},
+      write?{beforeDispatch:({redelivery})=>assertLive(true,operationSignal,{redelivery,expectedRevision:commandRevision})}:undefined,
+    );
     if(!ack.ok){const summary=typeof ack.error==='string'?ack.error:ack.error?.message||ack.result?.message||ack.result?.summary||'Figma 插件返回执行失败';const reasons=[...new Set((ack.result?.nodeResults||[]).filter(node=>!node.ok&&node.message).map(node=>String(node.message).slice(0,400)))].slice(0,8);throw failure(summary+(reasons.length?'：'+reasons.join('；'):''));}
     // Only our own successful native receipt advances the run's revision.
     // A later user selection upload still invalidates the next write.

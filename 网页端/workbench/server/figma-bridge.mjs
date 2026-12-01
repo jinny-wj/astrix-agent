@@ -579,8 +579,16 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       delete record.command.imageAssets;
       if(record.layoutAssets.vectorBytes)for(const node of record.command.nodes)delete node.vectorSvg;
     }
+    delete record.beforeDispatch;
     record.status=status;record.completedAt=Date.now();if(result)record.result=clone(result);clearTimeout(record.timer);
-    const waiter=waiters.get(record.id);if(waiter){waiters.delete(record.id);waiter.cleanup();if(status==='completed')waiter.resolve({id:record.id,ok:result.ok,result:clone(result)});else waiter.reject(fail(status==='cancelled'?'Figma 任务已取消':'Figma 插件执行超时，未确认成功',status==='cancelled'?499:504,{commandId:record.id}));}
+    const waiter=waiters.get(record.id);
+    if(waiter){
+      waiters.delete(record.id);
+      waiter.cleanup();
+      if(status==='completed')waiter.resolve({id:record.id,ok:result.ok,result:clone(result)});
+      else if(status==='rejected')waiter.reject(fail(result.message,409,{commandId:record.id}));
+      else waiter.reject(fail(status==='cancelled'?'Figma 任务已取消':'Figma 插件执行超时，未确认成功',status==='cancelled'?499:504,{commandId:record.id}));
+    }
   }
   async function findSession(input){
     const project=await scope(input.projectId);binding(input.fileKey,'fileKey');
@@ -593,7 +601,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const {project,session}=await findSession(input),selection=clone(session.selection);
     return {projectId:project.projectId,fileKey:session.fileKey,sessionId:session.sessionId,selectionRevision:selection.revision,nodes:selection.nodes,documentName:selection.documentName,pageId:selection.pageId,pageName:selection.pageName,online:true,selection};
   }
-  async function enqueue(input={}, {manual=false,allowVectors=false}={}){
+  async function enqueue(input={}, {manual=false,allowVectors=false,beforeDispatch}={}){
     if(closed)throw fail('Figma 桥接已关闭',503);if(input.signal?.aborted)throw input.signal.reason||fail('Figma 任务已取消',499);
     const {project,session}=await findSession(input),type=input.type;if(!readTypes.has(type)&&!writeTypes.has(type))throw fail('不支持的桥接命令');
     const command={id:randomUUID(),type,fileKey:session.fileKey,sessionId:session.sessionId};
@@ -667,6 +675,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(closed)throw fail('Figma 桥接已关闭',503);if(input.signal?.aborted)throw fail('Figma 任务已取消',499);
     const createdAt=Date.now();
     const record={id:command.id,projectId:project.projectId,projectKey:project.projectKey,pairingId:session.pairingId,command,commandBytes,layoutAssets,manual,status:'pending',createdAt,leasedUntil:0};
+    if(writeTypes.has(type)&&typeof beforeDispatch==='function')record.beforeDispatch=beforeDispatch;
     if(layoutAssets){
       queuedImageBytes+=layoutAssets.imageBytes;
       queuedVectorBytes+=layoutAssets.vectorBytes;
@@ -682,8 +691,8 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     while(commands.size>500){const oldest=[...commands.values()].find(value=>value.status!=='pending');if(!oldest)break;commands.delete(oldest.id);}
     return record;
   }
-  async function execute(input={}, {allowVectors=false}={}){
-    const record=await enqueue(input,{allowVectors});return new Promise((resolve,reject)=>{
+  async function execute(input={}, {allowVectors=false,beforeDispatch}={}){
+    const record=await enqueue(input,{allowVectors,beforeDispatch});return new Promise((resolve,reject)=>{
       const abort=()=>complete(record,'cancelled');const cleanup=()=>input.signal?.removeEventListener('abort',abort);
       waiters.set(record.id,{resolve,reject,cleanup});input.signal?.addEventListener('abort',abort,{once:true});if(input.signal?.aborted)abort();
     });
@@ -739,13 +748,31 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     session.seen=now;
     let size=bytes({commands:[]});
     for(const value of commands.values()){
+      const priorLease=value.leasedUntil;
       if(value.status!=='pending'||value.pairingId!==pairing.id||value.command.fileKey!==body.fileKey||
-        value.command.sessionId!==body.sessionId||value.leasedUntil>now)continue;
+        value.command.sessionId!==body.sessionId||priorLease>Date.now())continue;
       const encoded=value.commandBytes+Number(batch.length>0);
       if(batch.length>=10||size+encoded>maxPullBytes)break;
+      const guard=value.beforeDispatch;
+      if(guard){
+        // Send this write as soon as its asynchronous validation completes.
+        // Another pending write must not extend the post-validation window.
+        if(batch.length)break;
+        const redelivery=priorLease>0;
+        let dispatchError;
+        try{await guard({redelivery});}
+        catch(error){dispatchError=error?.message||'无法重新校验 Figma 写入目标';}
+        if(value.status!=='pending'||value.leasedUntil!==priorLease)continue;
+        if(dispatchError){
+          const message=redelivery?'Figma 修改未再次发送。上次发送的结果尚未确认，请核对原稿。':dispatchError;
+          complete(value,'rejected',{ok:false,message});
+          continue;
+        }
+      }
       size+=encoded;
-      value.leasedUntil=now+leaseMs;
+      value.leasedUntil=Date.now()+leaseMs;
       batch.push(clone(value.command));
+      if(guard)break;
     }
     return {commands:batch,...(session.viewportTracking?.until>now&&{pollAfterMs:viewportPollAfterMs})};
   }
