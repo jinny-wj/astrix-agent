@@ -88,3 +88,10 @@ test('Figma transport checks for an unexpected server even after reusing an isol
   await assert.rejects(f.mcp.use(input),/仅使用官方 Figma MCP/);
   assert.deepEqual((await f.events()).map(event=>event.phase),['inventory','start','runtime']);
 });
+
+test('the official transport accepts Motion skill metadata and retains the skill allowlist',async t=>{
+  const f=await fixture(t);
+  assert.deepEqual(await f.mcp.use({...input,skillNames:'figma-use,figma-use-motion'}),{id:'1:2'});
+  await assert.rejects(f.mcp.use({...input,skillNames:'figma-use,unregistered'}),{code:'FIGMA_MCP_INVALID_INPUT'});
+  assert.equal((await f.events()).filter(event=>event.phase==='tool').length,1);
+});

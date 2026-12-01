@@ -11,6 +11,7 @@ let disposed=false,directNative=window.m0LocalDesktop?.figmaHost||null,hostShown
 let nativeProbe=null;
 let pendingOpen=null,openSequence=0;
 let selectionExport=null,assetDialogTarget=null,exportStatusTimer;
+let motionPanel=null;
 let inspectedPrototype=null,inspectedAnnotations=null;
 let serviceAvailable=true,serviceInitRetried=false;
 const assetFormats=Object.freeze({PNG:'image/png',SVG:'image/svg+xml'});
@@ -274,6 +275,7 @@ function renderSelection(){
   $('edit-selection').disabled=Boolean(pendingOpen)||!state.online||!nodes.length||!projectId||state.commandBusy;
   $('generate-krn').disabled=Boolean(pendingOpen)||!state.online||nodes.length!==1||!projectId||state.commandBusy;
   renderExportControls();
+  renderMotionControls();
   const sessions=state.sessions.filter(session=>session.fileKey===state.fileKey&&session.online);
   const stale=!!state.sessionId&&!sessions.some(session=>session.sessionId===state.sessionId),signature=(stale?'stale:'+state.sessionId+'|':chooseBridge?'choose|':'')+sessions.map(session=>session.sessionId).join('|');
   if($('session-select').dataset.signature!==signature){
@@ -441,6 +443,7 @@ async function switchDesignPane(pane){
     if(disposed)return;
     designPane=pane;
     renderExportControls();
+    renderMotionControls();
     $('design-panel-layers').setAttribute('aria-pressed',String(!showSkills));
     $('design-panel-skills').setAttribute('aria-pressed',String(showSkills));
     $('design-layers-panel').hidden=showSkills;
@@ -497,7 +500,7 @@ async function focusReference(reference){
   }catch(error){notice(error.message,true);}
 }
 async function showDialog(id){try{await hostRequest('suspend');$(id).showModal();return true;}catch(error){notice(error.message,true);return false;}}for(const button of document.querySelectorAll('[data-close]'))button.onclick=()=>$(button.dataset.close).close();for(const dialog of document.querySelectorAll('dialog'))dialog.addEventListener('close',()=>{if(!document.querySelector('dialog[open]'))void hostRequest('resume');});
-function renderNative(available){state.native=available;if(!state.ready)return;$('host-description').textContent=available?'正在打开真实 Figma 页面。首次使用时点击「连接 Figma」。':'当前为浏览器模式。请在 Figma 打开文件并运行 Bridge，随后可在这里使用真实选区操作。';$('host-status').textContent=available?'桌面真实 Figma 宿主可用':'浏览器模式 · 在 Figma 中打开';renderFileAuthorization();renderWebLogin();void syncNativeLink();if(available){void figmaWebAccount('account-status');void hostRequest('show');}}
+function renderNative(available){state.native=available;if(!state.ready)return;$('host-description').textContent=available?'正在打开真实 Figma 页面。首次使用时点击「连接 Figma」。':'当前为浏览器模式。请在 Figma 打开文件并运行 Bridge，随后可在这里使用真实选区操作。';$('host-status').textContent=available?'桌面真实 Figma 宿主可用':'浏览器模式 · 在 Figma 中打开';renderFileAuthorization();renderWebLogin();renderMotionControls();void syncNativeLink();if(available){void figmaWebAccount('account-status');void hostRequest('show');}}
 addEventListener('message',event=>{
   if(event.origin!==location.origin||event.source!==parent||event.data?.source!=='m0-local-figma-parent')return;
   const {type,payload}=event.data;
@@ -660,6 +663,181 @@ $('figma-assets-dialog').onclose=()=>{
   assetDialogTarget=null;
   if(selectionExport&&selectionExport.format!=='HTML')selectionExport.controller.abort();
   renderExportControls();
+};
+
+const motionFields=Object.freeze({
+  OPACITY:['透明度',value=>({opacity:value})],
+  TRANSLATION_X:['水平位移',value=>({transform:`translateX(${value}px)`})],
+  TRANSLATION_Y:['垂直位移',value=>({transform:`translateY(${value}px)`})],
+  ROTATION:['旋转',value=>({transform:`rotate(${-value}deg)`})],
+  SCALE_XY:['缩放',value=>({transform:`scale(${value})`})],
+});
+const motionEasing=Object.freeze({LINEAR:'linear',EASE_IN:'ease-in',EASE_OUT:'ease-out',EASE_IN_AND_OUT:'ease-in-out',HOLD:'steps(1, end)'});
+function selectedMotionTarget(){
+  const target=selectedExportTarget();
+  if(!projectId||target?.source!=='native-link'||nativeProbe?.context?.readOnly===true)return null;
+  return {...target,projectId};
+}
+function isCurrentMotion(panel){
+  const current=selectedMotionTarget();
+  return motionPanel===panel&&!panel.invalid&&current?.projectId===panel.target.projectId&&sameNativeLocation(current,panel.target);
+}
+function motionFeedback(text,error=false){
+  const status=$('figma-motion-feedback');
+  status.textContent=text;
+  status.dataset.error=String(error);
+}
+function stopMotionPreview(panel){
+  for(const animation of panel.animations)animation.cancel();
+  panel.animations=[];
+}
+function installMotionPresets(panel,presets){
+  const list=$('figma-motion-preset'),previous=list.value;
+  panel.presets=presets;
+  list.replaceChildren(...presets.map(preset=>new Option(preset.name,preset.id)));
+  list.value=presets.some(preset=>preset.id===previous)?previous:presets[0]?.id||'';
+}
+function currentMotionPreset(panel){return panel.presets.find(preset=>preset.id===$('figma-motion-preset').value);}
+function motionDuration(tracks){return Math.max(0,...tracks.flatMap(track=>track.keyframes.map(frame=>frame.time)));}
+function motionTrackNames(tracks){return tracks.map(track=>motionFields[track.field]?.[0]||track.field).join('、');}
+function renderMotionControls(){
+  const opener=$('open-figma-motion');
+  opener.hidden=!state.native;
+  opener.disabled=!selectedMotionTarget();
+  const panel=motionPanel;
+  if(!panel)return;
+  const current=isCurrentMotion(panel);
+  if(!current&&!panel.invalid){
+    panel.invalid=true;
+    panel.controller.abort();
+    stopMotionPreview(panel);
+    motionFeedback(panel.busy==='apply'?'选区已变化。请在原稿核对本次写入。':'选区已变化，请重新打开动效面板。',true);
+  }
+  const preset=currentMotionPreset(panel),inspection=panel.inspection;
+  const ready=current&&!panel.busy;
+  const replace=preset?.tracks.filter(track=>inspection?.tracks.some(currentTrack=>currentTrack.field===track.field))||[];
+  $('figma-motion-tracks').textContent=inspection?(inspection.tracks.length
+    ?'当前轨道 · '+motionTrackNames(inspection.tracks):'暂无可用轨道'):'';
+  $('figma-motion-preset-info').textContent=preset?`${motionTrackNames(preset.tracks)} · ${motionDuration(preset.tracks).toFixed(2)} 秒`:'';
+  $('figma-motion-apply-hint').textContent=inspection?.reason||(replace.length?'将替换本图层的'+motionTrackNames(replace)+'轨道。':'');
+  $('figma-motion-save-hint').textContent=inspection?.saveReason||'';
+  $('figma-motion-close').disabled=Boolean(current&&panel.busy==='apply');
+  $('figma-motion-refresh').disabled=!ready;
+  $('figma-motion-preset').disabled=!ready||!panel.presets.length;
+  $('figma-motion-play').disabled=!ready||!preset;
+  $('figma-motion-apply').disabled=!ready||!preset||inspection?.canApply!==true;
+  $('figma-motion-name').disabled=!ready||inspection?.canSave!==true;
+  $('figma-motion-save').disabled=$('figma-motion-name').disabled||!$('figma-motion-name').value.trim();
+}
+function verifiedMotionTracks(tracks){
+  return Array.isArray(tracks)&&tracks.length<=5&&tracks.every(track=>Object.hasOwn(motionFields,track?.field)&&
+    Array.isArray(track.keyframes)&&track.keyframes.length>0&&track.keyframes.length<=200&&track.keyframes.every((frame,index)=>
+      Number.isFinite(frame?.time)&&frame.time>=0&&(!index||frame.time>track.keyframes[index-1].time)&&
+      Number.isFinite(frame.value)&&Object.hasOwn(motionEasing,frame.easing)));
+}
+function verifiedMotionPreset(preset){
+  return typeof preset?.id==='string'&&typeof preset.name==='string'&&verifiedMotionTracks(preset.tracks)&&preset.tracks.length>0;
+}
+function acceptMotionInspection(panel,result){
+  if(result?.target?.fileKey!==panel.target.fileKey||result.target.id!==panel.target.nodeId||
+     typeof result.target.name!=='string'||typeof result.revision!=='string'||!result.revision||!verifiedMotionTracks(result.tracks))
+    throw Error('Figma 返回的动效结果与当前选区不匹配。');
+  panel.inspection=result;
+  $('figma-motion-target').textContent=result.target.name||result.target.id;
+}
+async function runMotion(panel,action,details={}){
+  if(!panel||!isCurrentMotion(panel)||panel.busy)return;
+  panel.busy=action;
+  stopMotionPreview(panel);
+  motionFeedback({inspect:'正在读取…',apply:'正在写入 Figma…',save:'正在保存预设…'}[action]);
+  renderMotionControls();
+  const route='/__local/figma/motion?'+query();
+  const signal=AbortSignal.any([panel.controller.signal,AbortSignal.timeout(45000)]);
+  const {fileKey,nodeId}=panel.target;
+  try{
+    const request=api(route,{method:'POST',body:JSON.stringify({action,fileKey,nodeId,...details}),signal});
+    if(action==='inspect'){
+      const [inspection,library]=await Promise.allSettled([request,api(route,{signal})]);
+      if(!isCurrentMotion(panel))return;
+      if(library.status==='fulfilled'){
+        if(!Array.isArray(library.value.presets)||!library.value.presets.every(verifiedMotionPreset))throw Error('未能读取有效的动效预设。');
+        installMotionPresets(panel,library.value.presets);
+      }
+      if(inspection.status==='rejected')throw inspection.reason;
+      acceptMotionInspection(panel,inspection.value);
+      if(library.status==='rejected')throw library.reason;
+      motionFeedback('');
+      return;
+    }
+    const result=await request;
+    if(!isCurrentMotion(panel))return;
+    if(action==='apply'){
+      if(result.applied!==true||!Array.isArray(result.mutatedNodeIds)||!result.mutatedNodeIds.includes(nodeId))throw Error('Figma 尚未确认动效写入。');
+      acceptMotionInspection(panel,result);
+      motionFeedback(`Figma 已确认写入 ${result.target.name||nodeId} 的动效。`);
+    }else{
+      if(!verifiedMotionPreset(result.preset))throw Error('未收到有效的预设保存结果。');
+      installMotionPresets(panel,[...panel.presets.filter(preset=>preset.id!==result.preset.id),result.preset]);
+      $('figma-motion-preset').value=result.preset.id;
+      $('figma-motion-name').value='';
+      motionFeedback(`已保存预设「${result.preset.name}」。`);
+    }
+  }catch(error){
+    if(!isCurrentMotion(panel))return;
+    if(action==='apply'||action==='inspect'||error.status===409)panel.inspection=null;
+    const timedOut=signal.aborted||error.name==='TimeoutError';
+    motionFeedback(timedOut?(action==='apply'?'未及时收到 Figma 回执，请先读取原稿轨道核对。':'动效请求超时，请重新读取。'):error.message,true);
+  }finally{
+    if(motionPanel===panel){panel.busy='';renderMotionControls();}
+  }
+}
+async function openFigmaMotion(){
+  const target=selectedMotionTarget();
+  if(!target||motionPanel)return;
+  const panel={target,controller:new AbortController(),presets:[],animations:[],busy:'',inspection:null};
+  motionPanel=panel;
+  if(!await showDialog('figma-motion-dialog')){motionPanel=null;return;}
+  if(!isCurrentMotion(panel)){$('figma-motion-dialog').close();return;}
+  $('figma-motion-target').textContent=nativeProbe.context.nodes[0]?.name||target.nodeId;
+  $('figma-motion-name').value='';
+  installMotionPresets(panel,[]);
+  await runMotion(panel,'inspect');
+}
+function playMotionPreview(){
+  const panel=motionPanel,preset=panel&&currentMotionPreset(panel);
+  if(!preset||!isCurrentMotion(panel)||panel.busy)return;
+  stopMotionPreview(panel);
+  const sample=$('figma-motion-sample'),duration=motionDuration(preset.tracks);
+  if(!sample.animate||!duration)return;
+  for(const track of preset.tracks){
+    const source=[...track.keyframes];
+    if(source[0].time>0)source.unshift({...source[0],time:0,easing:'HOLD'});
+    if(source.at(-1).time<duration)source.push({...source.at(-1),time:duration,easing:'HOLD'});
+    const frames=source.map((frame,index)=>({
+      ...motionFields[track.field][1](frame.value), offset:frame.time/duration,
+      easing:motionEasing[source[index+1]?.easing]||'linear',
+    }));
+    panel.animations.push(sample.animate(frames,{duration:duration*1000,composite:track.field==='OPACITY'?'replace':'add'}));
+  }
+}
+$('open-figma-motion').onclick=openFigmaMotion;
+$('figma-motion-refresh').onclick=()=>runMotion(motionPanel,'inspect');
+$('figma-motion-preset').onchange=()=>{if(motionPanel)stopMotionPreview(motionPanel);renderMotionControls();};
+$('figma-motion-name').oninput=renderMotionControls;
+$('figma-motion-play').onclick=playMotionPreview;
+$('figma-motion-apply').onclick=()=>{
+  if(!motionPanel||$('figma-motion-apply').disabled)return;
+  return runMotion(motionPanel,'apply',{presetId:currentMotionPreset(motionPanel).id,revision:motionPanel.inspection.revision});
+};
+$('figma-motion-save').onclick=()=>{
+  if(!motionPanel||$('figma-motion-save').disabled)return;
+  return runMotion(motionPanel,'save',{name:$('figma-motion-name').value.trim(),revision:motionPanel.inspection.revision});
+};
+$('figma-motion-dialog').oncancel=event=>{if(motionPanel?.busy==='apply'&&!motionPanel.invalid)event.preventDefault();};
+$('figma-motion-dialog').onclose=()=>{
+  const panel=motionPanel;
+  motionPanel=null;
+  if(panel){panel.controller.abort();stopMotionPreview(panel);}
 };
 $('copy-figma-html').onclick=copyFigmaHTML;
 $('figma-html-dialog').onclose=()=>{$('figma-html-source').value='';};
@@ -1001,6 +1179,7 @@ async function initialize(){
 new ResizeObserver(()=>{if(directNative)void updateDirectHost();else emit('host-request',{action:'layout'});}).observe($('figma-native-host'));
 addEventListener('visibilitychange',()=>{
   renderExportControls();
+  renderMotionControls();
   if(document.hidden){if(directNative)void directNative.hide();else emit('host-request',{action:'hide'});}
   else if(!document.querySelector('dialog[open]'))void hostRequest('show');
 });
@@ -1008,6 +1187,7 @@ addEventListener('pagehide',()=>{
   disposed=true;
   cancelBridgePoll();
   selectionExport?.controller.abort();
+  motionPanel?.controller.abort();
   clearNativeLink();
   if(directNative)void directNative.hide();else emit('host-request',{action:'hide'});
   emit('context',{fileKey:'',sessionId:'',targetNodeIds:[]});

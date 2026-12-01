@@ -14,7 +14,7 @@
 <header><form id="open-form"><span class="brand">Figma</span><input id="file-url" type="url" aria-label="Figma 文件链接" placeholder="粘贴 Figma 文件链接，或打开 Figma 最近文件" autocomplete="off"><button class="primary" id="open-file">打开</button></form><button id="open-external">在 Figma 打开 ↗</button><button id="login-figma-web" hidden>连接 Figma</button><button id="connect-oauth" disabled>连接 Figma 账号</button><button id="verify-oauth" hidden>验证设计稿</button><button id="connect-bridge" title="在当前设计稿中运行 Astrix Bridge 插件并配对">连接写入插件</button></header>
 <div class="statusbar"><span id="host-status" role="status">正在检测桌面宿主…</span><span id="oauth-status" role="status" title="文件读取授权用于列出和验证 Figma 文件。画布登录和聊天写入有各自的连接状态。">正在检查文件读取授权…</span><span id="bridge-status" title="写入插件连接到当前稿件后，Astrix 才能读取选区并写入图层。">正在检查写入插件…</span><span id="ai-status" title="允许右侧聊天修改图层。使用时还需为当前稿件连接写入插件。">正在检查聊天写入权限…</span><button id="plugin-folder">插件目录</button></div>
 <main id="figma-native-host" data-m0-figma-host><div id="browser-placeholder"><div class="figma-symbol">F</div><h1 id="workspace-title">在真实 Figma 中设计</h1><p id="host-description">桌面版会在这里显示原生 Figma 页面、图层树和属性面板。</p><p id="workspace-help">网页端请在 Figma 中打开文件，运行 Bridge 后连接本工作区。</p><a id="choose-project" class="primary" href="/home" target="_top" hidden style="padding:9px 15px;border-radius:6px;text-decoration:none">创建或选择项目</a><button id="placeholder-open" class="primary">在 Figma 打开 ↗</button><p class="subtle">使用你自己的 Figma 账户正常登录。设计修改由目标文件内的插件执行并返回真实回执。</p></div></main>
-<footer><div><strong id="selection-title">正在读取当前稿件的选区</strong><span id="selection-summary">选区上下文会显示在这里，并传入当前项目的聊天。</span><span id="figma-export-status" role="status" hidden></span></div><select id="session-select" aria-label="当前文件 Bridge 会话" hidden></select><button id="refresh-selection">刷新选区</button><button id="edit-selection" disabled>操作选区</button><button id="copy-figma-html" title="将当前选中的一个 Figma 图层导出为静态 HTML" disabled>复制 HTML</button><button id="export-figma-assets" title="下载所选 Figma 图层的 PNG 或 SVG" disabled>导出素材</button><button id="generate-krn" class="primary" disabled>生成原 KRN 代码</button></footer>
+<footer><div><strong id="selection-title">正在读取当前稿件的选区</strong><span id="selection-summary">选区上下文会显示在这里，并传入当前项目的聊天。</span><span id="figma-export-status" role="status" hidden></span></div><select id="session-select" aria-label="当前文件 Bridge 会话" hidden></select><button id="refresh-selection">刷新选区</button><button id="edit-selection" disabled>操作选区</button><button id="open-figma-motion" type="button" title="选择一个已通过 Figma 官方连接验证的可编辑图层" hidden disabled>动效</button><button id="copy-figma-html" title="将当前选中的一个 Figma 图层导出为静态 HTML" disabled>复制 HTML</button><button id="export-figma-assets" title="下载所选 Figma 图层的 PNG 或 SVG" disabled>导出素材</button><button id="generate-krn" class="primary" disabled>生成原 KRN 代码</button></footer>
   </section>
   <section id="design-skills-panel" class="design-pane" aria-label="技能库" hidden>
     <iframe id="design-skills-frame" title="Astrix 技能库"></iframe>
@@ -64,5 +64,31 @@
     <button id="export-figma-svg" type="button">下载 SVG</button>
   </div>
   <p id="figma-assets-feedback" role="status"></p>
+</dialog>
+<dialog id="figma-motion-dialog" aria-labelledby="figma-motion-title">
+  <div class="dialog-head"><h2 id="figma-motion-title">图层动效</h2><button id="figma-motion-close" data-close="figma-motion-dialog" aria-label="关闭动效面板">×</button></div>
+  <div class="motion-target">
+    <div><strong id="figma-motion-target"></strong><p id="figma-motion-tracks"></p></div>
+    <button id="figma-motion-refresh" type="button">读取轨道</button>
+  </div>
+  <label for="figma-motion-preset">选择动效预设</label>
+  <select id="figma-motion-preset"></select>
+  <p id="figma-motion-preset-info" class="subtle"></p>
+  <div class="motion-preview">
+    <div class="motion-preview-stage" aria-hidden="true"><div id="figma-motion-sample"></div></div>
+    <button id="figma-motion-play" type="button">示意预览</button>
+  </div>
+  <p id="figma-motion-apply-hint" class="subtle"></p>
+  <button id="figma-motion-apply" class="primary" type="button">应用到图层</button>
+  <details class="motion-save">
+    <summary>保存当前轨道为本项目预设</summary>
+    <label for="figma-motion-name">预设名称</label>
+    <div class="motion-save-row">
+      <input id="figma-motion-name" maxlength="80" autocomplete="off">
+      <button id="figma-motion-save" type="button">保存预设</button>
+    </div>
+    <p id="figma-motion-save-hint" class="subtle"></p>
+  </details>
+  <p id="figma-motion-feedback" role="status"></p>
 </dialog>
 <script type="module" src="/figma-workspace.js"></script></body></html>

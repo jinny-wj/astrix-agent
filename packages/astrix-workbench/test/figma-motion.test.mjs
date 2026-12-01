@@ -1,0 +1,210 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {runInNewContext} from 'node:vm';
+import {createWorkbenchApplication} from '../../../网页端/workbench/server/application.mjs';
+import {createFigmaMotion} from '../../../网页端/workbench/server/figma-motion.mjs';
+
+const projectId='1';
+const nodeId='1:2';
+const fileKey='FixtureMotionFile';
+const url=`https://www.figma.com/design/${fileKey}/Test?node-id=1-2`;
+const target={fileKey,nodeId};
+
+async function fixture(t){
+  const dataDir=await fs.mkdtemp(path.join(os.tmpdir(),'astrix-motion-'));
+  t.after(()=>fs.rm(dataDir,{recursive:true,force:true}));
+  let beforeDispatch=()=>{},writes=0,ignoreWrite=false,unavailable=false;
+  const requests=[];
+  const binding={projectId,fileKey,url};
+  const workspaceService={async get(id){return {...binding,projectId:id};}};
+  const page={id:'0:1',type:'PAGE'};
+  const parent={id:'1:1',type:'FRAME',parent:page};
+  const node={id:nodeId,name:'测试矩形',type:'RECTANGLE',opacity:0.8,parent,
+    animationStyles:[],timelines:[{id:'1:1',duration:0.2}],
+    tracks:{},
+    get manualKeyframeTracks(){if(unavailable)throw Error('"manualKeyframeTracks" is not a supported API');return this.tracks;},
+    applyManualKeyframeTrack(field,track){
+      writes++;
+      if(ignoreWrite)return;
+      assert.equal(field.type,'PROPERTY');
+      this.tracks[field.name]={...track,id:track.id??`track-${writes}`,baseValue:track.baseValue??{type:'FLOAT',value:0.8},
+        keyframes:track.keyframes.map((key,index)=>({...key,id:`frame-${writes}-${index}`}))};
+    },
+    setTimelineDuration(id,duration){assert.equal(this.timelines[0].id,id);this.timelines[0].duration=duration;},
+  };
+  const mcp={async use(request){
+    await beforeDispatch(request);
+    await request.beforeCall();
+    requests.push(request);
+    const output=await runInNewContext('(async()=>{'+request.code+'})()',{
+      figma:{getNodeByIdAsync:async id=>id===node.id?node:null},
+    });
+    return JSON.parse(JSON.stringify(output,(_key,value)=>value&&typeof value==='object'&&!Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])) : value));
+  }};
+  const manager=()=>createFigmaMotion({workspaceService,mcp,dataDir});
+  return {dataDir,binding,node,mcp,requests,manager,service:manager(),
+    get writes(){return writes;},
+    beforeDispatch(callback){beforeDispatch=callback;},
+    ignoreWrite(){ignoreWrite=true;},
+    setUnavailable(){unavailable=true;},
+  };
+}
+
+function animated(value){
+  return {id:'fixture-existing',baseValue:{type:'FLOAT',value:0.8},keyframes:[
+    {id:'existing-1',timelinePosition:0,value:{type:'FLOAT',value},easing:{type:'LINEAR'}},
+    {id:'existing-2',timelinePosition:0.2,value:{type:'FLOAT',value:0.9},easing:{type:'EASE_OUT'}},
+  ]};
+}
+
+const inspect=f=>f.service.perform(projectId,{action:'inspect',...target});
+const fade=(f,revision)=>f.service.perform(projectId,{action:'apply',...target,revision,presetId:'astrix-fade-in'});
+
+test('applies a native preset, extends its timeline when needed and verifies real keyframes',async t=>{
+  const f=await fixture(t);
+  const rotation=animated(10);
+  const opacity=animated(0.5);
+  f.node.tracks={OPACITY:opacity,ROTATION:rotation,fills:{0:{id:'unrelated-fill'}}};
+  const before=await inspect(f);
+  assert.deepEqual(before.target,{id:nodeId,name:'测试矩形',fileKey});
+  assert.equal(before.canApply,true);
+  assert.equal(before.canSave,false);
+  assert.equal(f.writes,0);
+
+  const applied=await fade(f,before.revision);
+  assert.equal(applied.applied,true);
+  assert.deepEqual(applied.mutatedNodeIds,[nodeId,'1:1']);
+  assert.deepEqual(applied.tracks[0].keyframes,[{time:0,value:0,easing:'LINEAR'},{time:0.45,value:1,easing:'EASE_OUT'}]);
+  assert.equal(f.node.opacity,0.8);
+  assert.equal(f.node.tracks.OPACITY.id,opacity.id);
+  assert.deepEqual(f.node.tracks.OPACITY.baseValue,opacity.baseValue);
+  assert.strictEqual(f.node.tracks.ROTATION,rotation);
+  assert.equal(f.node.tracks.fills[0].id,'unrelated-fill');
+  assert.equal(f.node.timelines[0].duration,0.45);
+  assert.equal(f.requests[0].skillNames,'figma-use,figma-use-motion');
+  assert.equal(f.requests[1].skillNames,'figma-use,figma-use-motion,figma-generate-design');
+  await assert.rejects(fade(f,before.revision),/已变化/);
+  assert.equal(f.writes,1);
+});
+
+test('a changed local selection or a remotely changed track never consumes an earlier motion revision',async t=>{
+  const f=await fixture(t);
+  const before=await inspect(f);
+  f.beforeDispatch(()=>{f.binding.url=url.replace('1-2','1-3');});
+  await assert.rejects(fade(f,before.revision),/选区已变化/);
+  assert.equal(f.requests.length,1);
+  assert.equal(f.writes,0);
+
+  f.binding.url=url;
+  f.beforeDispatch(()=>{});
+  f.node.tracks.OPACITY=animated(0.5);
+  await assert.rejects(fade(f,before.revision),/轨道或目标图层已变化/);
+  assert.equal(f.writes,0);
+  await assert.rejects(f.service.perform('2',{action:'apply',...target,revision:before.revision,presetId:'astrix-fade-in'}),/重新读取/);
+});
+
+test('preserves combined-axis tracks and refuses writes without a verified result',async t=>{
+  const f=await fixture(t);
+  f.node.tracks.TRANSLATION_XY={keyframes:[]};
+  const before=await inspect(f);
+  await assert.rejects(f.service.perform(projectId,{action:'apply',...target,revision:before.revision,presetId:'astrix-slide-in'}),/冲突/);
+  assert.equal(f.writes,0);
+
+  f.ignoreWrite();
+  await assert.rejects(fade(f,before.revision),/尚未确认/);
+  assert.equal(f.writes,1);
+  assert.equal(f.node.tracks.OPACITY,undefined);
+});
+
+test('saves complete selected tracks per project and serializes concurrent library changes',async t=>{
+  const f=await fixture(t);
+  f.node.tracks.OPACITY=animated(0.4);
+  const before=await inspect(f);
+  const save=name=>f.service.perform(projectId,{action:'save',...target,revision:before.revision,name});
+  const [first,second,retry]=await Promise.all([save('淡入变体'),save('个人示例'),save('淡入变体')]);
+  assert.equal(first.preset.id,retry.preset.id);
+  const restored=await f.manager().list(projectId);
+  assert.deepEqual(new Set(restored.presets.filter(preset=>preset.source==='saved')),new Set([first.preset,second.preset]));
+  assert.equal((await f.manager().list('2')).presets.some(preset=>preset.source==='saved'),false);
+  assert.equal(f.writes,0);
+
+  f.node.animationStyles=[{id:'complex-asset-style'}];
+  const complex=await inspect(f);
+  assert.equal(complex.canSave,false);
+  await assert.rejects(f.service.perform(projectId,{action:'save',...target,revision:complex.revision,name:'复杂动画'}),/无法完整收录/);
+});
+
+test('handles branches, locked targets and a Figma account without Motion beta',async t=>{
+  const f=await fixture(t);
+  f.binding.fileKey='FixtureMotionBranch';
+  f.binding.url=`https://www.figma.com/design/${fileKey}/branch/${f.binding.fileKey}/Review?node-id=1-2`;
+  const branch=await f.service.perform(projectId,{action:'inspect',fileKey:f.binding.fileKey,nodeId});
+  assert.equal(branch.target.fileKey,f.binding.fileKey);
+  assert.equal(f.requests[0].fileKey,f.binding.fileKey);
+  await assert.rejects(inspect(f),/选区已变化/);
+
+  f.binding.fileKey=fileKey;f.binding.url=url;
+  f.node.parent.locked=true;
+  const locked=await inspect(f);
+  assert.equal(locked.canApply,false);
+  assert.match(locked.reason,/解锁/);
+  await assert.rejects(fade(f,locked.revision),/未锁定/);
+  assert.equal(f.writes,0);
+
+  f.setUnavailable();
+  await assert.rejects(inspect(f),error=>error.status===422&&/未开放/.test(error.message));
+});
+
+test('allows a standalone rectangle with a timeline and guards a top-level frame',async t=>{
+  const f=await fixture(t);
+  f.node.parent={id:'0:1',type:'PAGE'};
+  const rectangle=await inspect(f);
+  assert.equal(rectangle.canApply,true);
+  await fade(f,rectangle.revision);
+  assert.equal(f.writes,1);
+  f.node.type='FRAME';
+  const frame=await inspect(f);
+  assert.equal(frame.canApply,false);
+  await assert.rejects(fade(f,frame.revision),/未锁定/);
+  assert.equal(f.writes,1);
+});
+
+test('rejects the live Figma sentinel timeline instead of advertising editable motion',async t=>{
+  const f=await fixture(t);
+  f.node.parent={id:'0:1',type:'PAGE'};
+  f.node.timelines=[{id:'-1:-1',duration:0}];
+  const sentinel=await inspect(f);
+  assert.equal(sentinel.canApply,false);
+  assert.match(sentinel.reason,/动效时间轴/);
+  await assert.rejects(fade(f,sentinel.revision),/动效时间轴/);
+  assert.equal(f.writes,0);
+});
+
+test('the desktop HTTP entry point binds inspect and apply to the selected project and rejects foreign origins',async t=>{
+  const f=await fixture(t);
+  const application=createWorkbenchApplication({dataDir:f.dataDir,workspaceRoot:path.join(f.dataDir,'workspace'),surface:'desktop',figmaCodexMcp:f.mcp});
+  const server=http.createServer((req,res)=>{void application.handle(req,res);});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(async()=>{await application.close();await new Promise(resolve=>server.close(resolve));});
+  const root=`http://127.0.0.1:${server.address().port}`;
+  const project=application.api.createProject({projectName:'Motion fixture'});
+  const query=`?projectId=${project.id}`;
+  const send=(route,method,body,headers={})=>fetch(root+route+query,{method,headers:{'content-type':'application/json',...headers},
+    ...(body&&{body:JSON.stringify(body)})});
+  assert.equal((await send('/__local/figma/workspace','PUT',{url})).status,200);
+  const presets=await (await send('/__local/figma/motion','GET')).json();
+  assert.equal(presets.presets[0].id,'astrix-fade-in');
+  const state=await (await send('/__local/figma/motion','POST',{action:'inspect',...target})).json();
+  assert.ok(state.revision);
+  const applicationRequest={action:'apply',...target,revision:state.revision,presetId:'astrix-fade-in'};
+  assert.equal((await send('/__local/figma/motion','POST',applicationRequest,{origin:'https://outside.test'})).status,403);
+  assert.equal(f.writes,0);
+  const result=await (await send('/__local/figma/motion','POST',applicationRequest)).json();
+  assert.equal(result.applied,true);
+  assert.deepEqual(result.mutatedNodeIds,[nodeId,'1:1']);
+});

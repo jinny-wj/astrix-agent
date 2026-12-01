@@ -287,7 +287,7 @@ export function createFigmaCodexMcp({env=process.env,resolveCli=findCodexCli}={}
     async use({fileKey,code,description,skillNames,beforeCall,signal}={}){
       if(typeof fileKey!=='string'||!serverId.test(fileKey)||typeof code!=='string'||!code.trim()||Buffer.byteLength(code)>1048576||typeof description!=='string'||!description.trim()||description.length>1000)throw failure('需要有效的 Figma 文件标识、操作脚本和说明。','FIGMA_MCP_INVALID_INPUT',400);
       const skills=typeof skillNames==='string'?skillNames.split(',').map(value=>value.trim()):skillNames;
-      if(skills!==undefined&&(!Array.isArray(skills)||skills.some(value=>!['figma-use','figma-generate-design'].includes(value))))throw failure('Figma 操作的技能标识无效。','FIGMA_MCP_INVALID_INPUT',400);
+      if(skills!==undefined&&(!Array.isArray(skills)||skills.some(value=>!['figma-use','figma-generate-design','figma-use-motion'].includes(value))))throw failure('Figma 操作的技能标识无效。','FIGMA_MCP_INVALID_INPUT',400);
       return runFigma(async({call,tools,useTool})=>{
         const properties=useTool.inputSchema.properties;
         const args={fileKey,code,description};

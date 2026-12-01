@@ -16,6 +16,7 @@ import {createCanvasService} from './canvas.mjs';
 import {createFigmaBridge} from './figma-bridge.mjs';
 import {createFigmaWorkspace} from './figma-workspace.mjs';
 import {createFigmaNativeAgent} from './figma-native-agent.mjs';
+import {createFigmaMotion} from './figma-motion.mjs';
 import {createFigmaCodexMcp} from './figma-codex-mcp.mjs';
 import {createFigmaCatalogOpen,figmaCatalogLaunchURL} from './figma-catalog-open.mjs';
 import {createCanvasCollaboration} from './canvas-collaboration.mjs';
@@ -53,8 +54,9 @@ const preview=createPreview({getWorkspace:()=>api?.state.workspace||workspaceRoo
 const canvas=createCanvasService({api,getWorkspace:()=>api.state.workspace||workspaceRoot});
 figmaBridge=createFigmaBridge({dataDir,port,resolveProject:projectId=>api.findProject(projectId)});
 figmaWorkspace=createFigmaWorkspace({api,canvas,bridge:figmaBridge,port,dataDir});
-if(surface==='desktop')nativeFigmaAgent=createFigmaNativeAgent({workspaceService:figmaWorkspace,
-  mcp:options.figmaCodexMcp||createFigmaCodexMcp()});
+const figmaMcp=surface==='desktop'?(options.figmaCodexMcp||createFigmaCodexMcp()):null;
+if(figmaMcp)nativeFigmaAgent=createFigmaNativeAgent({workspaceService:figmaWorkspace,mcp:figmaMcp});
+const figmaMotion=figmaMcp&&createFigmaMotion({workspaceService:figmaWorkspace,mcp:figmaMcp,dataDir});
 let resolveFigmaCatalogFile=options.resolveFigmaCatalogFile;
 const figmaCatalogOpen=createFigmaCatalogOpen({api,workspace:figmaWorkspace,resolveFile:(request,response,url)=>{
   if(typeof resolveFigmaCatalogFile!=='function')throw Object.assign(new Error('Figma 文件连接尚未就绪，请刷新后重试'),{status:503});
@@ -171,6 +173,20 @@ async function handle(req,res) {
           resolveNode:figmaNodeReader(req,res),
         });
         if(!res.destroyed)return json(res,context?{available:true,context}:{available:false});
+      }finally{res.removeListener('close',onClose);}
+    }
+    if(url.pathname==='/__local/figma/motion'){
+      if(!figmaMotion)return json(res,{error:'请在 Astrix 客户端操作 Figma 动效。'},403);
+      if(!['GET','POST'].includes(req.method))return json(res,{error:'Method not allowed'},405);
+      if(url.searchParams.getAll('projectId').length!==1)return json(res,{error:'请先打开明确的 Astrix 项目。'},400);
+      const projectId=url.searchParams.get('projectId');
+      if(req.method==='GET')return json(res,await figmaMotion.list(projectId));
+      const controller=new AbortController();
+      const onClose=()=>{if(!res.writableEnded)controller.abort();};
+      res.once('close',onClose);
+      try{
+        const result=await figmaMotion.perform(projectId,body,controller.signal);
+        if(!res.destroyed)return json(res,result);
       }finally{res.removeListener('close',onClose);}
     }
     if(url.pathname==='/__local/figma/metadata'){
