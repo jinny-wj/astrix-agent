@@ -390,7 +390,23 @@ class FigmaHostManager {
     else popup.hide();
   }
   getPendingDraft() {
-    return this.draftFlight || this.pendingDraft;
+    return this.draftFlight || (this.pendingDraft && this.checkPendingDraftBinding());
+  }
+  async checkPendingDraftBinding() {
+    const draft = this.pendingDraft;
+    if (!draft || this.disposed) return draft;
+    const url = new URL('/__local/figma/workspace/drafts', this.baseURL);
+    url.searchParams.set('fileKey', draft.fileKey);
+    try {
+      const signal = AbortSignal.timeout(2000);
+      const response = await this.fetch(url, {headers:{Origin:this.baseURL.origin},cache:'no-store',redirect:'error',signal});
+      if (response.status === 200) {
+        const result = await response.json();
+        if (!signal.aborted && !this.disposed && this.pendingDraft === draft &&
+            result?.fileKey === draft.fileKey && result.bound === true) this.pendingDraft = null;
+      }
+    } catch { /* Without a persisted binding, keep the exact draft available for retry. */ }
+    return this.pendingDraft;
   }
   makeDraftWindow() {
     if (this.disposed) throw new Error('Figma 网页宿主已关闭');
@@ -467,7 +483,7 @@ class FigmaHostManager {
   }
   adoptDraftView(url) {
     const stage = this.pendingDraftView;
-    if (!stage || this.hasLivePage() || !sameLoadTarget(url, this.pendingDraft?.url)) return false;
+    if (!stage || this.hasLivePage() || !sameLoadTarget(url, stage.draft.url)) return false;
     const {contents} = stage;
     const currentURL = contents.isDestroyed() ? null : contents.getURL();
     if (stage.failed || stage.popup.isDestroyed() || !sameLoadTarget(url, currentURL)) return false;
@@ -487,8 +503,10 @@ class FigmaHostManager {
   }
   createDraft() {
     if (this.draftFlight) return this.draftFlight;
-    if (this.pendingDraft) return Promise.resolve(this.pendingDraft);
     this.draftFlight = (async () => {
+      const pending = await this.checkPendingDraftBinding();
+      if (pending) return pending;
+      this.releasePendingDraftView();
       // The editor uses the same cookie partition as the recent account check.
       // Figma still authenticates the draft request and can require sign-in.
       if (this.loginFlight || Date.now() >= this.draftSignInUntil) await this.login();
@@ -517,8 +535,11 @@ class FigmaHostManager {
         this.pendingDraft = draft;
         if (!this.hasLivePage() && !this.disposed && !popup.isDestroyed() && !stage.failed) {
           popup.hide();
+          stage.draft = draft;
           this.pendingDraftView = stage;
-          stage.expiry = setTimeout(() => this.releasePendingDraftView(), DRAFT_VIEW_HANDOFF_MS);
+          stage.expiry = setTimeout(() => {
+            if (this.pendingDraftView === stage) this.releasePendingDraftView();
+          }, DRAFT_VIEW_HANDOFF_MS);
           stage.expiry.unref?.();
         }
         return draft;
@@ -825,7 +846,7 @@ class FigmaHostManager {
     this.visible = true;
     this.bounds = nextBounds;
     if(this.adoptDraftView(nextURL)){this.emit();return this.status();}
-    if(sameLoadTarget(nextURL,this.pendingDraft?.url))this.releasePendingDraftView();
+    if(sameLoadTarget(nextURL,this.pendingDraftView?.draft.url))this.releasePendingDraftView();
     const reuseView=this.hasLivePage();
     this.initialize();
     const inFlight = reuseView && this.loading && (sameLoadTarget(nextURL,this.initialNavigationURL) || sameLoadTarget(nextURL,this.requestedURL));
@@ -876,8 +897,6 @@ class FigmaHostManager {
       this.viewAttached=true;
       this.view.setVisible(true);
     }
-    if(!this.loading&&this.projectId&&this.pendingDraft&&
-      draftFromURL(this.committedURL)?.fileKey===this.pendingDraft.fileKey)this.pendingDraft=null;
   }
   async openExternal(url){const target=normalizeFigmaURL(url||this.url||DEFAULT_URL);await this.electron.shell.openExternal(target);return{opened:true,url:target};}
   async revealBridgePlugin({projectId}={}){

@@ -6,7 +6,8 @@ const layout=getLayout();
 const {app,session:electronSession}=require('electron');
 const {mkdtempSync,rmSync}=require('node:fs'),os=require('node:os');
 const fs=require('node:fs/promises'),path=require('node:path');
-const checkDraftHandoff=process.argv.includes('--draft-handoff');
+const checkDraftOpenRecovery=process.argv.includes('--draft-open-recovery');
+const checkDraftHandoff=checkDraftOpenRecovery||process.argv.includes('--draft-handoff');
 const root=path.resolve(__dirname,'..'),port=checkDraftHandoff?4362:4361,origin='http://127.0.0.1:'+port;
 const checkDesignPanelsOnly=process.argv.includes('--design-panels');
 const captureScreenshots=!checkDraftHandoff&&!process.argv.includes('--skip-screenshots');
@@ -41,6 +42,10 @@ function installDraftFixture(){
   const {PARTITION}=require('../desktop/figma-host.cjs');
   const filesURL='https://www.figma.com/files/recent',shortcutURL='https://figma.new/';
   const fileKey='AstrixDraftHandoffFixture001',draftURL=`https://www.figma.com/design/${fileKey}/Astrix-Test-Draft`;
+  const blockedKey='AstrixDraftBlockedFixture002',nextKey='AstrixDraftFollowingFixture003';
+  const blockedURL='https://www.figma.com/design/'+blockedKey,nextURL='https://www.figma.com/design/'+nextKey;
+  const drafts=new Map([[draftURL,'draft']]);
+  if(checkDraftOpenRecovery){drafts.set(blockedURL,'blocked');drafts.set(nextURL,'following');}
   const requests=[],navigations=[];
   const fixtureCookie={name:'astrix_draft_fixture',value:'signed-in'};
   let partition;
@@ -58,7 +63,7 @@ function installDraftFixture(){
     electronSession.defaultSession.protocol.handle('https',deny);
     partition.protocol.handle('https',async incoming=>{
       const {method,url}=incoming;
-      const route=url===filesURL?'files':url===shortcutURL?'shortcut':url===draftURL?'draft':null;
+      const route=url===filesURL?'files':url===shortcutURL?'shortcut':drafts.get(url);
       // The fixture intentionally denies everything else in this isolated partition.
       // A bad route must never reach the network or create a real Figma draft.
       if(!route||method!=='GET')return deny();
@@ -68,8 +73,14 @@ function installDraftFixture(){
         .some(cookie=>cookie.value===fixtureCookie.value);
       requests.push({route,method,signedIn});
       const headers={'cache-control':'no-store'};
-      if(route==='shortcut')return new Response(null,{status:302,headers:{...headers,location:draftURL}});
+      if(route==='shortcut'){
+        const created=[...drafts.keys()][requests.filter(request=>request.route==='shortcut').length-1];
+        return created?new Response(null,{status:302,headers:{...headers,location:created}}):deny();
+      }
       if(!signedIn)return new Response(null,{status:401,headers});
+      // The staging window receives the committed draft first. The ordinary
+      // editor reuses an existing view and receives an HTTP failure on open.
+      if(route==='blocked'&&requests.filter(request=>request.route===route).length>1)return deny();
       const title=route==='draft'?'Astrix draft handoff fixture':'Figma signed-in fixture';
       const html=`<!doctype html><meta charset="utf-8"><title>${title}</title>
         <link rel="icon" href="data:,"><main data-draft-fixture="${route}">${title}</main>`;
@@ -78,7 +89,7 @@ function installDraftFixture(){
     await partition.cookies.set({url:filesURL,...fixtureCookie,path:'/',
       secure:true,httpOnly:true,sameSite:'lax'});
   });
-  return {ready,shortcutURL,draftURL,fileKey,requests,navigations,usesPartition:contents=>contents.session===partition};
+  return {ready,shortcutURL,draftURL,fileKey,blockedKey,nextKey,nextURL,requests,navigations,usesPartition:contents=>contents.session===partition};
 }
 const draftFixture=checkDraftHandoff?installDraftFixture():null;
 if(draftFixture){
@@ -155,6 +166,36 @@ async function checkDraftCreationHandoff(){
     finalProjects.some(project=>String(project.id)===projectId&&project.latestSessionId===sessionId)&&
     requests.filter(request=>request.route==='shortcut').length===1;
   if(!Object.values(report.assertions).every(Boolean))throw Error('A Figma draft handoff assertion failed');
+}
+
+async function checkFailedDraftOpenRecovery(){
+  const host=win.figmaHost,{blockedKey,nextKey,nextURL,requests}=draftFixture;
+  async function startNewDraft(){
+    await main(`void window.open(${JSON.stringify(origin+'/home')}, '_blank')`);
+    await until(()=>win.webContents.getURL()===origin+'/home'&&!win.webContents.isLoadingMainFrame(),'Return to Astrix Home');
+    await until(()=>main(`(()=>{
+      const button=document.querySelector('.catalog-create');
+      return button?.offsetWidth>0&&!button.disabled&&button.textContent.trim()==='新建设计稿';
+    })()`),'The Home button is available for another new draft',15000);
+    const listed=await request('/__local/figma/workspace/drafts');
+    await main("document.querySelector('.catalog-create').click()");
+    return listed.drafts;
+  }
+  await startNewDraft();
+  const failedProject=await until(()=>{
+    const state=host.status();
+    return state.fileKey===blockedKey&&state.error?.includes('HTTP 403')&&state.projectId;
+  },'Simulate a Figma failure after the new draft was saved locally',15000);
+  const beforeNext=await startNewDraft();
+  await until(()=>host.status().fileKey===nextKey&&host.status().visible&&host.view?.webContents.getURL()===nextURL,
+    'A new, distinct Figma draft opens after the previous failure',15000);
+  const afterNext=(await request('/__local/figma/workspace/drafts')).drafts;
+  report.assertions.failedDraftRemainsInLocalCatalog=beforeNext.some(entry=>entry.fileKey===blockedKey&&entry.projectId===failedProject)&&
+    afterNext.some(entry=>entry.fileKey===blockedKey&&entry.projectId===failedProject);
+  report.assertions.persistedFailureDoesNotBlockNewDraft=afterNext.length===beforeNext.length+1&&
+    afterNext.some(entry=>entry.fileKey===nextKey&&entry.projectId===host.status().projectId)&&
+    requests.filter(request=>request.route==='shortcut').length===3;
+  if(!Object.values(report.assertions).every(Boolean))throw Error('A Figma draft recovery assertion failed');
 }
 
 const designPanels=()=>frame(`(()=>{
@@ -1050,6 +1091,7 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   await until(()=>win.isVisible()&&main(`document.visibilityState==='visible'`),'Visible Astrix home');
   if(checkDraftHandoff){
     await checkDraftCreationHandoff();
+    if(checkDraftOpenRecovery)await checkFailedDraftOpenRecovery();
     return await finish(true);
   }
   const project=await request('/api/project/v2/create',{projectName:'真实 Figma 接线验收',mode:'design'}),session=await request('/api/session/v2/create',{projectId:project.id});report.projectId=project.id;

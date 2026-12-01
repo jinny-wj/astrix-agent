@@ -178,7 +178,10 @@ async function handle(req,res) {
       if(surface!=='desktop')return json(res,{error:'请在 Astrix 客户端中打开本地 Figma 草稿'},403);
       const fetchSite=req.headers['sec-fetch-site'];
       if(fetchSite&&!['same-origin','none'].includes(fetchSite))return json(res,{error:'Cross-origin requests are disabled'},403);
-      return json(res,req.method==='GET'?figmaWorkspace.listNativeDrafts():figmaWorkspace.resumeNativeDraft(body));
+      if(req.method==='POST')return json(res,figmaWorkspace.resumeNativeDraft(body));
+      if(url.searchParams.size===0)return json(res,figmaWorkspace.listNativeDrafts());
+      if(url.searchParams.size!==1||!url.searchParams.has('fileKey'))return json(res,{error:'请选择一个有效的 Figma 草稿文件'},400);
+      return json(res,await figmaWorkspace.proveNativeDraftBinding(url.searchParams.get('fileKey')));
     }
     if(url.pathname==='/__local/figma/native-agent'){
       if(req.method!=='GET')return json(res,{error:'Method not allowed'},405);

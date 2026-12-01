@@ -16,7 +16,18 @@ function fixture(extra={}){const session=new EventEmitter();session.webRequest={
 const event=()=>({prevented:false,preventDefault(){this.prevented=true;}});
 
 function officialWindowFixture() {
-  const f=fixture();
+  const bindingReads=[];
+  let boundDraftKey=null;
+  const bindingResponse=request=>Response.json({
+    fileKey:request.url.searchParams.get('fileKey'),
+    bound:boundDraftKey===request.url.searchParams.get('fileKey'),
+  });
+  let readBinding=bindingResponse;
+  const f=fixture({fetch:async(url,options)=>{
+    const request={url:new URL(url),options};
+    bindingReads.push(request);
+    return readBinding(request);
+  }});
   const windows=[];
   const account={signedIn:false};
   const probes=[];
@@ -87,7 +98,10 @@ function officialWindowFixture() {
       this.emit('closed');
     }
   };
-  return {...f,windows,account,probes};
+  return {...f,windows,account,probes,bindingReads,
+    setBoundDraft(key){boundDraftKey=key;},
+    setBindingResponse(read){readBinding=read;},
+  };
 }
 
 async function windowAt(f,index) {
@@ -362,21 +376,23 @@ test('figma.new launches once and resolves only a committed main-frame Figma des
   assert.equal(f.windows.length,2);
   assert.equal(f.opened.length,0);
 });
-test('a draft remains pending after leaving Home until the exact project canvas is visible',async t=>{
+test('an unbound draft stays pending after leaving Home or opening the same file in another project',async t=>{
   const f=officialWindowFixture();
   t.after(()=>f.manager.dispose());
   f.account.signedIn=true;
   await f.manager.getStatus();
   const home='http://127.0.0.1:4317/home',project='http://127.0.0.1:4317/aicode-v2?id=1';
   commitOfficialNavigation(f.window,home);
-  assert.equal(f.manager.getPendingDraft(),null);
+  assert.equal(await f.manager.getPendingDraft(),null);
+  assert.equal(f.bindingReads.length,0);
   t.mock.timers.enable({apis:['setTimeout']});
   const original=f.manager.createDraft();
   const staging=await windowAt(f,0);
   commitOfficialNavigation(f.window,project);
   t.mock.timers.tick(6_000);
   assert.equal(staging.isVisible(),false);
-  assert.equal(f.manager.getPendingDraft(),original);
+  const restoring=f.manager.getPendingDraft();
+  assert.equal(f.bindingReads.length,0);
 
   commitOfficialNavigation(f.window,home);
   assert.equal(staging.isVisible(),true);
@@ -387,6 +403,7 @@ test('a draft remains pending after leaving Home until the exact project canvas 
   const url='https://www.figma.com/design/DraftFixture123';
   commitOfficialNavigation(staging,url);
   assert.deepEqual(await original,{url,fileKey:'DraftFixture123'});
+  assert.deepEqual(await restoring,{url,fileKey:'DraftFixture123'});
   assert.equal(staging.isVisible(),false);
   assert.equal(f.manager.view,null);
   assert.deepEqual(await f.manager.createDraft(),await original);
@@ -397,18 +414,114 @@ test('a draft remains pending after leaving Home until the exact project canvas 
   const view=f.manager.view;
   assert.notEqual(view,staging.lastView);
   commitOfficialNavigation(view,branch);
-  assert.equal(f.manager.getPendingDraft().fileKey,'DraftFixture123');
+  assert.equal((await f.manager.getPendingDraft()).fileKey,'DraftFixture123');
   f.manager.show({bounds,url,projectId:'1'});
   view.webContents.emit('did-navigate',event(),url,403,'Forbidden');
-  assert.equal(f.manager.getPendingDraft().fileKey,'DraftFixture123');
+  assert.equal((await f.manager.getPendingDraft()).fileKey,'DraftFixture123');
   f.manager.show({bounds,url,projectId:'1'});
   f.manager.hide();
   commitOfficialNavigation(view,url);
-  assert.equal(f.manager.getPendingDraft().fileKey,'DraftFixture123');
-  f.manager.show({bounds,url,projectId:'1'});
+  assert.equal((await f.manager.getPendingDraft()).fileKey,'DraftFixture123');
+  commitOfficialNavigation(f.window,'http://127.0.0.1:4317/aicode-v2?id=2');
+  f.manager.show({bounds,url,projectId:'2'});
   assert.equal(view.getVisible(),true);
   assert.equal(f.manager.view,view);
-  assert.equal(f.manager.getPendingDraft(),null);
+  assert.deepEqual(await f.manager.getPendingDraft(),{url,fileKey:'DraftFixture123'});
+});
+
+test('verified local binding releases Home from a previously denied Figma canvas',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.signedIn=true;
+  await f.manager.getStatus();
+  const home='http://127.0.0.1:4317/home';
+  commitOfficialNavigation(f.window,home);
+  const draft=f.manager.createDraft();
+  const staging=await windowAt(f,0);
+  const url='https://www.figma.com/design/DraftFixture123';
+  commitOfficialNavigation(staging,url);
+  const {fileKey}=await draft;
+
+  commitOfficialNavigation(f.window,'http://127.0.0.1:4317/aicode-v2?id=1');
+  f.manager.show({bounds,url,projectId:'1'});
+  f.manager.view.webContents.emit('did-navigate',event(),url,403,'Forbidden');
+  assert.match(f.manager.status().error,/HTTP 403/);
+  commitOfficialNavigation(f.window,home);
+  f.setBoundDraft(fileKey);
+  assert.equal(await f.manager.getPendingDraft(),null);
+  assert.equal(f.bindingReads.length,1);
+  const proof=f.bindingReads[0].url;
+  assert.equal(proof.origin,new URL(home).origin);
+  assert.equal(proof.pathname,'/__local/figma/workspace/drafts');
+  assert.deepEqual([...proof.searchParams],[['fileKey',fileKey]]);
+
+  const next=f.manager.createDraft();
+  const nextStaging=await windowAt(f,1);
+  assert.equal(nextStaging.webContents.getURL(),'https://figma.new/');
+  const nextURL='https://www.figma.com/design/AnotherDraft123';
+  commitOfficialNavigation(nextStaging,nextURL);
+  assert.deepEqual(await next,{url:nextURL,fileKey:'AnotherDraft123'});
+});
+
+test('uncertain local binding responses keep the same draft available for retry',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.signedIn=true;
+  await f.manager.getStatus();
+  commitOfficialNavigation(f.window,'http://127.0.0.1:4317/home');
+  const draft=f.manager.createDraft();
+  const staging=await windowAt(f,0);
+  const fileKey='DraftFixture123',url='https://www.figma.com/design/'+fileKey;
+  commitOfficialNavigation(staging,url);
+  const expected=await draft;
+  for(const respond of [
+    ()=>Response.json({fileKey,bound:true},{status:503}),
+    ()=>Response.json({fileKey:'AnotherDraft123',bound:true}),
+    ()=>Response.json({fileKey,bound:'true'}),
+    ()=>new Response('{'),
+    ()=>{throw new DOMException('Fixture timed out','TimeoutError');},
+  ]){
+    f.setBindingResponse(respond);
+    assert.deepEqual(await f.manager.getPendingDraft(),expected);
+  }
+  assert.deepEqual(await f.manager.createDraft(),expected);
+  assert.equal(f.windows.length,1);
+  assert.equal(staging.isDestroyed(),false);
+});
+
+test('a late proof for a previous draft cannot consume the newly created draft or its staged view',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.signedIn=true;
+  await f.manager.getStatus();
+  commitOfficialNavigation(f.window,'http://127.0.0.1:4317/home');
+  const first=f.manager.createDraft();
+  const oldStage=await windowAt(f,0);
+  const firstKey='DraftFixture123';
+  commitOfficialNavigation(oldStage,'https://www.figma.com/design/'+firstKey);
+  await first;
+  let finishOldProof;
+  f.setBindingResponse(()=>new Promise(resolve=>{finishOldProof=resolve;}));
+  const restoring=f.manager.getPendingDraft();
+  assert.equal(typeof finishOldProof,'function');
+  f.setBindingResponse(({url})=>{
+    const fileKey=url.searchParams.get('fileKey');
+    return Response.json({fileKey,bound:fileKey===firstKey});
+  });
+
+  const second=f.manager.createDraft();
+  const newStage=await windowAt(f,1);
+  assert.equal(oldStage.isDestroyed(),true);
+  assert.equal(oldStage.webContents.isDestroyed(),true);
+  assert.equal(newStage.webContents.getURL(),'https://figma.new/');
+  const secondURL='https://www.figma.com/design/AnotherDraft123';
+  commitOfficialNavigation(newStage,secondURL);
+  const expected=await second;
+
+  finishOldProof(Response.json({fileKey:firstKey,bound:true}));
+  await restoring;
+  assert.deepEqual(await f.manager.getPendingDraft(),expected);
+  assert.equal(newStage.isDestroyed(),false);
 });
 
 test('the exact draft resumes in the Design owner with its original native view and no second load',async t=>{
@@ -426,6 +539,9 @@ test('the exact draft resumes in the Design owner with its original native view 
   assert.deepEqual(contents.loads,['https://figma.new/']);
   assert.equal(f.manager.status().visible,false);
 
+  f.setBoundDraft('DraftFixture123');
+  assert.equal(await f.manager.getPendingDraft(),null);
+  assert.equal(staging.isDestroyed(),false);
   f.manager.show({bounds,url,projectId:'1'});
   assert.equal(f.manager.view,null);
   commitOfficialNavigation(f.window,'http://127.0.0.1:4317/aicode-v2?id=2');
@@ -444,7 +560,7 @@ test('the exact draft resumes in the Design owner with its original native view 
   assert.deepEqual(staging.children,[]);
   assert.deepEqual(f.window.children,[view]);
   assert.deepEqual(contents.loads,['https://figma.new/']);
-  assert.equal(f.manager.getPendingDraft(),null);
+  assert.equal(await f.manager.getPendingDraft(),null);
 });
 
 test('a committed draft still loading keeps its original renderer through first DOM readiness',async t=>{
@@ -468,11 +584,13 @@ test('a committed draft still loading keeps its original renderer through first 
   assert.equal(f.manager.view.webContents,contents);
   assert.equal(staging.isDestroyed(),true);
   assert.deepEqual(contents.loads,['https://figma.new/']);
-  assert.deepEqual(f.manager.getPendingDraft(),expected);
+  assert.deepEqual(await f.manager.getPendingDraft(),expected);
   contents.emit('dom-ready');
   assert.equal(f.manager.status().loading,false);
   assert.equal(f.manager.status().visible,true);
-  assert.equal(f.manager.getPendingDraft(),null);
+  assert.deepEqual(await f.manager.getPendingDraft(),expected);
+  f.setBoundDraft(expected.fileKey);
+  assert.equal(await f.manager.getPendingDraft(),null);
 });
 
 test('a crashed staged guest preserves its pending draft URL and opens only that file in a replacement view',async t=>{
@@ -487,7 +605,7 @@ test('a crashed staged guest preserves its pending draft URL and opens only that
   commitOfficialNavigation(staging,url);
   const expected=await draft;
   crashed.emit('render-process-gone',event(),{reason:'crashed'});
-  assert.deepEqual(f.manager.getPendingDraft(),expected);
+  assert.deepEqual(await f.manager.getPendingDraft(),expected);
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(staging.isDestroyed(),true);
   assert.equal(crashed.isDestroyed(),true);
@@ -501,7 +619,7 @@ test('a crashed staged guest preserves its pending draft URL and opens only that
   assert.equal(f.windows.length,1);
   commitOfficialNavigation(replacement,url);
   assert.equal(f.manager.status().visible,true);
-  assert.equal(f.manager.getPendingDraft(),null);
+  assert.deepEqual(await f.manager.getPendingDraft(),expected);
 });
 
 test('staging expires without dropping the confirmed URL or creating another draft',async t=>{

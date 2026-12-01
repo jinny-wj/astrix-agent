@@ -1,4 +1,5 @@
 import path from 'node:path';
+import {readFile} from 'node:fs/promises';
 import {randomUUID,createHash} from 'node:crypto';
 import {generateKrn} from '../plugins/local-generators.mjs';
 import {parseFigmaFilePath} from '../frontend-tools/figma-file-path.mjs';
@@ -126,6 +127,19 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
       drafts.push({projectId,fileKey:binding.fileKey,name,url:binding.url,updatedAt});
     }
     return {drafts:drafts.sort((first,second)=>second.updatedAt-first.updatedAt)};
+  }
+  async function proveNativeDraftBinding(fileKey){
+    if(typeof fileKey!=='string'||!projectIdPattern.test(fileKey))throw fail('Figma 草稿文件标识无效');
+    let saved;
+    try{saved=JSON.parse(await readFile(path.join(dataDir,'state.json'),'utf8'));}catch{return {fileKey,bound:false};}
+    const bound=Array.isArray(saved?.projects)&&saved.projects.some(record=>{
+      const id=String(record?.id??''),directory=record?.projectPath;
+      if(!projectIdPattern.test(id)||typeof directory!=='string'||!path.isAbsolute(directory)||
+        nativeFigmaDraftBinding(record)?.fileKey!==fileKey)return false;
+      const current=api.findProject(id);
+      return current?.projectPath===directory&&nativeFigmaDraftBinding(current)?.fileKey===fileKey;
+    });
+    return {fileKey,bound};
   }
   function selectDraft(project){
     if(typeof project.projectPath!=='string'||!path.isAbsolute(project.projectPath))
@@ -282,5 +296,5 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     const imported=await context.files.importProject([...files,...assets.map(asset=>({...asset,path:directory+'/'+asset.path}))],{allowBinary:true});
     return {...output,files,assets:assets.map(asset=>({path:directory+'/'+asset.path,size:asset.content.length,sha256:createHash('sha256').update(asset.content).digest('hex')})),directory,imported,fileKey:captured.fileKey,projectId:context.projectId};
   }
-  return {get,set,openDraft,listNativeDrafts,resumeNativeDraft,capture,metadata,generate,resolve,exportHTML,exportAsset};
+  return {get,set,openDraft,listNativeDrafts,proveNativeDraftBinding,resumeNativeDraft,capture,metadata,generate,resolve,exportHTML,exportAsset};
 }

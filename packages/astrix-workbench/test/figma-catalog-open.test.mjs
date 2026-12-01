@@ -285,6 +285,79 @@ test('desktop native draft cards resume the exact local workspace and chat indep
   assert.equal(app.api.state.activeProjectId,cloud.id);
 });
 
+test('a native draft proof requires the same intact live and atomically saved project',async t=>{
+  const directory=await fs.mkdtemp(path.join(tmpdir(),'astrix-figma-native-proof-'));
+  const dataDir=path.join(directory,'data'),statePath=path.join(dataDir,'state.json');
+  const app=createWorkbenchApplication({surface:'desktop',dataDir,workspaceRoot:path.join(directory,'workspace'),port:4317});
+  const server=http.createServer(app.handle);
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const origin='http://127.0.0.1:'+server.address().port,endpoint='/__local/figma/workspace/drafts';
+  t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await app.close();await fs.rm(directory,{recursive:true,force:true});});
+  const request=(route,{method='GET',body,headers={}}={})=>fetch(origin+route,{method,headers:{origin,'content-type':'application/json',...headers},...(body&&{body:JSON.stringify(body)})});
+  const bind=()=>request('/__local/figma/workspace/open-draft',{method:'POST',body:{url:URL}});
+  const proof=(query='?fileKey='+KEY,options)=>request(endpoint+query,options);
+  const assertProof=async bound=>{
+    const response=await proof();
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get('cache-control'),'no-store');
+    assert.deepEqual(await response.json(),{fileKey:KEY,bound});
+  };
+  for(const query of ['?unknown=1','?fileKey=','?fileKey=%2Fforged','?fileKey='+KEY+'&fileKey='+KEY,'?fileKey='+KEY+'&projectId=1']){
+    assert.equal((await proof(query)).status,400,query);
+  }
+  assert.equal((await proof(undefined,{headers:{origin:'https://hostile.example'}})).status,403);
+  assert.equal((await proof(undefined,{headers:{'sec-fetch-site':'cross-site'}})).status,403);
+  await assertProof(false);
+
+  app.api.createProject({mode:'spark',projectName:'Persisted baseline'});
+  const before=await fs.readFile(statePath,'utf8');
+  const obstruction=statePath+'.'+process.pid+'.tmp';
+  await fs.mkdir(obstruction);
+  assert.equal((await bind()).ok,false);
+  assert.ok((await (await request(endpoint)).json()).drafts.some(row=>row.fileKey===KEY));
+  assert.equal(await fs.readFile(statePath,'utf8'),before);
+  await assertProof(false);
+
+  await fs.rmdir(obstruction);
+  const saved=await bind();
+  assert.equal(saved.status,200);
+  const {projectId}=await saved.json(),project=app.api.findProject(projectId);
+  const persisted=await fs.readFile(statePath,'utf8');
+  assert.equal(JSON.parse(persisted).projects.filter(record=>record.figmaDraftFileKey===KEY).length,1);
+  const live=JSON.stringify(app.api.state);
+  await assertProof(true);
+  assert.equal(JSON.stringify(app.api.state),live);
+  assert.equal(await fs.readFile(statePath,'utf8'),persisted);
+
+  const originalPath=project.projectPath;
+  project.projectPath='./relative-path';
+  await assertProof(false);
+  project.projectPath=originalPath+'-other';
+  await assertProof(false);
+  project.projectPath=originalPath;
+
+  const currentURL=project.figmaUrl;
+  project.figmaKey='DifferentFile456';
+  project.figmaUrl='https://www.figma.com/design/DifferentFile456';
+  await assertProof(false);
+  project.figmaKey=KEY;
+  project.figmaUrl=currentURL;
+  project.figmaAccountId='oauth-owner';
+  await assertProof(false);
+  app.api.save();
+  delete project.figmaAccountId;
+  await assertProof(false);
+  app.api.save();
+  await assertProof(true);
+
+  await fs.rename(statePath,statePath+'.unavailable');
+  await assertProof(false);
+  await fs.rename(statePath+'.unavailable',statePath);
+  const removed=await request('/api/project/v2/delete',{method:'DELETE',body:{projectId}});
+  assert.equal(removed.status,200);
+  await assertProof(false);
+});
+
 test('browser Workbench cannot list or resume desktop native draft records',async t=>{
   const directory=await fs.mkdtemp(path.join(tmpdir(),'astrix-private-figma-drafts-'));
   const app=createWorkbenchApplication({surface:'web',dataDir:path.join(directory,'data'),workspaceRoot:path.join(directory,'workspace'),port:4317});
@@ -294,6 +367,7 @@ test('browser Workbench cannot list or resume desktop native draft records',asyn
   t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await app.close();await fs.rm(directory,{recursive:true,force:true});});
   const draft=app.api.createProject({mode:'spark',projectName:'Local draft'},{figmaDraft:{url:URL,fileKey:KEY}});
   assert.equal((await fetch(endpoint)).status,403);
+  assert.equal((await fetch(endpoint+'?fileKey='+KEY)).status,403);
   assert.equal((await fetch(endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({projectId:String(draft.id),fileKey:KEY})})).status,403);
   assert.equal(app.api.state.projects.length,1);
 });
