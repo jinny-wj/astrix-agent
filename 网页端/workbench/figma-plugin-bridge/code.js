@@ -212,6 +212,7 @@ function selectionSnapshot({documentChanged = false} = {}) {
     selectionTruncated: selected.length>100,
     supportsLayoutClipping: true,
     supportsLayoutImages: layoutImagesAvailable(),
+    supportsAuthorshipGeometry: typeof figma.getNodeByIdAsync === 'function',
   }
   // Figma can emit a native selection event after a command has already
   // published its new selection. Only actual context changes and writes
@@ -1704,6 +1705,83 @@ async function explicitNode(command) {
   if (command.expectedType && node.type !== command.expectedType) throw new Error('节点类型已改变')
   return node
 }
+
+function authorshipGeometryRow(node, page, selected) {
+  if (!node || node === page) return null
+  let matches = !selected
+  let current = node
+  while (current && current.type !== 'PAGE' && current.type !== 'DOCUMENT') {
+    if (current.removed || current.visible === false || current.opacity === 0) return null
+    if (selected?.has(current.id)) matches = true
+    current = current.parent
+  }
+  if (!matches || current !== page) return null
+  const box = node.absoluteBoundingBox
+  if (!box) return null
+  const {x, y, width, height} = box
+  const max = 1e9
+  if (![x, y, width, height].every(Number.isFinite) || x < -max || y < -max || width < 0 || height < 0 ||
+    x + width > max || y + height > max) return null
+  const name = String(node.name || '').replace(/\0/g, '').trim().slice(0, 200) || node.type
+  return {id: node.id, name, x, y, width, height}
+}
+
+async function readAuthorshipGeometry(command) {
+  const limit = 120, maxAnchors = 80, maxAnchorScan = 1200
+  const validId = id => typeof id === 'string' && id.length <= 256 &&
+    /^(?:[-A-Za-z0-9_:]+|I\d+:\d+(?:;I?\d+:\d+)+)$/.test(id)
+  if (!['page', 'selection'].includes(command.scope) || !Array.isArray(command.nodeIds) ||
+    command.nodeIds.length > limit || command.nodeIds.some(id => !validId(id)) ||
+    new Set(command.nodeIds).size !== command.nodeIds.length) throw new Error('AI 热区图层读取范围无效')
+  const usesSelection = command.scope === 'selection'
+  if (usesSelection && (!Array.isArray(command.selectionNodeIds) || !command.selectionNodeIds.length ||
+    command.selectionNodeIds.length > 100 || command.selectionNodeIds.some(id => !validId(id)) ||
+    new Set(command.selectionNodeIds).size !== command.selectionNodeIds.length)) throw new Error('AI 热区选区无效')
+  const selected = usesSelection ? new Set(command.selectionNodeIds) : null
+  function assertContext() {
+    assertBridgeBinding(command)
+    const page = figma.currentPage
+    // Refresh the revision before and after async node reads, including when
+    // Figma has not yet delivered the native selection event.
+    const state = selectionSnapshot()
+    if (page.id !== command.pageId || state.revision !== command.selectionRevision ||
+      (selected && (state.selectionTruncated || page.selection.length !== selected.size ||
+        page.selection.some(node => !selected.has(node.id))))) throw new Error('Figma 页面或选区已变化，请重新读取 AI 热区')
+    return page
+  }
+  assertContext()
+  const resolved = await Promise.all(command.nodeIds.map(id => figma.getNodeByIdAsync(id)))
+  const page = assertContext()
+  const nodes = resolved.flatMap((node, index) => {
+    if (node?.id !== command.nodeIds[index]) return []
+    const row = authorshipGeometryRow(node, page, selected)
+    return row ? [row] : []
+  })
+  const candidates = usesSelection ? page.selection : page.children
+  const anchors = []
+  let truncated = candidates.length > maxAnchorScan
+  for (const candidate of candidates.slice(0, maxAnchorScan)) {
+    const row = authorshipGeometryRow(candidate, page, selected)
+    if (!row) continue
+    if (anchors.length >= maxAnchors) {
+      truncated = true
+      break
+    }
+    anchors.push(row)
+  }
+  const rows = [...anchors, ...nodes]
+  let bounds = null
+  if (rows.length) {
+    const x = Math.min(...rows.map(row => row.x)), y = Math.min(...rows.map(row => row.y))
+    const right = Math.max(...rows.map(row => row.x + row.width)), bottom = Math.max(...rows.map(row => row.y + row.height))
+    bounds = {x, y, width: right - x, height: bottom - y}
+  }
+  const pageName = String(page.name || '').replace(/\0/g, '').trim().slice(0, 200) || 'Figma 页面'
+  return resultFor(command, {ok: true, data: {format: 'AUTHORSHIP_GEOMETRY', mimeType: 'application/json', encoding: 'json',
+    content: {pageId: page.id, pageName, bounds, anchors, nodes, truncated},
+  }})
+}
+
 function utf8Length(text) {
   let length=0
   for(let index=0;index<text.length;index++){const code=text.charCodeAt(index);if(code<0x80)length++;else if(code<0x800)length+=2;else if(code>=0xd800&&code<=0xdbff&&index+1<text.length){length+=4;index++}else length+=3}
@@ -1786,6 +1864,7 @@ async function applyCommand(command) {
   if(command.type==='set-prototype-link')return writePrototypeLink(command)
   if(command.type==='get-annotations')return readAnnotations(command)
   if(command.type==='append-annotation')return appendAnnotation(command)
+  if(command.type==='get-authorship-geometry')return readAuthorshipGeometry(command)
   if(!['create-frame','create-text'].includes(command.type))throw new Error('不支持的桥接命令')
   assertWriteRevision(command)
   const parent=command.parentId?await figma.getNodeByIdAsync(command.parentId):figma.currentPage

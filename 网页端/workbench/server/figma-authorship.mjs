@@ -37,7 +37,14 @@ export function createFigmaAuthorship(dataDir){
       changed.set(node.id,{id:node.id,name,source,writtenAt,operation});
     }
     if(!changed.size)return;
-    const next=[...changed.values(),...read(projectId,fileKey).filter(node=>!changed.has(node.id))];
+    const previous=read(projectId,fileKey);
+    for(const node of previous){
+      const update=changed.get(node.id);
+      if(!update)continue;
+      const actions=Array.isArray(node.actions)?node.actions:[node.operation];
+      update.actions=[...new Set([...actions.filter(action=>operations.has(action)),operation])];
+    }
+    const next=[...changed.values(),...previous.filter(node=>!changed.has(node.id))];
     fs.mkdirSync(directory,{recursive:true,mode:0o700});
     const file=storageFile(projectId,fileKey),temporary=file+'.'+randomUUID()+'.tmp';
     try{
@@ -48,12 +55,16 @@ export function createFigmaAuthorship(dataDir){
     }
   }
 
-  async function list(projectId,fileKey,getWorkspace){
+  async function history(projectId,fileKey,getWorkspace){
     if(!validProject(projectId)||!validFile(fileKey))throw fail('请指定当前 Astrix 项目和 Figma 文件');
     const workspace=await getWorkspace(projectId);
     if(workspace.fileKey!==fileKey||String(workspace.projectId)!==projectId)
       throw fail('当前项目已切换 Figma 文件，请重新读取写入记录',409);
     return {projectId,fileKey,nodes:read(projectId,fileKey)};
   }
-  return {record,list};
+  async function list(projectId,fileKey,getWorkspace){
+    const {nodes}=await history(projectId,fileKey,getWorkspace);
+    return {projectId,fileKey,nodes:nodes.map(({actions,...node})=>node)};
+  }
+  return {record,history,list};
 }

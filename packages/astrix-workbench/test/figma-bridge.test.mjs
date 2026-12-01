@@ -25,6 +25,25 @@ async function fixture(t,options={}){
 }
 function receipt(command,values={}){return {id:command.id,ok:true,fileKey:command.fileKey,sessionId:command.sessionId,changedNodeIds:['1:1'],...values};}
 
+async function pullCommand(f,pair){
+  for(let attempt=0;attempt<30;attempt++){
+    const response=await f.pull(pair);
+    assert.equal(response.status,200);
+    if(response.data.commands.length)return response.data.commands[0];
+    await new Promise(resolve=>setTimeout(resolve,1));
+  }
+  assert.fail('No Bridge command queued');
+}
+
+function geometryInput(snapshot,options={}){
+  return {projectId:1,type:'get-authorship-geometry',fileKey:snapshot.fileKey,sessionId:snapshot.sessionId,
+    pageId:snapshot.pageId,selectionRevision:snapshot.revision,scope:'page',nodeIds:[],...options};
+}
+
+function submitAck(f,pair,result){
+  return f.request('ack',{fileKey:pair.fileKey,sessionId:pair.sessionId,results:[result]},{plugin:true,token:pair.token});
+}
+
 function pngAsset({pad=0,suffix=0}={}){
   const base=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC','base64');
   if(!pad)return captureImageAssetFromBytes(base,'image/png');
@@ -43,6 +62,148 @@ function imageLayout(assets,rectangles=assets.map(asset=>asset.id)){
       cornerRadius:3,imageId,imageScaleMode:index%2?'FIT':'FILL'})),
   ]};
 }
+
+test('authorship geometry reads translated boxes from one page and filters the selection and visible ancestors',async t=>{
+  const f=await fixture(t),p=plugin(FILE,{geometry:true});
+  p.frame.name='Top-level frame';
+  Object.assign(p.frame,{x:700,y:500,width:420,height:330});
+  Object.assign(p.text,{name:'AI title',x:30,y:55,width:95,height:25});
+  p.frame.appendChild(p.text);
+  const top=p.figma.createRectangle();
+  Object.assign(top,{name:'Unselected vertical line',x:-10,y:-80,width:0,height:30});
+  const hidden=p.figma.createFrame();
+  hidden.visible=false;
+  const hiddenChild=p.figma.createRectangle();
+  hidden.appendChild(hiddenChild);
+  const transparent=p.figma.createFrame();
+  transparent.opacity=0;
+  const transparentChild=p.figma.createRectangle();
+  transparent.appendChild(transparentChild);
+  const outside=p.figma.createRectangle();
+  p.page.children=p.page.children.filter(node=>node!==outside);
+  outside.parent={id:'0:2',type:'PAGE'};
+  const noBox=p.figma.createRectangle();
+  Object.defineProperty(noBox,'absoluteBoundingBox',{value:null});
+  p.page.selection=[p.frame];
+  const snapshot=p.snapshot();
+  const paired=await f.pair({sessionId:p.id,selection:snapshot});
+  assert.equal((await f.service.getContext(geometryInput(snapshot))).selection.supportsAuthorshipGeometry,true);
+  const baseline={...p.documentWrites};
+  p.figma.viewport.scrollAndZoomIntoView=()=>assert.fail('Geometry must leave the Figma viewport alone');
+  const nodeIds=[p.text.id,p.frame.id,top.id,hiddenChild.id,transparentChild.id,outside.id,noBox.id,'87:9'];
+  async function read(scope){
+    const result=f.service.execute(geometryInput(snapshot,{scope,nodeIds}));
+    const command=await pullCommand(f,paired);
+    const pluginResult=await p.execute(command);
+    assert.deepEqual(pluginResult.changedNodeIds,[]);
+    assert.equal((await submitAck(f,paired,pluginResult)).status,200);
+    const ack=await result;
+    assert.equal(ack.ok,true);
+    assert.equal(ack.result.data.format,'AUTHORSHIP_GEOMETRY');
+    return ack.result.data.content;
+  }
+  const selection=await read('selection');
+  assert.deepEqual(selection,{pageId:p.page.id,pageName:p.page.name,bounds:{x:700,y:500,width:420,height:330},truncated:false,
+    anchors:[{id:p.frame.id,name:'Top-level frame',x:700,y:500,width:420,height:330}],
+    nodes:[{id:p.text.id,name:'AI title',x:730,y:555,width:95,height:25},
+      {id:p.frame.id,name:'Top-level frame',x:700,y:500,width:420,height:330}],
+  });
+  const page=await read('page');
+  assert.deepEqual(page.anchors.map(node=>node.id),[p.frame.id,top.id]);
+  assert.deepEqual(page.nodes.map(node=>node.id),[p.text.id,p.frame.id,top.id]);
+  assert.equal(page.nodes[2].width,0);
+  assert.deepEqual(page.bounds,{x:-10,y:-80,width:1130,height:910});
+  assert.equal(p.figma.currentPage,p.page);
+  assert.deepEqual(p.page.selection.map(node=>node.id),[p.frame.id]);
+  assert.deepEqual(p.documentWrites,baseline);
+});
+
+test('authorship geometry rejects old plugins, unscoped commands, stale contexts and malformed receipts',async t=>{
+  const f=await fixture(t),legacy=await f.pair();
+  await assert.rejects(f.service.execute(geometryInput(snapshot())),/支持 AI 热区/);
+  const p=plugin(FILE,{geometry:true}),state=p.snapshot();
+  const pair=await f.pair({sessionId:p.id,selection:state});
+  assert.notEqual(pair.token,legacy.token);
+  const query=geometryInput(state,{scope:'selection',nodeIds:[p.text.id]});
+  assert.equal((await f.request('commands',query)).status,403);
+  for(const invalid of [
+    {pageId:'0:2'},{selectionRevision:state.revision+1},{sessionId:undefined},{scope:'document'},
+    {nodeIds:[p.text.id,p.text.id]},{nodeIds:Array.from({length:121},(_,i)=>'9:'+i)},
+  ])await assert.rejects(f.service.execute({...query,...invalid}),error=>[400,409].includes(error.status));
+  const pending=f.service.execute(query);
+  const command=await pullCommand(f,pair),actual=await p.execute(command);
+  const content=actual.data.content;
+  for(const invalid of [
+    {...actual,changedNodeIds:[p.text.id]},
+    {...actual,selectionRevision:state.revision+1},
+    {...actual,data:{...actual.data,content:{...content,pageId:'0:2'}}},
+    {...actual,data:{...actual.data,content:{...content,anchors:[{...content.anchors[0],id:p.frame.id}]}}},
+    {...actual,data:{...actual.data,content:{...content,nodes:[{...content.nodes[0],id:'7:9'}]}}},
+    {...actual,data:{...actual.data,content:{...content,nodes:[{...content.nodes[0],x:NaN}]}}},
+    {...actual,data:{...actual.data,content:{...content,bounds:{...content.bounds,width:1}}}},
+  ])assert.equal((await submitAck(f,pair,invalid)).status,409);
+  assert.equal((await submitAck(f,pair,actual)).status,200);
+  assert.equal((await pending).ok,true);
+});
+
+test('authorship geometry is withheld if the plugin changes selection during lookup or before acknowledgement',async t=>{
+  const f=await fixture(t),p=plugin(FILE,{geometry:true}),state=p.snapshot();
+  const pair=await f.pair({sessionId:p.id,selection:state});
+  const readStarted=Promise.withResolvers(),continueRead=Promise.withResolvers();
+  const lookup=p.figma.getNodeByIdAsync;
+  p.figma.getNodeByIdAsync=async id=>{readStarted.resolve();await continueRead.promise;return lookup(id);};
+  const pending=f.service.execute(geometryInput(state,{scope:'selection',nodeIds:[p.text.id]}));
+  const command=await pullCommand(f,pair),execution=p.execute(command);
+  await readStarted.promise;
+  p.page.selection=[p.frame];
+  continueRead.resolve();
+  const failed=await execution;
+  assert.equal(failed.ok,false);
+  assert.equal(failed.data,undefined);
+  assert.match(failed.message,/选区已变化/);
+  assert.equal((await submitAck(f,pair,failed)).status,200);
+  assert.equal((await pending).ok,false);
+  p.figma.getNodeByIdAsync=lookup;
+
+  async function publishCurrent(){
+    const selection=p.snapshot();
+    assert.equal((await f.request('selection',{fileKey:FILE,sessionId:p.id,snapshot:selection},{plugin:true,token:pair.token})).status,200);
+    return selection;
+  }
+  const selected=await publishCurrent();
+  const second=f.service.execute(geometryInput(selected,{nodeIds:[p.frame.id]}));
+  const measured=await p.execute(await pullCommand(f,pair));
+  assert.equal(measured.ok,true);
+  p.page.selection=[p.text];
+  await publishCurrent();
+  assert.equal((await submitAck(f,pair,measured)).status,200);
+  const stale=await second;
+  assert.equal(stale.ok,false);
+  assert.equal(stale.result.data,undefined);
+  assert.match(stale.result.message,/选区已变化/);
+});
+
+test('authorship anchors cap at 80 while bounds include requested layers, and empty pages stay empty',async()=>{
+  const p=plugin(FILE,{geometry:true});
+  const first=p.snapshot();
+  p.text.visible=false;
+  p.frame.visible=false;
+  p.page.selection=[];
+  const state=p.snapshot();
+  assert.ok(state.revision>first.revision);
+  const empty=await p.execute({id:'empty',...geometryInput(state,{nodeIds:[p.text.id]})});
+  assert.deepEqual(empty.data.content,{pageId:p.page.id,pageName:p.page.name,bounds:null,anchors:[],nodes:[],truncated:false});
+  let last;
+  for(let index=0;index<81;index++){
+    last=p.figma.createRectangle();
+    Object.assign(last,{x:index*120+5,y:20,width:80,height:20});
+  }
+  const capped=await p.execute({id:'capped',...geometryInput(state,{nodeIds:[last.id]})});
+  assert.equal(capped.data.content.anchors.length,80);
+  assert.equal(capped.data.content.truncated,true);
+  assert.deepEqual(capped.data.content.nodes.map(node=>node.id),[last.id]);
+  assert.deepEqual(capped.data.content.bounds,{x:5,y:20,width:9680,height:20});
+});
 
 test('opaque plugin pairs once with a local owner code, persisted tokens are hashes and owner status contains no secrets',async t=>{
   const f=await fixture(t),created=await f.request('pair',{action:'create',projectId:1});assert.equal(created.status,200);assert.match(created.data.code,/^[A-F0-9]{12}$/);

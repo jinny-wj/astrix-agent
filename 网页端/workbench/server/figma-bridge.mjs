@@ -12,13 +12,17 @@ const clone=value=>JSON.parse(JSON.stringify(value));
 const bytes=value=>Buffer.byteLength(JSON.stringify(value));
 const maxPullBytes=4*1024*1024;
 const maxQueuedImageBytes=8*1024*1024;
+const authorshipGeometryType='get-authorship-geometry';
+const maxAuthorshipNodes=120;
+const maxAuthorshipAnchors=80;
+const geometryLimit=1e9;
 const binding=(value,field)=>{if(typeof value!=='string'||!/^[-A-Za-z0-9_:]{1,256}$/.test(value))throw fail(field+' 无效');return value;};
 const string=(value,field,max=500)=>{if(typeof value!=='string'||!value.trim()||value.length>max||value.includes('\0'))throw fail(field+' 无效');return value;};
 const number=(value,name,min,max)=>{if(typeof value!=='number'||!Number.isFinite(value)||value<min||value>max)throw fail(name+' 数值超出范围');return value;};
 const isObject=value=>value&&typeof value==='object'&&!Array.isArray(value);
 const sourceDir=path.join(layoutConfig.getLayout().webRoot,'figma-plugin-bridge');
 const writeTypes=new Set(['create-frame','create-text','create-layout','patch-nodes','set-prototype-link','append-annotation']);
-const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema','get-prototype-links','get-annotations']);
+const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema','get-prototype-links','get-annotations',authorshipGeometryType]);
 const safeEqual=(left,right)=>typeof left==='string'&&left.length===right.length&&timingSafeEqual(Buffer.from(left),Buffer.from(right));
 
 export function isFigmaLayerId(value,maxLength=256){
@@ -29,6 +33,71 @@ export function isFigmaLayerId(value,maxLength=256){
 function layerId(value,field){
   if(!isFigmaLayerId(value))throw fail(field+' 无效');
   return value;
+}
+
+function authorshipContextMatches(command,selection){
+  if(!selection||selection.supportsAuthorshipGeometry!==true||command.pageId!==selection.pageId||
+    command.selectionRevision!==selection.revision)return false;
+  if(command.scope==='page')return true;
+  const ids=command.selectionNodeIds;
+  return !selection.selectionTruncated&&ids.length===selection.nodes.length&&selection.nodes.every(node=>ids.includes(node.id));
+}
+
+function normalizeAuthorshipGeometry(input,session,command){
+  const {selection}=session;
+  if(selection.supportsAuthorshipGeometry!==true)
+    throw fail('请在当前 Figma 稿件重新运行支持 AI 热区的 Astrix Bridge',409);
+  if(!['page','selection'].includes(input.scope)||!Array.isArray(input.nodeIds)||input.nodeIds.length>maxAuthorshipNodes)
+    throw fail('AI 热区范围无效，最多读取 120 个已确认图层');
+  if(input.sessionId!==session.sessionId||!Number.isSafeInteger(input.selectionRevision))
+    throw fail('AI 热区需要明确的 Figma 插件会话与选区版本',409);
+  command.pageId=layerId(input.pageId,'页面');
+  command.selectionRevision=input.selectionRevision;
+  command.scope=input.scope;
+  command.nodeIds=input.nodeIds.map(id=>layerId(id,'图层'));
+  if(new Set(command.nodeIds).size!==command.nodeIds.length)throw fail('AI 热区读取列表有重复图层');
+  if(command.scope==='selection'){
+    if(selection.selectionTruncated||!selection.nodes.length)throw fail('请选择可完整读取的 Figma 选区',409);
+    command.selectionNodeIds=selection.nodes.map(node=>node.id);
+  }
+  if(!authorshipContextMatches(command,selection))throw fail('Figma 页面或选区已变化，请重新读取 AI 热区',409);
+}
+
+function validGeometryBox(box){
+  return isObject(box)&&[box.x,box.y,box.width,box.height].every(Number.isFinite)&&
+    box.x>=-geometryLimit&&box.y>=-geometryLimit&&box.width>=0&&box.height>=0&&
+    box.x+box.width<=geometryLimit&&box.y+box.height<=geometryLimit;
+}
+
+function assertAuthorshipGeometryReceipt(command,result){
+  const invalid=()=>fail('Figma 热区几何回执无效或与请求不符',409);
+  if(result.changedNodeIds.length)throw invalid();
+  if(!result.ok)return;
+  const {data}=result,content=data?.content;
+  if(result.selectionRevision!==command.selectionRevision||data?.format!=='AUTHORSHIP_GEOMETRY'||
+    !isObject(content)||content.pageId!==command.pageId||typeof content.pageName!=='string'||
+    !content.pageName.trim()||content.pageName.length>200||content.pageName.includes('\0')||
+    !Array.isArray(content.anchors)||content.anchors.length>maxAuthorshipAnchors||
+    !Array.isArray(content.nodes)||content.nodes.length>command.nodeIds.length||typeof content.truncated!=='boolean')
+    throw invalid();
+  function validRows(rows,allowed){
+    const seen=new Set();
+    return rows.every(row=>{
+      if(!validGeometryBox(row)||!isFigmaLayerId(row.id)||typeof row.name!=='string'||
+        !row.name.trim()||row.name.length>200||row.name.includes('\0')||seen.has(row.id)||allowed&&!allowed.includes(row.id))return false;
+      seen.add(row.id);
+      return true;
+    });
+  }
+  if(!validRows(content.anchors,command.selectionNodeIds)||!validRows(content.nodes,command.nodeIds))throw invalid();
+  const rows=[...content.anchors,...content.nodes],{bounds}=content;
+  if(!rows.length){
+    if(bounds!==null)throw invalid();
+    return;
+  }
+  const left=Math.min(...rows.map(row=>row.x)),top=Math.min(...rows.map(row=>row.y));
+  const right=Math.max(...rows.map(row=>row.x+row.width)),bottom=Math.max(...rows.map(row=>row.y+row.height));
+  if(!isObject(bounds)||bounds.x!==left||bounds.y!==top||bounds.width!==right-left||bounds.height!==bottom-top)throw invalid();
 }
 
 function assertPatchReceipt(command,result){
@@ -432,6 +501,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(type==='export-node'){if(!['PNG','SVG','JSON_REST_V1'].includes(input.format))throw fail('导出格式无效');command.format=input.format;}
     if(type==='get-prototype-links'||type==='set-prototype-link')normalizePrototypeCommand(input,session.selection,command);
     if(type==='get-annotations'||type==='append-annotation')normalizeAnnotationCommand(input,session.selection,command);
+    if(type===authorshipGeometryType)normalizeAuthorshipGeometry(input,session,command);
     if(type==='patch-nodes'){
       if(!Array.isArray(input.targets)||!input.targets.length||input.targets.length>100)throw fail('必须明确提供 1–100 个目标图层');
       command.lock=input.lock==='nodes'?'nodes':'selection';command.executionMode=input.executionMode==='best-effort'?'best-effort':'atomic';
@@ -519,6 +589,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const key=sessionKey(pairing.fileKey,pairing.sessionId),previous=sessions.get(key);if(previous&&previous.pairingId!==pairing.id)throw fail('该插件会话已绑定其他项目',409);if(previous&&snapshot.revision<previous.selection.revision)throw fail('选区版本已过期',409);
     const selection=clone(snapshot);
     if(selection.supportsLayoutImages!==true)delete selection.supportsLayoutImages;
+    if(selection.supportsAuthorshipGeometry!==true)delete selection.supportsAuthorshipGeometry;
     for(const {supports} of selection.nodes){
       if(isObject(supports)&&(supports.prototype!==true||supports.prototypeActions!==true))delete supports.prototypeActions;
     }
@@ -556,11 +627,21 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
         assertPrototypeReceipt(record.command,result);
       if(result.ok&&['get-annotations','append-annotation'].includes(record.command.type))
         assertAnnotationReceipt(record.command,result);
+      if(record.command.type===authorshipGeometryType)assertAuthorshipGeometryReceipt(record.command,result);
       if(record.command.type==='create-layout'&&result.ok)assertLayoutReceipt(record,result);
     }
     for(const result of body.results){
       const record=commands.get(result.id);
-      complete(record,'completed',record.layoutImages?imageLayoutReceipt(result,record.command):result);
+      const {command}=record;
+      let receipt=record.layoutImages?imageLayoutReceipt(result,command):result;
+      if(command.type===authorshipGeometryType&&result.ok){
+        const current=sessions.get(sessionKey(command.fileKey,command.sessionId));
+        if(current?.pairingId!==record.pairingId||!authorshipContextMatches(command,current.selection)){
+          receipt={id:result.id,ok:false,fileKey:command.fileKey,sessionId:command.sessionId,changedNodeIds:[],
+            message:'Figma 页面或选区已变化，请重新读取 AI 热区'};
+        }
+      }
+      complete(record,'completed',receipt);
       accepted.push(result.id);
     }
     return {ok:true,accepted};
@@ -595,7 +676,10 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(route==='ack'&&req.method==='POST')return send(await ack(input,token));
       if(route==='context'&&req.method==='GET'&&owner)return send(await getContext(input));
       if(route==='selection'&&req.method==='GET'&&owner){const context=await getContext(input);return send({...context,selection:context.selection});}
-      if(route==='commands'&&req.method==='POST'&&owner){const record=await enqueue(input);return send({id:record.id,commandId:record.id,status:'pending',pending:true},202);}
+      if(route==='commands'&&req.method==='POST'&&owner){
+        if(input.type===authorshipGeometryType)throw fail('AI 热区只读取本机服务已确认的图层记录',403);
+        const record=await enqueue(input);return send({id:record.id,commandId:record.id,status:'pending',pending:true},202);
+      }
       if(route.startsWith('results/')&&req.method==='GET'&&owner)return send(await result(input,route.slice(8)));
       throw fail('桥接接口或方法不存在',404);
     }catch(error){return send({error:error.message,...(error.commandId&&{commandId:error.commandId}),...(error.code==='SELECTION_REQUIRED'&&{code:error.code})},error.status||400);}

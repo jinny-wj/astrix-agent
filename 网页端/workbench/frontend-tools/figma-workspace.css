@@ -171,6 +171,59 @@
 #figma-authorship-list strong, #figma-authorship-list small { display: block; overflow-wrap: anywhere; }
 #figma-authorship-list small { margin-top: 4px; color: #55647a; }
 
+#figma-heatmap-dialog { width: 850px; }
+#figma-heatmap-description, #figma-heatmap-feedback, #figma-heatmap-bounds { color: #55647a; }
+#figma-heatmap-feedback { min-height: 1.5em; margin-bottom: 0; }
+#figma-heatmap-feedback[data-error='true'] { color: #9d342d; }
+.heatmap-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.heatmap-result { margin-top: 12px; }
+.heatmap-content { display: grid; grid-template-columns: minmax(0, 2fr) minmax(190px, 1fr); gap: 12px; }
+.heatmap-visual { min-width: 0; }
+#figma-heatmap-page, #figma-heatmap-bounds { margin: 0 0 5px; overflow-wrap: anywhere; }
+#figma-heatmap-page { font-weight: 600; }
+#figma-heatmap-bounds { margin: 5px 0 0; font-variant-numeric: tabular-nums; }
+#figma-heatmap-viewport {
+  display: grid;
+  place-items: center;
+  height: min(38vh, 330px);
+  min-height: 160px;
+  overflow: hidden;
+  border: 1px solid #dce4f0;
+  border-radius: 8px;
+  background-color: #f5f7fb;
+  background-image: radial-gradient(#c9d4e6 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+#figma-heatmap-viewport[hidden] { display: none; }
+.heatmap-plane { position: relative; isolation: isolate; }
+.heatmap-marker, .heatmap-anchor { position: absolute; }
+.heatmap-anchor { min-width: 1px; min-height: 1px; border: 1px dashed #65748a; pointer-events: none; }
+.heatmap-marker {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: 1px solid var(--heatmap-stroke);
+  border-radius: 3px;
+  background: var(--heatmap-fill);
+}
+.heatmap-marker[data-line-x='true'] { min-width: 9px; translate: -50% 0; }
+.heatmap-marker[data-line-y='true'] { min-height: 9px; translate: 0 -50%; }
+.heatmap-marker[data-line-x='true'][data-line-y='true'] { translate: -50% -50%; }
+.heatmap-marker:hover, .heatmap-marker:focus-visible { background: var(--heatmap-hover); }
+.heatmap-marker:focus-visible, .heatmap-node button:focus-visible { outline: 2px solid #1f2d44; outline-offset: 2px; }
+.heatmap-result [data-action='create'] { --heatmap-stroke: #1b67c6; --heatmap-fill: #4d9dff66; --heatmap-hover: #4d9dffa3; }
+.heatmap-result [data-action='edit'] { --heatmap-stroke: #b45315; --heatmap-fill: #f49a526f; --heatmap-hover: #f49a52a5; }
+.heatmap-result [data-action='write'] { --heatmap-stroke: #6857ab; --heatmap-fill: #9c86e16b; --heatmap-hover: #9c86e1a3; }
+#figma-heatmap-list, .heatmap-legend { padding: 0; margin: 0; list-style: none; }
+#figma-heatmap-list { display: grid; align-content: start; gap: 5px; max-height: min(44vh, 390px); overflow: auto; }
+.heatmap-node button { width: 100%; padding: 8px; border-left: 3px solid var(--heatmap-stroke); text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.heatmap-node strong, .heatmap-node span { display: block; }
+.heatmap-node span { margin-top: 3px; color: #55647a; font-size: 11px; }
+.heatmap-legend { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-top: 10px; }
+.heatmap-legend li { display: flex; align-items: center; gap: 4px; color: #55647a; }
+.heatmap-legend li::before { content: ''; width: 10px; height: 10px; background: var(--heatmap-fill); border: 1px solid var(--heatmap-stroke); border-radius: 2px; }
+.heatmap-legend [data-action='anchor']::before { background: transparent; border: 1px dashed #65748a; }
+
 #figma-web-capture-dialog { width: 780px; }
 #figma-web-capture-description, #figma-web-capture-feedback { color: #55647a; }
 #figma-web-capture-feedback { min-height: 1.5em; margin: 8px 0 0; overflow-wrap: anywhere; }
@@ -224,6 +277,7 @@
   .design-rail { padding-inline: 4px; }
   footer { flex-wrap: wrap; }
   footer > div { flex-basis: 100%; }
+  .heatmap-content { grid-template-columns: minmax(0, 1fr); }
   .web-capture-form { grid-template-columns: minmax(0, 1fr) auto; }
   .web-capture-form label:first-child { grid-column: 1 / -1; }
   .web-capture-region-fields { grid-template-columns: repeat(4, minmax(38px, 1fr)); }

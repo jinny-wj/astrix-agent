@@ -11,7 +11,7 @@ let disposed=false,directNative=window.m0LocalDesktop?.figmaHost||null,hostShown
 let nativeProbe=null;
 let pendingOpen=null,openSequence=0;
 let selectionExport=null,assetDialogTarget=null,exportStatusTimer;
-let motionPanel=null,authorshipPanel=null,webCapturePanel=null,webCaptureCancelFlight=null;
+let motionPanel=null,authorshipPanel=null,heatmapPanel=null,webCapturePanel=null,webCaptureCancelFlight=null;
 let inspectedPrototype=null,inspectedAnnotations=null;
 let serviceAvailable=true,serviceInitRetried=false;
 const assetFormats=Object.freeze({PNG:'image/png',SVG:'image/svg+xml'});
@@ -277,6 +277,7 @@ function renderSelection(){
   renderExportControls();
   renderMotionControls();
   renderAuthorshipControls();
+  renderHeatmapControls();
   renderWebCaptureControls();
   const sessions=state.sessions.filter(session=>session.fileKey===state.fileKey&&session.online);
   const stale=!!state.sessionId&&!sessions.some(session=>session.sessionId===state.sessionId),signature=(stale?'stale:'+state.sessionId+'|':chooseBridge?'choose|':'')+sessions.map(session=>session.sessionId).join('|');
@@ -454,6 +455,7 @@ async function switchDesignPane(pane){
     renderExportControls();
     renderMotionControls();
     renderAuthorshipControls();
+    renderHeatmapControls();
     renderWebCaptureControls();
     $('design-panel-layers').setAttribute('aria-pressed',String(!showSkills));
     $('design-panel-skills').setAttribute('aria-pressed',String(showSkills));
@@ -972,13 +974,215 @@ $('figma-authorship-refresh').onclick=()=>readAuthorship(authorshipPanel);
 $('figma-authorship-dialog').onclose=()=>{
   if(!$('figma-authorship-dialog').open)clearAuthorship();
 };
+const heatmapTarget=()=>verifiedFigmaPageContext({allowReadOnly:true});
+const heatmapNumber=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
+function heatmapFeedback(message,error=false){
+  const status=$('figma-heatmap-feedback');
+  status.textContent=message;
+  status.dataset.error=String(error);
+}
+function clearHeatmap(panel){
+  if(!panel)return;
+  panel.read?.controller.abort();
+  panel.read=null;
+  panel.result=null;
+  panel.stage=null;
+  $('figma-heatmap-result').hidden=true;
+  $('figma-heatmap-list').replaceChildren();
+  $('figma-heatmap-viewport').replaceChildren();
+  $('figma-heatmap-page').textContent='';
+  $('figma-heatmap-bounds').textContent='';
+}
+function renderHeatmapControls(){
+  const target=heatmapTarget();
+  $('open-figma-heatmap').disabled=!target;
+  const panel=heatmapPanel;
+  if(!panel)return;
+  const key=figmaPageContextKey(target);
+  if(panel.key!==key){
+    clearHeatmap(panel);
+    panel.key=key;
+    heatmapFeedback(target?'Figma 页面或选区已变化，点击刷新热区重新读取。':'当前没有可核实坐标的 Figma 页面。');
+  }
+  const scope=$('figma-heatmap-scope'),hasSelection=Boolean(target?.targetNodeIds.length);
+  $('figma-heatmap-selection-option').disabled=!hasSelection;
+  if(!hasSelection&&scope.value==='selection')scope.value='page';
+  scope.disabled=!target;
+  $('figma-heatmap-refresh').disabled=!target||Boolean(panel.read);
+  $('figma-heatmap-filter').disabled=!panel.result;
+  $('figma-heatmap-clear').disabled=!panel.result&&!panel.read;
+}
+function heatmapGeometry(value){
+  return value&&['x','y','width','height'].every(field=>Number.isFinite(value[field]))&&value.width>=0&&value.height>=0&&
+    Number.isFinite(value.x+value.width)&&Number.isFinite(value.y+value.height);
+}
+function checkedHeatmap(result,target,scope){
+  if(String(result?.projectId)!==String(target.projectId)||result.fileKey!==target.fileKey||result.pageId!==target.pageId||
+     result.source!==target.source||result.scope!==scope||typeof result.pageName!=='string'||typeof result.truncated!=='boolean'||
+     !Array.isArray(result.anchors)||result.anchors.length>80||!Array.isArray(result.nodes)||result.nodes.length>120||
+     (result.bounds!==null&&!heatmapGeometry(result.bounds)))throw Error('无法核对 Figma 热区对应的页面或选区。');
+  const {bounds,anchors,nodes}=result;
+  const within=(item)=>{
+    if(!bounds||!heatmapGeometry(item)||!isReferenceNodeId(item.id)||typeof item.name!=='string')return false;
+    const epsilon=0.0001;
+    return item.x>=bounds.x-epsilon&&item.y>=bounds.y-epsilon&&
+      item.x+item.width<=bounds.x+bounds.width+epsilon&&item.y+item.height<=bounds.y+bounds.height+epsilon;
+  };
+  if(!anchors.every(within)||!nodes.every(node=>within(node)&&Object.hasOwn(authorshipOperations,node.operation)&&
+     Array.isArray(node.actions)&&node.actions.length>=1&&node.actions.length<=3&&node.actions.includes(node.operation)&&
+     node.actions.every(action=>Object.hasOwn(authorshipOperations,action)))||new Set(nodes.map(node=>node.id)).size!==nodes.length){
+    throw Error('无法核对 Figma 热区图层的坐标或写入记录。');
+  }
+  return result;
+}
+function fitHeatmap(panel){
+  const bounds=panel?.result?.bounds,stage=panel?.stage;
+  if(!bounds||!stage)return;
+  const viewport=$('figma-heatmap-viewport');
+  const width=bounds.width||1,height=bounds.height||1;
+  const scale=Math.min(Math.max(1,viewport.clientWidth-16)/width,Math.max(1,viewport.clientHeight-16)/height);
+  stage.style.width=`${width*scale}px`;
+  stage.style.height=`${height*scale}px`;
+}
+function placeHeatmapBox(element,box,bounds){
+  const position=(value,min,size)=>size?`${100*((value-min)/size)}%`:'50%';
+  element.style.left=position(box.x,bounds.x,bounds.width);
+  element.style.top=position(box.y,bounds.y,bounds.height);
+  element.style.width=`${bounds.width?100*(box.width/bounds.width):0}%`;
+  element.style.height=`${bounds.height?100*(box.height/bounds.height):0}%`;
+  element.dataset.lineX=String(box.width===0);
+  element.dataset.lineY=String(box.height===0);
+}
+function locateHeatmapNode(panel,result,node){
+  const dialog=$('figma-heatmap-dialog');
+  if(panel!==heatmapPanel||!dialog.open||panel.result!==result||
+    panel.key!==figmaPageContextKey(heatmapTarget())||!canLocateFigmaReference(node.id))return;
+  dialog.close();
+  return focusReference({projectId:result.projectId,fileKey:result.fileKey,nodeId:node.id,source:result.source});
+}
+function renderHeatmapResult(panel){
+  const result=panel?.result;
+  if(!result)return;
+  const {bounds}=result,filter=$('figma-heatmap-filter').value;
+  const nodes=result.nodes.filter(node=>filter==='all'||node.actions.includes(filter));
+  const viewport=$('figma-heatmap-viewport');
+  $('figma-heatmap-result').hidden=false;
+  viewport.hidden=!bounds;
+  $('figma-heatmap-page').textContent=`${result.pageName||'Figma'} · ${result.scope==='page'?'当前页面':'当前选区'}`;
+  const number=value=>heatmapNumber.format(value);
+  $('figma-heatmap-bounds').textContent=bounds?`X ${number(bounds.x)} · Y ${number(bounds.y)} · ${number(bounds.width)} × ${number(bounds.height)} px`:'';
+  const stage=bounds?document.createElement('div'):null;
+  panel.stage=stage;
+  if(stage){
+    stage.className='heatmap-plane';
+    for(const box of result.anchors){
+      const anchor=document.createElement('div');
+      anchor.className='heatmap-anchor';
+      anchor.title=box.name||box.id;
+      anchor.setAttribute('aria-hidden','true');
+      placeHeatmapBox(anchor,box,bounds);
+      stage.append(anchor);
+    }
+  }
+  const markers=[];
+  const rows=nodes.map(node=>{
+    const row=document.createElement('li'),button=document.createElement('button');
+    const title=document.createElement('strong'),meta=document.createElement('span');
+    const labels=node.actions.map(action=>authorshipOperations[action]).join('、');
+    row.className='heatmap-node';
+    row.dataset.action=filter==='all'?node.operation:filter;
+    title.textContent=node.name||node.id;
+    meta.textContent=`${labels} · X ${number(node.x)} · Y ${number(node.y)}`;
+    button.type='button';
+    button.disabled=!canLocateFigmaReference(node.id);
+    button.setAttribute('aria-label',`定位图层 ${title.textContent} (${node.id})，已确认${labels}`);
+    button.onclick=()=>locateHeatmapNode(panel,result,node);
+    button.append(title,meta);
+    row.append(button);
+    if(stage){
+      const marker=document.createElement('button');
+      marker.className='heatmap-marker';
+      marker.type='button';
+      marker.tabIndex=-1;
+      marker.title=`${title.textContent} · ${labels}`;
+      marker.dataset.action=row.dataset.action;
+      marker.setAttribute('aria-label',button.getAttribute('aria-label'));
+      marker.disabled=button.disabled;
+      marker.onclick=button.onclick;
+      placeHeatmapBox(marker,node,bounds);
+      markers.push({marker,area:node.width*node.height});
+    }
+    return row;
+  });
+  stage?.append(...markers.sort((left,right)=>right.area-left.area).map(value=>value.marker));
+  viewport.replaceChildren(...(stage?[stage]:[]));
+  $('figma-heatmap-list').replaceChildren(...rows);
+  fitHeatmap(panel);
+  const message=nodes.length?`显示 ${nodes.length} 个图层的已确认热区。`
+    :filter==='all'?'这个范围暂无带可核实坐标的已确认写入。':'这个范围暂无符合筛选条件的写入。';
+  heatmapFeedback(message+(result.truncated?'结果已截取，部分图层未显示。':''));
+}
+async function readHeatmap(){
+  const panel=heatmapPanel,target=heatmapTarget();
+  if(!panel||!target||!$('figma-heatmap-dialog').open)return;
+  const scope=$('figma-heatmap-scope').value;
+  if(scope!=='page'&&(scope!=='selection'||!target.targetNodeIds.length))return;
+  clearHeatmap(panel);
+  const key=figmaPageContextKey(target),controller=new AbortController();
+  const read={controller};
+  panel.key=key;
+  panel.read=read;
+  const current=()=>heatmapPanel===panel&&panel.read===read&&$('figma-heatmap-dialog').open&&
+    key===figmaPageContextKey(heatmapTarget())&&scope===$('figma-heatmap-scope').value;
+  renderHeatmapControls();
+  heatmapFeedback('正在读取当前 Figma 坐标和已确认写入…');
+  try{
+    await persistTail;
+    if(!current())return;
+    const result=await api('/__local/figma/authorship/heatmap?'+query(),{method:'POST',body:JSON.stringify({target,scope}),
+      signal:AbortSignal.any([controller.signal,AbortSignal.timeout(25000)])});
+    if(!current())return;
+    panel.result=checkedHeatmap(result,target,scope);
+    renderHeatmapResult(panel);
+  }catch(error){
+    if(current()&&error.name!=='AbortError')heatmapFeedback(error.name==='TimeoutError'?'热区读取超时，请刷新重试。':error.message,true);
+  }finally{
+    if(panel.read===read){panel.read=null;renderHeatmapControls();}
+  }
+}
+$('open-figma-heatmap').onclick=async()=>{
+  const target=heatmapTarget();
+  if(!target||heatmapPanel||document.querySelector?.('dialog[open]'))return;
+  const openingKey=figmaPageContextKey(target);
+  const panel={key:openingKey,read:null,result:null,stage:null};
+  heatmapPanel=panel;
+  if(!await showDialog('figma-heatmap-dialog')){heatmapPanel=null;return;}
+  $('figma-heatmap-scope').value='page';
+  $('figma-heatmap-filter').value='all';
+  renderHeatmapControls();
+  if(openingKey===panel.key)await readHeatmap();
+};
+$('figma-heatmap-refresh').onclick=readHeatmap;
+$('figma-heatmap-scope').onchange=readHeatmap;
+$('figma-heatmap-filter').onchange=()=>renderHeatmapResult(heatmapPanel);
+$('figma-heatmap-clear').onclick=()=>{
+  if(!heatmapPanel)return;
+  clearHeatmap(heatmapPanel);
+  heatmapFeedback('已清除热区显示。');
+  renderHeatmapControls();
+};
+$('figma-heatmap-dialog').onclose=()=>{
+  if($('figma-heatmap-dialog').open)return;
+  clearHeatmap(heatmapPanel);
+  heatmapPanel=null;
+};
 const webCaptureFontWeights=Object.freeze({regular:400,medium:500,semibold:600,bold:700});
 const webCaptureRegionFields=['x','y','width','height'];
 function desktopWebCapture(){
   try{return window.m0LocalDesktop?.webCapture||(parent!==window?parent.m0LocalDesktop?.webCapture:null);}
   catch{return null;}
 }
-function webCaptureTarget(){
+function verifiedFigmaPageContext({allowReadOnly=false}={}){
   if(!activeWorkspaceFile())return null;
   if(state.online){
     const target=context();
@@ -986,9 +1190,9 @@ function webCaptureTarget(){
     return {source:'bridge',...target,targetKind:target.targetNodeIds.length?'selection':'page'};
   }
   const target=nativeProbe?.context;
-  return target&&!target.readOnly&&linkNodeId(target.pageId)&&sameNativeLocation(nativeLinkTarget(),nativeProbe)?target:null;
+  return target&&(allowReadOnly||!target.readOnly)&&linkNodeId(target.pageId)&&sameNativeLocation(nativeLinkTarget(),nativeProbe)?target:null;
 }
-function webCaptureTargetKey(target){
+function figmaPageContextKey(target){
   return target&&JSON.stringify([target.source,target.projectId,target.fileKey,target.pageId,target.sessionId,
     target.selectionRevision,target.url,target.targetNodeIds]);
 }
@@ -1031,7 +1235,7 @@ function renderWebCaptureControls(){
   opener.disabled=!available||!activeWorkspaceFile();
   const panel=webCapturePanel;
   if(!panel)return;
-  const target=webCaptureTarget(),key=webCaptureTargetKey(target);
+  const target=verifiedFigmaPageContext(),key=figmaPageContextKey(target);
   const displayed=panel.writing||panel.read||panel.full;
   if(!panel.writing&&displayed&&displayed.key!==key){
     cancelWebCaptureRead(panel);
@@ -1283,12 +1487,12 @@ function finishWebCaptureDrag(panel,stage,event){
   if(box)return previewWebCaptureRegion();
 }
 function currentWebCaptureRead(panel,read){
-  return webCapturePanel===panel&&panel.read===read&&read.key===webCaptureTargetKey(webCaptureTarget())&&$('figma-web-capture-dialog').open;
+  return webCapturePanel===panel&&panel.read===read&&read.key===figmaPageContextKey(verifiedFigmaPageContext())&&$('figma-web-capture-dialog').open;
 }
 async function previewWebCaptureRegion(event){
   event?.preventDefault();
   const panel=webCapturePanel,full=panel?.full;
-  if(!full||!panel.regionMode||panel.writing||full.detail.expiresAt<=Date.now()||full.key!==webCaptureTargetKey(webCaptureTarget()))return;
+  if(!full||!panel.regionMode||panel.writing||full.detail.expiresAt<=Date.now()||full.key!==figmaPageContextKey(verifiedFigmaPageContext()))return;
   const box=readWebCaptureRegionBox(full.detail);
   if(!box){webCaptureFeedback('请输入整页预览范围内的整数坐标和尺寸。',true);return;}
   resetWebCaptureRegionApproval(panel);
@@ -1333,14 +1537,14 @@ async function openWebCapture(){
   if(!await showDialog('figma-web-capture-dialog')){webCapturePanel=null;return;}
   $('figma-web-capture-url').value='';
   $('figma-web-capture-width').value='1280';
-  $('figma-web-capture-images').checked=webCaptureSupportsImages(webCaptureTarget());
+  $('figma-web-capture-images').checked=webCaptureSupportsImages(verifiedFigmaPageContext());
   clearWebCapturePreview(panel);
   webCaptureFeedback('');
   renderWebCaptureControls();
 }
 async function previewWebCapture(event){
   event.preventDefault();
-  const panel=webCapturePanel,target=webCaptureTarget(),desktop=desktopWebCapture();
+  const panel=webCapturePanel,target=verifiedFigmaPageContext(),desktop=desktopWebCapture();
   if(!panel||panel.writing||!target||typeof desktop?.measure!=='function')return;
   cancelWebCaptureRead(panel);
   clearWebCapturePreview(panel);
@@ -1351,7 +1555,7 @@ async function previewWebCapture(event){
     width=Number($('figma-web-capture-width').value);
     if(!Number.isInteger(width)||width<320||width>1920)throw Error('捕获宽度须为 320 至 1920 的整数。');
   }catch(error){webCaptureFeedback(error.message,true);renderWebCaptureControls();return;}
-  const read={id:crypto.randomUUID(),desktop,controller:new AbortController(),key:webCaptureTargetKey(target),measuring:false};
+  const read={id:crypto.randomUUID(),desktop,controller:new AbortController(),key:figmaPageContextKey(target),measuring:false};
   const includeImages=webCaptureSupportsImages(target)&&$('figma-web-capture-images').checked===true;
   panel.read=read;
   const isCurrent=()=>currentWebCaptureRead(panel,read);
@@ -1408,7 +1612,7 @@ function verifiedWebCaptureReceipt(value,preview){
 async function importWebCapture(){
   const panel=webCapturePanel,preview=panel?.preview;
   if(!preview||panel.writing||panel.regionMode!==Boolean(preview.detail.region)||
-     preview.key!==webCaptureTargetKey(webCaptureTarget())||preview.detail.expiresAt<=Date.now())return;
+     preview.key!==figmaPageContextKey(verifiedFigmaPageContext())||preview.detail.expiresAt<=Date.now())return;
   panel.preview=null;
   panel.writing={key:preview.key,pageName:preview.detail.pageName};
   webCaptureFeedback('正在写入 Figma，等待图层回执…');
@@ -1781,6 +1985,7 @@ async function initialize(){
   $('bridge-base').value=location.origin;
   projectControls(true);
   renderAuthorshipControls();
+  renderHeatmapControls();
   renderWebCaptureControls();
   emit('ready');
   if(directNative){
@@ -1817,10 +2022,12 @@ async function initialize(){
 }
 
 new ResizeObserver(()=>{if(directNative)void updateDirectHost();else emit('host-request',{action:'layout'});}).observe($('figma-native-host'));
+new ResizeObserver(()=>fitHeatmap(heatmapPanel)).observe($('figma-heatmap-viewport'));
 addEventListener('visibilitychange',()=>{
   renderExportControls();
   renderMotionControls();
   renderAuthorshipControls();
+  renderHeatmapControls();
   renderWebCaptureControls();
   if(document.hidden){if(directNative)void directNative.hide();else emit('host-request',{action:'hide'});}
   else if(!document.querySelector('dialog[open]'))void hostRequest('show');
@@ -1831,6 +2038,7 @@ addEventListener('pagehide',()=>{
   selectionExport?.controller.abort();
   motionPanel?.controller.abort();
   authorshipPanel?.controller?.abort();
+  clearHeatmap(heatmapPanel);
   cancelWebCaptureRead(webCapturePanel);
   clearNativeLink();
   if(directNative)void directNative.hide();else emit('host-request',{action:'hide'});

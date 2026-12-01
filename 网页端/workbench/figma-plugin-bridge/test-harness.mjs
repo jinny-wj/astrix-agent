@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import {createHash} from 'node:crypto';
 const source=await fs.readFile(new URL('./code.js',import.meta.url),'utf8');
-export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false,annotations=false,images=false}={}){
+export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false,annotations=false,images=false,geometry=false}={}){
   const nodes=new Map(),messages=[],loadedFonts=[],imageCreations=[],documentWrites={relaunchData:0,createFrame:0,createText:0,commitUndo:0};let counter=0,undos=0;
   const page={id:'0:1',type:'PAGE',name:'Page 1',selection:[],children:[],appendChild(node){if(node.parent?.children)node.parent.children=node.parent.children.filter(value=>value!==node);node.parent=this;this.children.push(node);}};
   function remove(){
@@ -19,6 +19,14 @@ export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),p
       node.setReactionsAsync=async function(reactions){this.reactions=structuredClone(reactions);};
     }
     if(annotations)node.annotations=[];
+    if(geometry)Object.defineProperty(node,'absoluteBoundingBox',{configurable:true,get(){
+      if(this.removed)return null;
+      let x=0,y=0;
+      for(let current=this;current&&current.type!=='PAGE';current=current.parent){
+        x+=current.x;y+=current.y;
+      }
+      return {x,y,width:this.width,height:this.height};
+    }});
     nodes.set(node.id,node);
     return node;
   }

@@ -7,6 +7,7 @@ const {app}=require('electron');
 const fs=require('node:fs/promises'),path=require('node:path');
 const root=path.resolve(__dirname,'..'),port=4361,origin='http://127.0.0.1:'+port;
 const checkDesignPanelsOnly=process.argv.includes('--design-panels');
+const captureScreenshots=!process.argv.includes('--skip-screenshots');
 const checkWebCaptureRegion=process.argv.includes('--web-capture-region');
 const checkWebCaptureImages=process.argv.includes('--web-capture-images');
 const checkPublicWebCapture=checkWebCaptureRegion||checkWebCaptureImages||process.argv.includes('--web-capture');
@@ -320,6 +321,36 @@ async function checkFigmaRendererRecovery(host){
   }finally{host.onStatus=deliver;}
   console.log('Step: isolated Figma renderer restarted on the same draft without replacing the workbench');
 }
+async function checkAuthorshipHeatmap(generated,title,authorshipQuery){
+  selectFixtureLayers([generated]);
+  await until(()=>main(`window.__astrixFigmaChatContext()?.targetNodeIds.join()===${JSON.stringify(generated.id)}`),
+    'The parent frame is selected before heatmap navigation');
+  const context=await main('window.__astrixFigmaChatContext()');
+  const path='/__local/figma/authorship/heatmap?'+new URLSearchParams({projectId:context.projectId});
+  const beforeWriteCount=plugin.undos;
+  const heatmap=await request(path,{target:{...context,source:'bridge'},scope:'page'});
+  const row=heatmap.nodes.find(node=>node.id===title.id);
+  report.assertions.heatmapUsesConfirmedLayerGeometry=row?.actions.includes('create')&&
+    row.x===generated.x+title.x&&row.y===generated.y+title.y&&heatmap.anchors.some(node=>node.id===plugin.text.id)&&
+    !heatmap.nodes.some(node=>node.id===plugin.text.id)&&plugin.page.selection[0]?.id===generated.id;
+  const open=()=>frame("document.getElementById('open-figma-heatmap').click()");
+  const marker=`[...document.querySelectorAll('.heatmap-marker')].find(button=>button.getAttribute('aria-label').includes(${JSON.stringify('('+title.id+')')}))`;
+  const ready=()=>until(()=>frame('Boolean('+marker+')'),'The confirmed chat layer is drawn at its heatmap location')
+    .catch(async error=>{throw Error(error.message+' '+await frame("document.getElementById('figma-heatmap-feedback').textContent"));});
+  await open();
+  await ready();
+  await frame("document.getElementById('figma-heatmap-clear').click()");
+  const cleared=await frame("document.getElementById('figma-heatmap-result').hidden");
+  const saved=await request('/__local/figma/authorship?'+authorshipQuery);
+  report.assertions.clearingHeatmapKeepsWrites=cleared&&saved.nodes.some(node=>node.id===title.id)&&plugin.undos===beforeWriteCount;
+  await frame("document.getElementById('figma-heatmap-refresh').click()");
+  await ready();
+  await frame('('+marker+').click()');
+  await until(()=>plugin.page.selection[0]?.id===title.id,'The heatmap selects the exact generated layer');
+  report.assertions.heatmapLocatesLayerWithoutWriting=plugin.undos===beforeWriteCount&&
+    await frame("!document.getElementById('figma-heatmap-dialog').open");
+  console.log('Step: AI heatmap drew and located the layer from the confirmed chat write');
+}
 async function checkChatWrite(sessionId) {
   const {createServer} = require('node:http');
   const frameName = plugin.frame.name;
@@ -457,6 +488,7 @@ async function checkChatWrite(sessionId) {
       'Confirmed chat layer is displayed in the AI write history');
     report.assertions.authorshipPanelShowsSelectedLayer=await frame("document.getElementById('figma-authorship-scope').value==='selection'&&document.querySelectorAll('#figma-authorship-list li').length===1");
     await frame("document.getElementById('figma-authorship-dialog').close()");
+    await checkAuthorshipHeatmap(generated,generatedTitle,authorshipQuery);
     await until(async()=>{
       const history=await request('/api/session/history_message?sessionId='+encodeURIComponent(sessionId));
       return history.some(message=>message.messageRole==='assistant'&&message.messageEvents?.some(event=>
@@ -488,8 +520,34 @@ async function checkChatWrite(sessionId) {
     await new Promise(resolve=>provider.close(resolve));
   }
 }
-async function screenshot(name){await fs.mkdir(path.join(root,'diagnostics'),{recursive:true});await fs.writeFile(path.join(root,'diagnostics',name+'.png'),(await win.capturePage()).toPNG());}
-async function finish(ok,error){if(finishing)return;finishing=true;clearTimeout(watchdog);clearInterval(pump);report.ok=ok;if(error)report.error={message:error.message,stack:error.stack};try{report.url=win?.webContents.getURL();report.host=win?.figmaHost?.status();report.text=await main('document.body.innerText.slice(-12000)');report.frames=await main('[...document.querySelectorAll("iframe")].map(f=>({src:f.src,width:f.offsetWidth,height:f.offsetHeight}))');if(win&&!win.isDestroyed())await screenshot('real-figma-final');const remote=win?.figmaHost?.view?.webContents;if(remote&&!remote.isDestroyed()){report.remoteDOM=await remote.executeJavaScript('({readyState:document.readyState,html:document.documentElement.outerHTML.slice(0,12000),text:document.body.innerText.slice(0,5000)})');await fs.writeFile(path.join(root,'diagnostics/real-figma-remote.png'),(await remote.capturePage()).toPNG());}}catch{}await fs.mkdir(path.join(root,'diagnostics'),{recursive:true});await fs.writeFile(path.join(root,'diagnostics/real-figma-integration.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({ok,assertions:report.assertions,error:report.error?.message}));app.once('will-quit',event=>{event.preventDefault();app.exit(ok?0:1);});app.quit();setTimeout(()=>app.exit(ok?0:1),2000).unref();}
+async function screenshot(name){if(!captureScreenshots)return;await fs.mkdir(path.join(root,'diagnostics'),{recursive:true});await fs.writeFile(path.join(root,'diagnostics',name+'.png'),(await win.capturePage()).toPNG());}
+async function finish(ok,error){
+  if(finishing)return;
+  finishing=true;
+  clearTimeout(watchdog);
+  clearInterval(pump);
+  report.ok=ok;
+  if(error)report.error={message:error.message,stack:error.stack};
+  const diagnostics=path.join(root,'diagnostics');
+  await fs.mkdir(diagnostics,{recursive:true});
+  try{
+    report.url=win?.webContents.getURL();
+    report.host=win?.figmaHost?.status();
+    report.text=await main('document.body.innerText.slice(-12000)');
+    report.frames=await main('[...document.querySelectorAll("iframe")].map(f=>({src:f.src,width:f.offsetWidth,height:f.offsetHeight}))');
+    if(win&&!win.isDestroyed())await screenshot('real-figma-final');
+    const remote=win?.figmaHost?.view?.webContents;
+    if(remote&&!remote.isDestroyed()){
+      report.remoteDOM=await remote.executeJavaScript('({readyState:document.readyState,html:document.documentElement.outerHTML.slice(0,12000),text:document.body.innerText.slice(0,5000)})');
+      if(captureScreenshots)await fs.writeFile(path.join(diagnostics,'real-figma-remote.png'),(await remote.capturePage()).toPNG());
+    }
+  }catch{}
+  await fs.writeFile(path.join(diagnostics,'real-figma-integration.json'),JSON.stringify(report,null,2));
+  console.log(JSON.stringify({ok,assertions:report.assertions,error:report.error?.message}));
+  app.once('will-quit',event=>{event.preventDefault();app.exit(ok?0:1);});
+  app.quit();
+  setTimeout(()=>app.exit(ok?0:1),2000).unref();
+}
 app.once('browser-window-created',(_event,created)=>{win=created;win.webContents.once('did-finish-load',async()=>{try{
   // Electron can finish the home document before its first visible paint.
   // A user can open Design only after the workbench is shown. Navigating the
@@ -514,7 +572,7 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   const prefs=remote.getLastWebPreferences();report.assertions.remoteIsolated=prefs.nodeIntegration===false&&prefs.contextIsolation===true&&prefs.sandbox===true&&!prefs.preload;
   report.assertions.noBridgeInRemote=await remote.executeJavaScript(`typeof window.m0LocalDesktop==='undefined'&&typeof require==='undefined'`);
   report.assertions.nativeBounds=host.visible&&host.status().bounds.width>200&&host.status().bounds.height>200;
-  if(!checkPublicWebCapture){
+  if(captureScreenshots&&!checkPublicWebCapture){
     await fs.mkdir(path.join(root,'diagnostics'),{recursive:true});
     await fs.writeFile(path.join(root,'diagnostics/real-figma-login-native.png'),(await remote.capturePage()).toPNG());
     await screenshot('real-figma-official-site');
@@ -525,7 +583,7 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   const metadata=await request('/__local/figma/metadata?projectId='+project.id);
   const access=JSON.parse(await fs.readFile(metadata.manifestPath,'utf8')).networkAccess;
   report.assertions.materializedPlugin=access.allowedDomains?.length===1&&access.allowedDomains[0]==='none'&&access.devAllowedDomains?.includes('http://localhost:'+port);
-  const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly,annotations:checkDesignPanelsOnly,images:checkWebCaptureImages});ui=await harness.createPluginUiHarness({plugin,baseUrl:origin});await ui.pair(code);let busy=false;pump=setInterval(async()=>{if(busy)return;busy=true;try{await ui.tick()}catch(error){report.pumpError=error.message}finally{busy=false}},80);
+  const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly,annotations:checkDesignPanelsOnly,images:checkWebCaptureImages,geometry:checkDesignPanelsOnly});ui=await harness.createPluginUiHarness({plugin,baseUrl:origin});await ui.pair(code);let busy=false;pump=setInterval(async()=>{if(busy)return;busy=true;try{await ui.tick()}catch(error){report.pumpError=error.message}finally{busy=false}},80);
   await frame(`document.getElementById('pair-dialog').close()`);
   await until(()=>host.visible,'Login page resumes after pairing dialog');report.assertions.loginResumesAfterModal=true;
   // The official sign-in page above is real. This disposable draft is paired
