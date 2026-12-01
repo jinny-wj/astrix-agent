@@ -108,7 +108,7 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
       const images=[];
       for(const imageId of options.figmaImageIds||[]){
         signal?.throwIfAborted();
-        const image=await readChatImage?.(options.projectId,imageId);
+        const image=await readChatImage?.(options.projectId,imageId,{bridgeRaster:options.figmaContext.source!=='native-link'});
         if(!image)throw conversationError('当前项目中的聊天图片已不可用，请重新上传',409);
         images.push(image);
       }

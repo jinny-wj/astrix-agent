@@ -17,12 +17,12 @@ import {createHash} from 'node:crypto';
 
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn){for(let i=0;i<150;i++){const v=await fn();if(v)return v;await pause(5);}throw Error('Figma fixture timed out');}
-async function fixture(t,{initialSelection,prototype=false,images=false,imageFills,...options}={}){
+async function fixture(t,{initialSelection,prototype=false,images=false,imageFills,vectors=false,...options}={}){
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'m0-figma-agent-')),project={id:1,projectPath:directory};
   const bridge=createFigmaBridge({dataDir:path.join(directory,'data'),port:4317,resolveProject:id=>String(id)==='1'?project:null,commandTimeoutMs:3000,...options});
   const server=http.createServer(async(req,res)=>{try{if(!await bridge.handle(req,res,new URL(req.url,'http://127.0.0.1'))){res.statusCode=404;res.end();}}catch(e){res.statusCode=e.status||500;res.end(JSON.stringify({error:e.message}));}});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const origin='http://127.0.0.1:'+server.address().port;
-  const plugin=createPluginHarness(undefined,{prototype,images});
+  const plugin=createPluginHarness(undefined,{prototype,images,vectors});
   if(initialSelection==='page')plugin.page.selection=[];
   if(initialSelection==='frame')plugin.page.selection=[plugin.frame];
   if(initialSelection==='instance-sublayer'){
@@ -47,9 +47,14 @@ async function model(t,handler){const requests=[],server=http.createServer(async
 const tool=(name,args)=>({role:'assistant',content:null,tool_calls:[{id:'call-'+Math.random(),type:'function',function:{name,arguments:JSON.stringify(args)}}]});
 
 const replaceImageTool='figma_replace_image_fill';
+const importSvgTool='figma_import_svg';
 const chatRaster={
   id:'11111111-1111-4111-8111-111111111111',name:'封面.png',contentType:'image/png',
   bytes:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC','base64'),
+};
+const chatSvg={
+  id:'33333333-3333-4333-8333-333333333333',name:'图标素材.svg',contentType:'image/svg+xml',
+  bytes:Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24" viewBox="0 0 32 24"><path d="M0 0L32 0L24 24Z" fill="#347fee"/></svg>'),
 };
 const croppedImagePaint={type:'IMAGE',imageHash:'a'.repeat(40),scaleMode:'CROP',opacity:.45,
   imageTransform:[[.9,0,.1],[0,.8,.2]],filters:{contrast:.2}};
@@ -109,6 +114,75 @@ test('Bridge Agent keeps image tools scoped and refuses to replay a possibly exe
   await assert.rejects(scope.call(replaceImageTool,{imageId:chatRaster.id}),/已尝试写入/);
   assert.equal(f.plugin.undos,1);
   assert.equal(reported,0);
+});
+
+test('Bridge Agent imports a verified SVG as editable layers on its captured page and deduplicates the request',async t=>{
+  const f=await fixture(t,{initialSelection:'page',vectors:true}),approvals=[],writes=[];
+  const options={bridge:f.bridge,workspaceService:f.workspaceService,projectId:1,context:f.context,
+    images:[chatSvg,chatRaster],confirmWrite:async summary=>approvals.push(summary),
+    onWrite:(receipt,authorship)=>writes.push({receipt,authorship})};
+  const readOnly=await createFigmaAgentScope(options);
+  assert.equal(readOnly.tools.some(entry=>entry.function.name===importSvgTool),false);
+  const scope=await createFigmaAgentScope({...options,allowWrite:true});
+  assert.equal(scope.context.supportsSvgImport,true);
+  assert.match(scope.prompt,/figma_import_svg/);
+  await assert.rejects(scope.call(importSvgTool,{imageId:chatRaster.id}),/SVG 附件/);
+  await assert.rejects(scope.call(importSvgTool,{imageId:chatSvg.id,parentId:f.plugin.frame.id}),/唯一选中/);
+  await assert.rejects(scope.call(importSvgTool,{imageId:chatSvg.id,url:'https://example.invalid/icon.svg'}),/核对参数/);
+  assert.equal(f.plugin.undos,0);
+  assert.equal(approvals.length,0);
+
+  const result=await scope.call(importSvgTool,{imageId:chatSvg.id});
+  assert.equal(result.acknowledged,true);
+  const {id,name,parentId,vectorCount,assetId}=result.data.content;
+  const root=f.plugin.nodes.get(id);
+  assert.strictEqual(root.parent,f.plugin.page);
+  assert.equal(parentId,f.plugin.page.id);
+  assert.equal(root.children[0].type,'VECTOR');
+  assert.equal(root.children[0].vectorPaths[0].data,'M0 0L32 0L24 24Z');
+  assert.equal(vectorCount,1);
+  assert.equal(assetId,createHash('sha256').update(chatSvg.bytes).digest('hex'));
+  assert.deepEqual(approvals[0].targets,[{name:f.context.pageName,changes:['导入可编辑 SVG 图层「图标素材.svg」']}]);
+  assert.deepEqual(writes,[{receipt:{projectId:1,fileKey:f.context.fileKey,nodes:[{id,name}]},
+    authorship:{operation:'create',nodeIds:[id]}}]);
+  assert.deepEqual(await scope.call(importSvgTool,{imageId:chatSvg.id}),result);
+  assert.equal(f.plugin.vectorCreations.length,1);
+  assert.deepEqual(f.plugin.page.selection,[]);
+});
+
+test('Bridge Agent imports SVG inside an explicitly captured frame and blocks a retry after unverified readback',async t=>{
+  const f=await fixture(t,{initialSelection:'frame',vectors:true}),writes=[];
+  const bridge={...f.bridge,async execute(command,dispatch){
+    const ack=await f.bridge.execute(command,dispatch);
+    if(command.type==='import-svg'&&ack.result?.data?.content)ack.result.data.content.vectorCount=0;
+    return ack;
+  }};
+  const scope=await createFigmaAgentScope({bridge,workspaceService:f.workspaceService,projectId:1,context:f.context,
+    images:[chatSvg],allowWrite:true,onWrite:receipt=>writes.push(receipt)});
+  const args={imageId:chatSvg.id,parentId:f.plugin.frame.id};
+  await assert.rejects(scope.call(importSvgTool,args),/未确认.*原稿/);
+  assert.strictEqual(f.plugin.vectorCreations[0].root.parent,f.plugin.frame);
+  await assert.rejects(scope.call(importSvgTool,args),/本轮已尝试导入/);
+  assert.equal(f.plugin.vectorCreations.length,1);
+  assert.equal(writes.length,0);
+});
+
+test('Bridge Agent lists unconverted WebP as reference and never sends its raw bytes to Figma',async t=>{
+  const f=await fixture(t,{initialSelection:'frame',images:true,imageFills:[croppedImagePaint]});
+  const webp={
+    id:'44444444-4444-4444-8444-444444444444',name:'横幅.webp',contentType:'image/webp',
+    bytes:Buffer.from('UklGRjgAAABXRUJQVlA4ICwAAABwAQCdASoHAAUAAUAmJaACdAFAAAD+72SRV6vMq//DlP/8OU//w5T/hfwAAA==','base64'),
+  };
+  const options={bridge:f.bridge,workspaceService:f.workspaceService,projectId:1,context:f.context,allowWrite:true};
+  const reference=await createFigmaAgentScope({...options,images:[webp]});
+  assert.equal(reference.tools.some(entry=>entry.function.name===replaceImageTool),false);
+  assert.deepEqual((await reference.call('figma_get_context')).images,[
+    {id:webp.id,name:webp.name,contentType:webp.contentType,size:webp.bytes.length,referenceOnly:true},
+  ]);
+  const editable=await createFigmaAgentScope({...options,images:[{...webp,contentType:'image/png',bytes:chatRaster.bytes}]});
+  const result=await editable.call(replaceImageTool,{imageId:webp.id});
+  assert.equal(result.acknowledged,true);
+  assert.deepEqual(f.plugin.imageCreations[0].bytes,chatRaster.bytes);
 });
 
 test('Agent writes use native receipts, continue after their own revision and reject changed user selection',async t=>{

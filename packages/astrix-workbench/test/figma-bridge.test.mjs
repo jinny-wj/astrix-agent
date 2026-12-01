@@ -1314,3 +1314,135 @@ test('image fill writes revalidate the exact selection after an asynchronous dis
   await rejected;
   assert.equal(calls,1);
 });
+
+const svgMarkup='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 16"><path d="M0 0H20V16Z" /></svg>';
+const svgFrame={id:'1:2',type:'FRAME',name:'Design frame'};
+
+function svgImportInput(state,overrides={}){
+  return {projectId:1,type:'import-svg',fileKey:state.fileKey,sessionId:state.sessionId,pageId:state.pageId,
+    selectionRevision:state.revision,targetNodeIds:state.nodes.map(node=>node.id),
+    svgAsset:{base64:Buffer.from(svgMarkup).toString('base64'),name:'Brand icon.svg'},...overrides};
+}
+
+function svgImportResult(command,contentOverrides={},overrides={}){
+  const nodeId=contentOverrides.id||'1:10';
+  return receipt(command,{nodeId,pageId:command.pageId,selectionRevision:command.selectionRevision,changedNodeIds:[nodeId],
+    data:{nodeId,format:'SVG_IMPORT',encoding:'json',mimeType:'application/json',
+      content:{id:nodeId,name:command.name,type:'FRAME',pageId:command.pageId,parentId:command.parentId||command.pageId,
+        width:20,height:16,vectorCount:1,assetId:command.vectorAsset.id,...contentOverrides}},...overrides});
+}
+
+test('SVG attachment imports require internal authorization, bounded static bytes and exact captured scope',async t=>{
+  const f=await fixture(t),state={...snapshot(),nodes:[svgFrame]},pair=await f.pair({selection:state});
+  const send=snapshot=>f.request('selection',{fileKey:FILE,sessionId:SESSION,snapshot},{plugin:true,token:pair.token});
+  const forbidden=svgImportInput(state);
+  for(const route of ['commands','manual-commands'])assert.equal((await f.request(route,forbidden)).status,403);
+  await assert.rejects(f.service.execute(forbidden),error=>error.status===409&&/未开放 SVG 导入/.test(error.message));
+
+  const enabled={...state,revision:state.revision+1,supportsSvgImport:true};
+  assert.equal((await send(enabled)).status,200);
+  assert.equal((await f.service.getContext({projectId:1,fileKey:FILE,sessionId:SESSION})).selection.supportsSvgImport,true);
+  for(const overrides of [{sessionId:undefined},{pageId:'0:9'},{targetNodeIds:[]},{parentId:'1:3'}])
+    await assert.rejects(f.service.execute(svgImportInput(enabled,overrides)),error=>error.status===409);
+  await assert.rejects(f.service.execute(svgImportInput(enabled,{targetNodeIds:[svgFrame.id,svgFrame.id]})),/重复图层/);
+  await assert.rejects(f.service.execute(svgImportInput(enabled,{svgAsset:{...forbidden.svgAsset,url:'https://outside.invalid/vector.svg'}})),
+    /已上传的 SVG 附件/);
+  await assert.rejects(f.service.execute(svgImportInput(enabled,{svgAsset:{base64:forbidden.svgAsset.base64+' '}})),/编码无效/);
+  await assert.rejects(f.service.execute(svgImportInput(enabled,{svgAsset:{base64:'A'.repeat(4*1024*1024+4)}})),
+    error=>error.status===413);
+  for(const markup of ['<svg><use href="https://outside.invalid/a.svg#a"/></svg>','<svg><image href="data:image/png;base64,AAAA"/></svg>',
+    '<svg><script/></svg>']){
+    await assert.rejects(f.service.execute(svgImportInput(enabled,{svgAsset:{base64:Buffer.from(markup).toString('base64')}})),
+      error=>error.status===415);
+  }
+  const truncated={...enabled,revision:enabled.revision+1,selectionTruncated:true};
+  assert.equal((await send(truncated)).status,200);
+  await assert.rejects(f.service.execute(svgImportInput(truncated)),error=>error.status===409);
+  const locked={...enabled,revision:truncated.revision+1,nodes:[{...svgFrame,locked:true}]};
+  assert.equal((await send(locked)).status,200);
+  await assert.rejects(f.service.execute(svgImportInput(locked,{parentId:svgFrame.id})),error=>error.status===409);
+  assert.deepEqual((await f.pull(pair)).data.commands,[]);
+});
+
+test('SVG imports lease once and accept only the native receipt for a new editable frame in the captured container',async t=>{
+  const f=await fixture(t,{leaseMs:5,commandTimeoutMs:3000});
+  const state={...snapshot(),supportsSvgImport:true,nodes:[svgFrame]},pair=await f.pair({selection:state});
+  const importing=f.service.execute(svgImportInput(state,{parentId:svgFrame.id}));
+  const command=await pullCommand(f,pair);
+  const assetId=createHash('sha256').update(svgMarkup).digest('hex');
+  assert.equal(command.parentId,svgFrame.id);
+  assert.deepEqual(command.targetNodeIds,[svgFrame.id]);
+  assert.deepEqual(command.vectorAsset,{id:assetId,markup:svgMarkup});
+  await new Promise(resolve=>setTimeout(resolve,10));
+  assert.deepEqual((await f.pull(pair)).data.commands,[],'A possibly applied SVG import must never be redelivered');
+  for(const result of [
+    svgImportResult(command,{id:svgFrame.id}),
+    svgImportResult(command,{parentId:command.pageId}),
+    svgImportResult(command,{assetId:'wrong'}),
+    svgImportResult(command,{vectorCount:0}),
+    svgImportResult(command,{type:'RECTANGLE'}),
+    svgImportResult(command,{},{pageId:'0:9'}),
+    svgImportResult(command,{},{changedNodeIds:['1:10',svgFrame.id]}),
+    svgImportResult(command,{},{selectionRevisionAfter:state.revision+2}),
+  ])assert.equal((await submitAck(f,pair,result)).status,409);
+  const result=svgImportResult(command,{markup:'must not be returned'},{selectionRevisionAfter:state.revision+1});
+  assert.equal((await submitAck(f,pair,result)).status,200);
+  const verified=(await importing).result;
+  assert.deepEqual(verified.data.content,{
+    id:'1:10',name:'Brand icon.svg',type:'FRAME',pageId:'0:1',parentId:svgFrame.id,width:20,height:16,vectorCount:1,assetId,
+  });
+  assert.equal((await submitAck(f,pair,result)).status,200,'A retried receipt needs only retained digest metadata');
+});
+
+test('an SVG page import retains an empty selection and revalidates after asynchronous dispatch guards',async t=>{
+  const f=await fixture(t),state={...snapshot(),supportsSvgImport:true,nodes:[]},pair=await f.pair({selection:state});
+  const creating=f.service.execute(svgImportInput(state));
+  const command=await pullCommand(f,pair);
+  assert.equal(command.parentId,undefined);
+  assert.deepEqual(command.targetNodeIds,[]);
+  assert.equal((await submitAck(f,pair,svgImportResult(command))).status,200);
+  assert.equal((await creating).result.data.content.parentId,state.pageId);
+
+  let calls=0;
+  const rejected=assert.rejects(f.service.execute(svgImportInput(state),{
+    async beforeDispatch(){
+      calls++;
+      const moved={...state,revision:state.revision+1,pageId:'0:9'};
+      assert.equal((await f.request('selection',{fileKey:FILE,sessionId:SESSION,snapshot:moved},{plugin:true,token:pair.token})).status,200);
+    },
+  }),error=>error.status===409&&/SVG 导入页面或选区已变化/.test(error.message));
+  for(let attempt=0;attempt<30&&!calls;attempt++)assert.deepEqual((await f.pull(pair)).data.commands,[]);
+  await rejected;
+  assert.equal(calls,1);
+});
+
+test('the materialized plugin imports an attachment through its HTTP UI and confirms a native editable frame',async t=>{
+  const f=await fixture(t,{commandTimeoutMs:3000});
+  const {pluginDirectory}=await f.service.preparePlugin();
+  const sourceCode=await fs.readFile(path.join(pluginDirectory,'code.js'),'utf8');
+  const p=plugin(FILE,{sourceCode,vectors:true});
+  const ui=await createPluginUiHarness({plugin:p,baseUrl:f.origin});
+  const {code}=(await f.request('pair',{action:'create',projectId:1})).data;
+  await ui.pair(code);
+  const binding={projectId:1,fileKey:FILE,sessionId:p.id};
+  const {selection}=await f.service.getContext(binding);
+  assert.equal(selection.supportsSvgImport,true);
+  const importing=f.service.execute(svgImportInput(selection));
+  for(let attempt=0;attempt<30&&!p.vectorCreations.length;attempt++){
+    await ui.tick();
+    await new Promise(resolve=>setTimeout(resolve,2));
+  }
+  const {result}=await importing;
+  assert.equal(result.ok,true,result.message);
+  const {nodeId}=result;
+  assert.equal(result.data.content.vectorCount,1);
+  assert.equal(p.vectorCreations.length,1);
+  assert.equal(p.nodes.get(nodeId).name,'Brand icon.svg');
+  assert.equal(p.nodes.get(nodeId).parent.id,p.page.id);
+  assert.deepEqual(p.nodes.get(nodeId).children.map(child=>child.type),['VECTOR']);
+  assert.deepEqual(p.page.selection.map(node=>node.id),[p.text.id]);
+  assert.equal(p.text.characters,'Initial');
+  assert.equal(p.undos,1);
+  assert.equal((await f.service.getContext(binding)).selectionRevision,result.selectionRevisionAfter);
+  assert.deepEqual(ui.errors,[]);
+});

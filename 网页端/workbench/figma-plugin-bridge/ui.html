@@ -154,8 +154,8 @@ async function poll(connection){
     const commands=result.commands;if(commands.some(command=>command.fileKey!==value.fileKey||command.sessionId!==value.sessionId||typeof command.id!=='string'))throw Error('服务返回了不属于当前文件会话的命令');
     const dispatchId=connection.generation+'-'+Date.now().toString(36)+'-'+(++sequence);
     const viewportIds=new Set(commands.filter(command=>command.type==='get-authorship-viewport').map(command=>command.id));
-    const motionWriteIds=new Set(commands.filter(command=>command.type==='apply-motion').map(command=>command.id));
-    pending.set(dispatchId,{ticket:value,ids:new Set(commands.map(command=>command.id)),viewportIds,motionWriteIds});
+    const verifiedWriteIds=new Set(commands.filter(command=>['apply-motion','replace-image-fill','import-svg'].includes(command.type)).map(command=>command.id));
+    pending.set(dispatchId,{ticket:value,ids:new Set(commands.map(command=>command.id)),viewportIds,verifiedWriteIds});
     while(pending.size>100)pending.delete(pending.keys().next().value);
     parent.postMessage({pluginMessage:{type:'apply-commands',connectionId:value.origin,dispatchId,commands}},'*');
   }catch(error){failed(connection,value,error);}finally{if(connection.generation===value.generation)connection.busy=false;}
@@ -179,8 +179,8 @@ async function acknowledge(message){
       log(connection,'收到真实执行回执：'+visibleResults.map(result=>result.ok?'成功':'失败 '+(result.message||'')).join('；'));
   }
   catch(error){
-    if(current(value,true))log(connection,message.results.some(result=>dispatch.motionWriteIds.has(result.id))
-      ?'未能提交动效回执，请在原稿核对当前轨道'
+    if(current(value,true))log(connection,message.results.some(result=>result.ok&&dispatch.verifiedWriteIds.has(result.id))
+      ?'未能提交写入回执，请在原稿核对修改结果'
       :'回执提交失败，将由原服务按相同命令 ID 重试');
   }
 }

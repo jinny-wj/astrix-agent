@@ -10,7 +10,9 @@ const checkDraftOpenRecovery=process.argv.includes('--draft-open-recovery');
 const checkDraftHandoff=checkDraftOpenRecovery||process.argv.includes('--draft-handoff');
 const checkMotionPluginOnly=process.argv.includes('--motion-plugin');
 const checkMotionBridgeOnly=checkMotionPluginOnly||process.argv.includes('--motion-bridge');
-const checkChatImageOnly=process.argv.includes('--chat-image-replacement');
+const checkChatWebpOnly=process.argv.includes('--chat-webp-replacement');
+const checkChatSvgOnly=process.argv.includes('--chat-svg-import');
+const checkChatImageOnly=checkChatWebpOnly||checkChatSvgOnly||process.argv.includes('--chat-image-replacement');
 const root=path.resolve(__dirname,'..'),port=checkChatImageOnly?4364:checkMotionBridgeOnly?4363:checkDraftHandoff?4362:4361,origin='http://127.0.0.1:'+port;
 const checkDesignPanelsOnly=process.argv.includes('--design-panels');
 const checkStartupRecoveryOnly=process.argv.includes('--workspace-startup-recovery');
@@ -36,7 +38,8 @@ if(isolatedRoot){
   delete process.env.ASTRIX_INSTANCE_ID;
   process.once('exit',()=>rmSync(isolatedRoot,{recursive:true,force:true}));
 }
-const report={mode:checkChatImageOnly?'isolated-desktop-chat-image-replacement':
+const report={mode:checkChatSvgOnly?'isolated-desktop-chat-svg-import':checkChatWebpOnly?'isolated-desktop-chat-webp-replacement':
+  checkChatImageOnly?'isolated-desktop-chat-image-replacement':
   checkMotionBridgeOnly?'isolated-desktop-motion-and-bridge-fixture':
   checkDraftHandoff?'signed-in-draft-handoff-fixture':'real-website-desktop-and-plugin-api-fixture',
   assertions:{},steps:[]};let win,finishing=false,pump,ui,plugin,fixtureGuestPull;
@@ -1275,12 +1278,16 @@ async function checkChatWrite(sessionId) {
   }
 }
 
-async function checkChatImageReplacement(projectId,sessionId){
+async function checkChatMaterial(projectId,sessionId){
   const {createHash}=require('node:crypto');
   const {createServer}=require('node:http');
-  const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC';
-  const bytes=Buffer.from(png,'base64');
-  const assetName='Astrix replacement.png';
+  const extension=checkChatSvgOnly?'svg':checkChatWebpOnly?'webp':'png';
+  const mediaType=checkChatSvgOnly?'image/svg+xml':'image/'+extension;
+  const bytes=checkChatSvgOnly?Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="24" viewBox="0 0 40 24"><path d="M2 2 L38 2 L38 22 L2 22 Z" fill="#1177bb"/><circle cx="12" cy="12" r="5" fill="#fff"/></svg>'):
+    Buffer.from(checkChatWebpOnly?'UklGRlgAAABXRUJQVlA4WAoAAAAQAAAABwAABQAAQUxQSA8AAAABB1DAiAgABOF/20RE/0MAVlA4ICIAAABwAQCdASoIAAYAAUAmJZQCdAFAAAD+/DeG0iEGIwzrAAAA':
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC','base64');
+  const assetName=(checkChatSvgOnly?'Astrix editable vector.':'Astrix replacement.')+extension;
+  const toolName=checkChatSvgOnly?'figma_import_svg':'figma_replace_image_fill';
   const node=plugin.frame;
   node.name='Image fill fixture';
   const oldImage=plugin.figma.createImage(Buffer.from('Original image fixture'));
@@ -1292,14 +1299,14 @@ async function checkChatImageReplacement(projectId,sessionId){
   node.fills=structuredClone(oldPaints);
   const geometry=[node.x,node.y,node.width,node.height,node.parent.id,node.children.length,plugin.nodes.size];
   selectFixtureLayers([node]);
-  const expectedHash=createHash('sha1').update(bytes).digest('hex');
+  const initialNodes=new Set(plugin.nodes.keys());
   const assetIDs=[],receipts=[];
   const modelStages=[];
   const provider=createServer(async(req,res)=>{
     const chunks=[];
     for await(const chunk of req)chunks.push(chunk);
     const body=JSON.parse(Buffer.concat(chunks)),toolResult=body.messages.findLast(message=>message.role==='tool');
-    modelStages.push({tool:toolResult?.tool_call_id,offered:body.tools?.some(tool=>tool.function.name==='figma_replace_image_fill')});
+    modelStages.push({tool:toolResult?.tool_call_id,offered:body.tools?.some(tool=>tool.function.name===toolName)});
     const toolCall=(name,args)=>({role:'assistant',content:null,tool_calls:[{id:name,type:'function',
       function:{name,arguments:JSON.stringify(args)}}]});
     let message;
@@ -1312,10 +1319,10 @@ async function checkChatImageReplacement(projectId,sessionId){
       modelStages.at(-1).attachments=context.images?.map(image=>image.name||image.fileName);
       modelStages.at(-1).target=context.targetNodeIds;
       const attachment=context.images?.find(image=>(image.name||image.fileName)===assetName);
-      const offered=body.tools?.some(tool=>tool.function.name==='figma_replace_image_fill');
+      const offered=body.tools?.some(tool=>tool.function.name===toolName);
       if(attachment?.id&&offered){
         assetIDs.push(attachment.id);
-        message=toolCall('figma_replace_image_fill',{imageId:attachment.id,fillIndex:1});
+        message=toolCall(toolName,{imageId:attachment.id,...(checkChatSvgOnly?{parentId:node.id}:{fillIndex:1})});
       }else message={role:'assistant',content:'图片填充工具或本机附件不可用。'};
     }else{
       const value=JSON.parse(toolResult.content);
@@ -1340,8 +1347,8 @@ async function checkChatImageReplacement(projectId,sessionId){
       const input=document.querySelector('.input-box[contenteditable]');
       input.focus();
       const clipboard=new DataTransfer();
-      clipboard.items.add(new File([Uint8Array.from(atob(${JSON.stringify(png)}),char=>char.charCodeAt(0))],
-        ${JSON.stringify(assetName)},{type:'image/png'}));
+      clipboard.items.add(new File([Uint8Array.from(atob(${JSON.stringify(bytes.toString('base64'))}),char=>char.charCodeAt(0))],
+        ${JSON.stringify(assetName)},{type:${JSON.stringify(mediaType)}}));
       input.dispatchEvent(new ClipboardEvent('paste',{clipboardData:clipboard,bubbles:true,cancelable:true}));
     })()`);
     await until(()=>main(`document.body.innerText.includes(${JSON.stringify(assetName)})||
@@ -1359,42 +1366,75 @@ async function checkChatImageReplacement(projectId,sessionId){
     },'The real composer uploads the pasted attachment to the current project',10000);
     const originalUpload=await fetch(origin+'/__local/chat-images/'+uploadedId+'?projectId='+projectId);
     if(!originalUpload.ok||!Buffer.from(await originalUpload.arrayBuffer()).equals(bytes))throw Error('The attachment bytes changed during upload');
+    let expectedBytes=bytes;
+    if(checkChatWebpOnly){
+      expectedBytes=await until(async()=>{
+        try{return await fs.readFile(path.join(attachmentFolder,uploadedId+'.bridge.png'));}
+        catch(error){if(error.code==='ENOENT')return false;throw error;}
+      },'The real composer stages a Bridge-compatible PNG beside the original WebP');
+      report.assertions.chatWebpConversionPreservesPixels=await main(`(async()=>{
+        const pixelData=async(base64,type)=>{
+          const image=await createImageBitmap(new Blob([Uint8Array.from(atob(base64),s=>s.charCodeAt(0))],{type}));
+          try{
+            const canvas=document.createElement('canvas');
+            canvas.width=image.width;canvas.height=image.height;
+            const context=canvas.getContext('2d');
+            context.drawImage(image,0,0);
+            return [image.width,image.height,...context.getImageData(0,0,image.width,image.height).data];
+          }finally{image.close();}
+        };
+        const source=await pixelData(${JSON.stringify(bytes.toString('base64'))},'image/webp');
+        const converted=await pixelData(${JSON.stringify(expectedBytes.toString('base64'))},'image/png');
+        return source[0]===8&&source[1]===6&&source.some((value,index)=>index>1&&(index-2)%4===3&&value<255)&&
+          source.length===converted.length&&source.every((value,index)=>value===converted[index]);
+      })()`);
+    }
+    const expectedHash=createHash('sha1').update(expectedBytes).digest('hex');
     await main(`(() => {
       const input=document.querySelector('.input-box[contenteditable]');
       input.focus();
-      document.execCommand('insertText',false,'用这张图片替换当前画框第二项填充，只替换图片。');
+      document.execCommand('insertText',false,${JSON.stringify(checkChatSvgOnly?'把这个 SVG 作为可编辑矢量放到当前画框内。':'用这张图片替换当前画框第二项填充，只替换图片。')});
     })()`);
     await main("document.querySelector('.input-box[contenteditable]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))");
     await until(()=>main("Boolean(document.querySelector('.astrix-figma-approval'))"),
       'Image replacement waits for explicit Figma approval');
     report.assertions.chatImageWaitsForApproval=assetIDs.length===1&&assetIDs[0]===uploadedId&&
-      node.fills[1].imageHash===oldImage.hash&&plugin.undos===0&&
+      node.fills[1].imageHash===oldImage.hash&&plugin.nodes.size===initialNodes.size&&plugin.undos===0&&
       (await main(`document.querySelector('.astrix-figma-approval').textContent.includes(${JSON.stringify(assetName)})`));
     await main("document.querySelector('.astrix-figma-approval button:last-child').click()");
-    await until(()=>node.fills[1].imageHash===expectedHash&&receipts.some(receipt=>receipt.acknowledged===true),
-      'Figma plugin reports the exact new image on the selected fill');
+    await until(()=>receipts.some(receipt=>receipt.acknowledged===true)&&
+      (checkChatSvgOnly?node.children.some(layer=>!initialNodes.has(layer.id)):node.fills[1].imageHash===expectedHash),
+      'Figma plugin acknowledges the authorized attachment operation');
+    const resultLayer=checkChatSvgOnly?node.children.find(layer=>!initialNodes.has(layer.id)):node;
     const expectedPaints=structuredClone(oldPaints);
     expectedPaints[1].imageHash=expectedHash;
-    report.assertions.chatImagePreservesFillPropertiesAndLayer=
-      JSON.stringify(node.fills)===JSON.stringify(expectedPaints)&&node.name==='Image fill fixture'&&
-      JSON.stringify(geometry)===JSON.stringify([node.x,node.y,node.width,node.height,node.parent.id,node.children.length,plugin.nodes.size])&&
-      expectedHash!==oldImage.hash&&plugin.undos===1&&plugin.imageCreations.some(image=>image.hash===expectedHash&&image.bytes.equals(bytes));
+    if(checkChatSvgOnly){
+      report.assertions.chatSvgCreatesEditableLayersInSelectedFrame=resultLayer.type==='FRAME'&&resultLayer.parent===node&&
+        resultLayer.children.length===2&&resultLayer.children.every(layer=>layer.type==='VECTOR')&&
+        plugin.vectorCreations.length===1&&JSON.stringify(node.fills)===JSON.stringify(oldPaints)&&plugin.undos===1;
+    }else{
+      report.assertions.chatImagePreservesFillPropertiesAndLayer=
+        JSON.stringify(node.fills)===JSON.stringify(expectedPaints)&&node.name==='Image fill fixture'&&
+        JSON.stringify(geometry)===JSON.stringify([node.x,node.y,node.width,node.height,node.parent.id,node.children.length,plugin.nodes.size])&&
+        expectedHash!==oldImage.hash&&plugin.undos===1&&plugin.imageCreations.some(image=>image.hash===expectedHash&&image.bytes.equals(expectedBytes));
+    }
     await until(async()=>{
       const history=await request('/api/session/history_message?sessionId='+encodeURIComponent(sessionId));
       return history.find(message=>message.messageRole==='user'&&message.messageContext?.attachmentContext?.fileList?.some(
         entry=>entry.id===assetIDs[0]&&entry.url==='/__local/chat-images/'+assetIDs[0]+'?projectId='+projectId))&&
         history.some(message=>message.messageRole==='assistant'&&message.messageEvents?.some(
-          event=>event.name==='local-figma-result'&&event.value.nodes.length===1&&event.value.nodes[0].id===node.id));
-    },'Local history keeps project attachment and exact original layer receipt');
+          event=>event.name==='local-figma-result'&&event.value.nodes.length===1&&event.value.nodes[0].id===resultLayer.id));
+    },'Local history keeps the project attachment and exact layer receipt');
     report.assertions.chatImagePersistedOriginalLayerReceipt=true;
-    const locator='.astrix-figma-result-list button[aria-label="定位图层 Image fill fixture"]';
+    const locator='.astrix-figma-result-list button[aria-label="定位图层 '+resultLayer.name+'"]';
     await until(()=>main(`Boolean(document.querySelector(${JSON.stringify(locator)}))`),'Image replacement reply offers a layer locator');
     selectFixtureLayers([plugin.text]);
     await until(()=>main("window.__astrixFigmaChatContext()?.targetNodeIds.join()==='1:1'"),'Select a different fixture layer before locating');
     await main(`document.querySelector(${JSON.stringify(locator)}).click()`);
-    await until(()=>plugin.page.selection[0]?.id===node.id,'Reply locates the same modified Figma layer');
+    await until(()=>plugin.page.selection[0]?.id===resultLayer.id,'Reply locates the verified Figma result layer');
     report.assertions.chatImageReplyLocatesOriginalLayer=true;
-    console.log('Step: right chat pasted a local image and replaced one fill with verified bytes on the original layer');
+    console.log(checkChatSvgOnly?'Step: right chat pasted an SVG and imported editable vectors into the selected frame':
+      'Step: right chat pasted a local image and replaced one fill with verified bytes on the original layer');
   } catch(error) {
     report.chatImageFailure={modelStages,assets:assetIDs.length,receipts,
       screen:await main('document.body.innerText.slice(-1600)').catch(()=>null)};
@@ -1482,7 +1522,7 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   report.assertions.materializedPlugin=access.allowedDomains?.length===1&&access.allowedDomains[0]==='none'&&access.devAllowedDomains?.includes('http://localhost:'+port);
   const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));
   plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly,annotations:checkDesignPanelsOnly,
-    images:checkChatImageOnly||checkWebCaptureImages||checkWebCaptureVectors||checkWebCaptureWebp,vectors:checkWebCaptureVectors,
+    images:checkChatImageOnly||checkWebCaptureImages||checkWebCaptureVectors||checkWebCaptureWebp,vectors:checkChatSvgOnly||checkWebCaptureVectors,
     gif:checkWebCaptureGif,
     geometry:checkDesignPanelsOnly,viewport:checkDesignPanelsOnly,activity:checkDesignPanelsOnly,
     motion:checkMotionBridgeOnly,legacyMotion:checkMotionBridgeOnly&&!checkMotionPluginOnly,
@@ -1516,7 +1556,7 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
     return await finish(true);
   }
   if(checkChatImageOnly){
-    await checkChatImageReplacement(project.id,session.sessionId);
+    await checkChatMaterial(project.id,session.sessionId);
     if(!Object.values(report.assertions).every(Boolean))throw Error('A chat image replacement integration assertion failed');
     return await finish(true);
   }

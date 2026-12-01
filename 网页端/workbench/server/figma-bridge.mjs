@@ -6,7 +6,9 @@ import {createHash,randomBytes,randomUUID,timingSafeEqual} from 'node:crypto';
 import {figmaRasterDimensions,maxCaptureImageCount,maxCaptureImageTotalBytes,maxCaptureImagePixels,normalizeCaptureImageAsset} from './web-capture-images.mjs';
 import {maxCaptureVectors,maxCaptureVectorBytes,maxCaptureVectorTotalBytes,serializeCaptureVector} from '../frontend-tools/web-capture-vector.mjs';
 import {createMotionRuntime} from '../figma-plugin-bridge/motion-runtime.mjs';
+import {createSvgMarkupValidator} from '../figma-plugin-bridge/svg-validation.mjs';
 import {maxChatImageBytes} from './chat-images.mjs';
+import {validateFigmaSvg} from './figma-svg-validation.mjs';
 
 const fail=(message,status=400,extra={})=>Object.assign(new Error(message),{status,...extra});
 const PREFIX='/__local/figma/bridge/';
@@ -18,12 +20,17 @@ const maxImageFillEncodedBytes=4*Math.ceil(maxChatImageBytes/3);
 const maxImageFillPullBytes=maxImageFillEncodedBytes+64*1024;
 const maxQueuedImageBytes=8*1024*1024;
 const maxQueuedVectorBytes=4*maxCaptureVectorTotalBytes;
+const maxSvgImportBytes=3*1024*1024;
+const maxSvgImportEncodedBytes=4*Math.ceil(maxSvgImportBytes/3);
+const maxSvgImportPullBytes=2*maxSvgImportBytes+64*1024;
+const maxQueuedSvgImportBytes=8*1024*1024;
 const maxVectorEditableLeaves=512;
 const authorshipGeometryType='get-authorship-geometry';
 const authorshipViewportType='get-authorship-viewport';
 const readMotionType='get-motion',applyMotionType='apply-motion';
 const motionTypes=new Set([readMotionType,applyMotionType]);
 const replaceImageFillType='replace-image-fill';
+const importSvgType='import-svg';
 const motionStatuses=new Set(['ready','invalid-target','unavailable','changed-scope','changed','incompatible']);
 const motionRuntime=createMotionRuntime();
 const maxMotionStateBytes=256*1024;
@@ -40,7 +47,7 @@ const string=(value,field,max=500)=>{if(typeof value!=='string'||!value.trim()||
 const number=(value,name,min,max)=>{if(typeof value!=='number'||!Number.isFinite(value)||value<min||value>max)throw fail(name+' 数值超出范围');return value;};
 const isObject=value=>value&&typeof value==='object'&&!Array.isArray(value);
 const sourceDir=path.join(layoutConfig.getLayout().webRoot,'figma-plugin-bridge');
-const writeTypes=new Set(['create-frame','create-text','create-layout','patch-nodes','set-prototype-link','append-annotation',applyMotionType,replaceImageFillType]);
+const writeTypes=new Set(['create-frame','create-text','create-layout','patch-nodes','set-prototype-link','append-annotation',applyMotionType,replaceImageFillType,importSvgType]);
 const manualWriteTypes=new Set(['patch-nodes','set-prototype-link','append-annotation']);
 const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema','get-prototype-links','get-annotations',authorshipGeometryType,authorshipViewportType,readMotionType]);
 const safeEqual=(left,right)=>typeof left==='string'&&left.length===right.length&&timingSafeEqual(Buffer.from(left),Buffer.from(right));
@@ -138,6 +145,68 @@ function verifiedImageFillReceipt(record,result){
     ...(selectionRevisionAfter!==undefined&&{selectionRevisionAfter}),
     data:{nodeId:id,format:'IMAGE_FILL',encoding:'json',mimeType:'application/json',
       content:{id,type,name,fillIndex,imageHash,scaleMode,changed,assetId,bytesVerified}}};
+}
+
+function svgImportContextMatches(command,selection){
+  if(!selection||selection.supportsSvgImport!==true||selection.selectionTruncated||
+    selection.revision!==command.selectionRevision||selection.pageId!==command.pageId||
+    selection.nodes.length!==command.targetNodeIds.length)return false;
+  const selected=new Set(command.targetNodeIds);
+  if(!selection.nodes.every(node=>selected.has(node.id)))return false;
+  const [parent]=selection.nodes;
+  return command.parentId===undefined||
+    (selection.nodes.length===1&&parent.id===command.parentId&&parent.type==='FRAME'&&parent.locked!==true);
+}
+
+function normalizeSvgImport(input,session,command){
+  const {selection}=session;
+  if(input.sessionId!==session.sessionId||!Array.isArray(input.targetNodeIds)||input.targetNodeIds.length>100)
+    throw fail('导入 SVG 需要明确的 Figma 插件会话和完整选区',409);
+  command.pageId=binding(input.pageId,'页面');
+  command.targetNodeIds=input.targetNodeIds.map(id=>layerId(id,'图层'));
+  if(new Set(command.targetNodeIds).size!==command.targetNodeIds.length)throw fail('SVG 导入选区包含重复图层');
+  if(input.parentId!==undefined)command.parentId=layerId(input.parentId,'父级画框');
+  if(!svgImportContextMatches(command,selection))
+    throw fail('Figma 页面或选区已变化，或当前插件未开放 SVG 导入',409);
+  const asset=input.svgAsset;
+  if(!isObject(asset)||typeof asset.base64!=='string'||!asset.base64||
+    Object.keys(asset).some(key=>key!=='base64'&&key!=='name'))throw fail('请选择本项目已上传的 SVG 附件');
+  if(asset.base64.length>maxSvgImportEncodedBytes)throw fail('单张 SVG 不能超过 3 MB',413);
+  const raw=Buffer.from(asset.base64,'base64');
+  if(!raw.length||raw.toString('base64')!==asset.base64)throw fail('SVG 附件编码无效');
+  const markup=validateFigmaSvg(raw);
+  command.name=asset.name===undefined?'SVG':string(asset.name,'SVG 附件名称',180).trim();
+  command.vectorAsset={id:sha(raw),markup};
+  return {id:command.vectorAsset.id,queuedBytes:bytes(command.vectorAsset)};
+}
+
+function verifiedSvgImportReceipt(record,result){
+  const {command,svgImportAsset}=record,{data,changedNodeIds,selectionRevisionAfter}=result,content=data?.content;
+  const invalid=()=>fail('Figma SVG 导入回执无效或与目标画布不符',409);
+  if(!record.leasedUntil)throw invalid();
+  const receipt={id:result.id,ok:result.ok,fileKey:command.fileKey,sessionId:command.sessionId,changedNodeIds:[],
+    ...(typeof result.message==='string'&&{message:result.message.slice(0,500)})};
+  if(!result.ok){
+    if(data!==undefined||changedNodeIds.length||selectionRevisionAfter!==undefined)throw invalid();
+    return receipt;
+  }
+  const id=result.nodeId;
+  if(!isFigmaLayerId(id)||id===command.pageId||command.targetNodeIds.includes(id)||
+    result.pageId!==command.pageId||result.selectionRevision!==command.selectionRevision||
+    changedNodeIds.length!==1||changedNodeIds[0]!==id||
+    (selectionRevisionAfter!==undefined&&selectionRevisionAfter!==command.selectionRevision+1)||
+    data?.nodeId!==id||data.format!=='SVG_IMPORT'||data.encoding!=='json'||data.mimeType!=='application/json'||
+    !isObject(content)||content.id!==id||content.type!=='FRAME'||content.name!==command.name||
+    content.pageId!==command.pageId||content.parentId!==(command.parentId||command.pageId)||
+    content.assetId!==svgImportAsset.id||!Number.isSafeInteger(content.vectorCount)||
+    content.vectorCount<1||content.vectorCount>12000||
+    !['width','height'].every(edge=>Number.isFinite(content[edge])&&content[edge]>0&&content[edge]<=100000))
+    throw invalid();
+  const {name,type,pageId,parentId,width,height,vectorCount,assetId}=content;
+  return {...receipt,nodeId:id,pageId,selectionRevision:command.selectionRevision,changedNodeIds,
+    ...(selectionRevisionAfter!==undefined&&{selectionRevisionAfter}),
+    data:{nodeId:id,format:'SVG_IMPORT',encoding:'json',mimeType:'application/json',
+      content:{id,name,type,pageId,parentId,width,height,vectorCount,assetId}}};
 }
 
 function normalizeMotionCommand(input,session,command){
@@ -666,7 +735,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
   const bridgePorts=[...new Set([4317,5273,port])],endpoints=bridgePorts.map(value=>`http://127.0.0.1:${value}`);
   const pluginDirectory=path.resolve(dataDir,'figma-plugin'),storeDir=path.resolve(dataDir,'figma-bridge');
   const codes=new Map(),sessions=new Map(),commands=new Map(),waiters=new Map(),attempts=new Map();
-  let storePromise,storeQueue=Promise.resolve(),pluginPreparation,closed=false,queuedImageBytes=0,queuedVectorBytes=0;
+  let storePromise,storeQueue=Promise.resolve(),pluginPreparation,closed=false,queuedImageBytes=0,queuedVectorBytes=0,queuedSvgImportBytes=0;
   async function directory(full){await fs.mkdir(full,{recursive:true,mode:0o700});const stat=await fs.lstat(full);if(!stat.isDirectory()||stat.isSymbolicLink())throw fail('桥接目录不允许符号链接',403);return full;}
   async function regular(file){try{const stat=await fs.lstat(file);if(!stat.isFile()||stat.isSymbolicLink())throw fail('桥接文件不允许符号链接',403);}catch(error){if(error.code!=='ENOENT')throw error;}}
   async function storage(){
@@ -687,7 +756,8 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       await directory(pluginDirectory);
       for(const name of ['code.js','ui.html','manifest.json','SOURCES.json','README.md']){
         let text=await fs.readFile(path.join(sourceDir,name),'utf8');
-        if(name==='code.js')text='const createMotionRuntime = '+createMotionRuntime.toString()+';\n'+text;
+        if(name==='code.js')text='const createMotionRuntime = '+createMotionRuntime.toString()+';\n'+
+          'const createSvgMarkupValidator = '+createSvgMarkupValidator.toString()+';\n'+text;
         if(name==='ui.html'){
           const marker='<!-- ASTRIX_BRIDGE_ENDPOINTS -->';
           if(text.split(marker).length!==2)throw fail('Figma 插件端点配置标记无效',409);
@@ -732,6 +802,10 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(record.imageFillAsset){
       queuedImageBytes-=record.imageFillAsset.imageBytes;
       delete record.command.imageAsset;
+    }
+    if(record.svgImportAsset){
+      queuedSvgImportBytes-=record.svgImportAsset.queuedBytes;
+      delete record.command.vectorAsset;
     }
     if(record.layoutAssets){
       queuedImageBytes-=record.layoutAssets.imageBytes;
@@ -786,6 +860,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(type==='get-annotations'||type==='append-annotation')normalizeAnnotationCommand(input,session.selection,command);
     if(motionTypes.has(type))normalizeMotionCommand(input,session,command);
     const imageFillAsset=type===replaceImageFillType?normalizeImageFillCommand(input,session,command):undefined;
+    const svgImportAsset=type===importSvgType?normalizeSvgImport(input,session,command):undefined;
     if(type===authorshipGeometryType)normalizeAuthorshipGeometry(input,session,command);
     if(type===authorshipViewportType)normalizeAuthorshipViewport(input,session,command);
     if(type==='patch-nodes'){
@@ -833,15 +908,19 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const imageBytes=layoutAssets?.imageBytes||imageFillAsset?.imageBytes||0;
     if(imageBytes&&queuedImageBytes+imageBytes>maxQueuedImageBytes)throw fail('待写入的 Figma 图片过多，请等待当前操作完成',429);
     if(layoutAssets&&queuedVectorBytes+layoutAssets.vectorBytes>maxQueuedVectorBytes)throw fail('待写入网页 SVG 过多，请等待当前导入完成',429);
+    if(svgImportAsset&&queuedSvgImportBytes+svgImportAsset.queuedBytes>maxQueuedSvgImportBytes)
+      throw fail('待导入的 SVG 附件过多，请等待当前操作完成',429);
     const commandBytes=bytes(command);
-    if(commandBytes+bytes({commands:[]})>(imageFillAsset?maxImageFillPullBytes:maxPullBytes))throw fail('Figma 命令超过桥接传输限制',413);
+    const pullLimit=svgImportAsset?maxSvgImportPullBytes:imageFillAsset?maxImageFillPullBytes:maxPullBytes;
+    if(commandBytes+bytes({commands:[]})>pullLimit)throw fail('Figma 命令超过桥接传输限制',413);
     if(closed)throw fail('Figma 桥接已关闭',503);if(input.signal?.aborted)throw fail('Figma 任务已取消',499);
     const createdAt=Date.now();
     const record={id:command.id,projectId:project.projectId,projectKey:project.projectKey,pairingId:session.pairingId,
-      command,commandBytes,layoutAssets,imageFillAsset,manual,status:'pending',createdAt,leasedUntil:0};
+      command,commandBytes,layoutAssets,imageFillAsset,svgImportAsset,manual,status:'pending',createdAt,leasedUntil:0};
     if((writeTypes.has(type)||type===readMotionType)&&typeof beforeDispatch==='function')record.beforeDispatch=beforeDispatch;
     queuedImageBytes+=imageBytes;
     if(layoutAssets)queuedVectorBytes+=layoutAssets.vectorBytes;
+    if(svgImportAsset)queuedSvgImportBytes+=svgImportAsset.queuedBytes;
     const timeout=type===authorshipViewportType?Math.min(commandTimeoutMs,viewportCommandTimeoutMs):commandTimeoutMs;
     record.timer=setTimeout(()=>complete(record,'timeout'),timeout);record.timer.unref();commands.set(record.id,record);
     if(type===authorshipViewportType){
@@ -894,6 +973,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(selection.supportsLayoutImages!==true)delete selection.supportsLayoutImages;
     if(selection.supportsLayoutImages!==true||selection.supportsLayoutGif!==true)delete selection.supportsLayoutGif;
     if(selection.supportsLayoutVectors!==true)delete selection.supportsLayoutVectors;
+    if(selection.supportsSvgImport!==true)delete selection.supportsSvgImport;
     if(selection.supportsAuthorshipGeometry!==true)delete selection.supportsAuthorshipGeometry;
     if(selection.supportsAuthorshipActivity!==true)delete selection.supportsAuthorshipActivity;
     if(selection.supportsAuthorshipViewport!==true)delete selection.supportsAuthorshipViewport;
@@ -917,15 +997,16 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     let size=bytes({commands:[]});
     for(const value of commands.values()){
       const priorLease=value.leasedUntil,type=value.command.type;
-      const motion=motionTypes.has(type),imageFill=type===replaceImageFillType;
-      const oneShot=type===applyMotionType||imageFill;
+      const motion=motionTypes.has(type),imageFill=type===replaceImageFillType,svgImport=type===importSvgType;
+      const targeted=motion||imageFill||svgImport,oneShot=type===applyMotionType||imageFill||svgImport;
       if(value.status!=='pending'||value.pairingId!==pairing.id||value.command.fileKey!==body.fileKey||
         value.command.sessionId!==body.sessionId||priorLease>Date.now()||
         oneShot&&priorLease>0)continue;
       const encoded=value.commandBytes+Number(batch.length>0);
-      if(batch.length>=10||size+encoded>(imageFill?maxImageFillPullBytes:maxPullBytes))break;
+      const pullLimit=svgImport?maxSvgImportPullBytes:imageFill?maxImageFillPullBytes:maxPullBytes;
+      if(batch.length>=10||size+encoded>pullLimit)break;
       const guard=value.beforeDispatch;
-      if(guard||motion||imageFill){
+      if(guard||targeted){
         // Send this write as soon as its asynchronous validation completes.
         // Another pending write must not extend the post-validation window.
         if(batch.length)break;
@@ -933,13 +1014,15 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
         let dispatchError;
         try{
           if(guard)await guard({redelivery});
-          if(motion||imageFill){
+          if(targeted){
             const current=sessions.get(sessionKey(pairing.fileKey,pairing.sessionId));
             if(current?.pairingId!==pairing.id||Date.now()-current.seen>=selectionTTL)throw fail('Figma 插件会话已变化',409);
-            const matches=imageFill?imageFillContextMatches(value.command,current.selection):
+            const matches=svgImport?svgImportContextMatches(value.command,current.selection):
+              imageFill?imageFillContextMatches(value.command,current.selection):
               motionContextMatches(value.command,current.selection)&&
                 (type!==applyMotionType||current.selection.nodes[0].locked!==true);
-            if(!matches)throw fail(imageFill?'Figma 图片填充选区已变化，请重新确认':'Figma 动效选区已变化，请重新读取轨道',409);
+            if(!matches)throw fail(svgImport?'Figma SVG 导入页面或选区已变化，请重新确认':
+              imageFill?'Figma 图片填充选区已变化，请重新确认':'Figma 动效选区已变化，请重新读取轨道',409);
           }
         }
         catch(error){dispatchError=error?.message||'无法重新校验 Figma 写入目标';}
@@ -953,13 +1036,13 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       size+=encoded;
       value.leasedUntil=Date.now()+leaseMs;
       batch.push(clone(value.command));
-      if(guard||motion||imageFill)break;
+      if(guard||targeted)break;
     }
     return {commands:batch,...(session.viewportTracking?.until>now&&{pollAfterMs:viewportPollAfterMs})};
   }
   async function ack(body,token){
     const pairing=await authenticate(body,token);if(!Array.isArray(body.results)||body.results.length>10||bytes(body)>4.5*1024*1024)throw fail('执行回执无效或过大');const accepted=[];
-    const imageFillReceipts=new Map();
+    const guardedAssetReceipts=new Map();
     // Validate the complete batch before completing any waiters.
     for(const result of body.results){const record=commands.get(result?.id);if(!record||record.pairingId!==pairing.id||record.command.fileKey!==body.fileKey||record.command.sessionId!==body.sessionId)throw fail('回执不属于该配对/文件/会话',403);if(result.fileKey!==body.fileKey||result.sessionId!==body.sessionId||typeof result.ok!=='boolean')throw fail('回执文件/会话不匹配',403);if(!Array.isArray(result.changedNodeIds)||result.changedNodeIds.length>100)throw fail('回执变更列表无效');}
     for(const result of body.results){
@@ -974,7 +1057,8 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(result.ok&&['get-annotations','append-annotation'].includes(record.command.type))
         assertAnnotationReceipt(record.command,result);
       if(motionTypes.has(record.command.type))assertMotionReceipt(record,result);
-      if(record.command.type===replaceImageFillType)imageFillReceipts.set(result,verifiedImageFillReceipt(record,result));
+      if(record.command.type===replaceImageFillType)guardedAssetReceipts.set(result,verifiedImageFillReceipt(record,result));
+      if(record.command.type===importSvgType)guardedAssetReceipts.set(result,verifiedSvgImportReceipt(record,result));
       if(record.command.type===authorshipGeometryType)assertAuthorshipGeometryReceipt(record.command,result);
       if(record.command.type===authorshipViewportType)assertAuthorshipViewportReceipt(record,result);
       if(record.command.type==='create-layout'&&result.ok)assertLayoutReceipt(record,result);
@@ -982,7 +1066,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     for(const result of body.results){
       const record=commands.get(result.id);
       const {command}=record;
-      let receipt=imageFillReceipts.get(result)||(record.layoutAssets?assetLayoutReceipt(result,command):result);
+      let receipt=guardedAssetReceipts.get(result)||(record.layoutAssets?assetLayoutReceipt(result,command):result);
       if((command.type===authorshipGeometryType||command.type===authorshipViewportType)&&result.ok){
         const current=sessions.get(sessionKey(command.fileKey,command.sessionId));
         const viewport=command.type===authorshipViewportType;
@@ -1041,12 +1125,14 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(route==='manual-commands'&&req.method==='POST'&&owner){
         if(req.headers['sec-fetch-site']==='cross-site')throw fail('仅可在本机工作区执行手动操作',403);
         if(input.type===replaceImageFillType)throw fail('替换图片填充仅可通过 Agent 素材操作启动',403);
+        if(input.type===importSvgType)throw fail('SVG 附件仅可通过 Agent 素材操作导入',403);
         if(motionTypes.has(input.type))throw fail('Figma 动效操作仅可通过动效工作区启动',403);
         const record=await enqueue(input,{manual:true});
         return send({id:record.id,commandId:record.id,status:'pending',pending:true},202);
       }
       if(route==='commands'&&req.method==='POST'&&owner){
         if(input.type===replaceImageFillType)throw fail('替换图片填充仅可通过 Agent 素材操作启动',403);
+        if(input.type===importSvgType)throw fail('SVG 附件仅可通过 Agent 素材操作导入',403);
         if(motionTypes.has(input.type))throw fail('Figma 动效操作仅可通过动效工作区启动',403);
         if(input.type===authorshipGeometryType)throw fail('AI 热区只读取本机服务已确认的图层记录',403);
         if(input.type===authorshipViewportType)throw fail('Figma 视口定位仅可通过本机工作区启动',403);

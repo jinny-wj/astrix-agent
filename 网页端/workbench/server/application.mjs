@@ -124,17 +124,24 @@ async function handle(req,res) {
     res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');
     // Recovered assets can run scripts, but their original remote service endpoints stay disconnected.
     res.setHeader('Content-Security-Policy',"default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://figma.com https://*.figma.com; font-src 'self' data:; connect-src 'self' ws://127.0.0.1:"+port+" ws://localhost:"+port+"; frame-src 'self' blob:; object-src 'none'");
-    const imageRoute=/^\/__local\/chat-images(?:\/([a-f0-9-]{36}))?$/.exec(url.pathname);
+    const imageRoute=/^\/__local\/chat-images(?:\/([a-f0-9-]{36})(\/bridge-png)?)?$/.exec(url.pathname);
     if(imageRoute){
       if(req.headers['sec-fetch-site']==='cross-site')return json(res,{error:'Cross-origin requests are disabled'},403);
       const projectId=url.searchParams.get('projectId');
       if(url.searchParams.getAll('projectId').length!==1||!/^\d+$/.test(projectId)||!api.findProject(projectId))return json(res,{error:'请先打开要上传图片的项目'},404);
       const id=imageRoute[1];
+      if(imageRoute[2]){
+        if(req.method!=='PUT')return json(res,{error:'Method not allowed'},405);
+        if(req.headers['content-type']!=='image/png')return json(res,{error:'Bridge 转换图片需要 PNG 格式'},415);
+        const bytes=await readBodyBytes(req,maxChatImageBytes,'转换图片不能超过 3 MB');
+        return json(res,await chatImages.storeBridgePng(projectId,id,bytes),201);
+      }
       if(id){
         if(req.method!=='GET')return json(res,{error:'Method not allowed'},405);
         const image=await chatImages.readImage(projectId,id);
         if(!image)return json(res,{error:'此项目中没有这张图片'},404);
         res.writeHead(200,{'content-type':image.contentType,'content-length':image.size,'cache-control':'private, no-store','cross-origin-resource-policy':'same-origin',
+          ...(image.width&&{'x-astrix-image-width':image.width,'x-astrix-image-height':image.height}),
           ...(image.contentType==='image/svg+xml'&&{'content-security-policy':"default-src 'none'; style-src 'unsafe-inline'; sandbox"})});
         return res.end(image.bytes);
       }

@@ -3,6 +3,7 @@ import vm from 'node:vm';
 import {createHash} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import {createMotionRuntime} from './motion-runtime.mjs';
+import {createSvgMarkupValidator} from './svg-validation.mjs';
 const source=await fs.readFile(new URL('./code.js',import.meta.url),'utf8');
 export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false,annotations=false,images=false,gif=images,vectors=false,geometry=false,viewport=false,activity=false,motion=false,legacyMotion=false,sourceCode,editorType='figma'}={}){
   const nodes=new Map(),messages=[],loadedFonts=[],imageCreations=[],vectorCreations=[],documentWrites={relaunchData:0,createFrame:0,createText:0,commitUndo:0};let counter=0,undos=0;
@@ -96,10 +97,12 @@ export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),p
     };
   }
   if(vectors)figma.createNodeFromSvg=markup=>{
-    const dimensions=/^<svg [^>]*\bwidth="([^"]+)" height="([^"]+)"/.exec(markup);
-    if(!dimensions)throw Error('Fixture expects a generated SVG viewport');
+    const svg=/<svg\b([^>]*)>/.exec(markup);
+    if(!svg)throw Error('Fixture expects a generated SVG viewport');
+    const attribute=name=>new RegExp(`(?:^|\\s)${name}=["']([^"']+)["']`).exec(svg[1])?.[1];
+    const viewBox=attribute('viewBox')?.split(/[ ,]+/).map(Number);
     const root=create('FRAME','createNodeFromSvg');
-    root.resize(Number(dimensions[1]),Number(dimensions[2]));
+    root.resize(Number.parseFloat(attribute('width'))||viewBox?.[2]||300,Number.parseFloat(attribute('height'))||viewBox?.[3]||150);
     for(const shape of markup.matchAll(/<(?:path|rect|circle|ellipse|line|polyline|polygon)\b[^>]*\/>/g)){
       const child=create('VECTOR','createVector');
       child.vectorPaths=[{data:/\bd="([^"]+)"/.exec(shape[0])?.[1]||'M 0 0 L 1 1',windingRule:'NONZERO'}];
@@ -116,7 +119,11 @@ export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),p
     };
   `:'';
   const context=vm.createContext({figma,__html__:'',setTimeout(){},console,Date});
-  const pluginSource=sourceCode??(legacyMotion?source:`const createMotionRuntime = ${createMotionRuntime.toString()};\n`+source);
+  const pluginSource=sourceCode??[
+    legacyMotion?'':`const createMotionRuntime = ${createMotionRuntime.toString()};`,
+    `const createSvgMarkupValidator = ${createSvgMarkupValidator.toString()};`,
+    source,
+  ].join('\n');
   new vm.Script(pluginSource+legacyGif+'\nglobalThis.testBridge={executeCommand,selectionSnapshot,publishSelection,id:BRIDGE_SESSION_ID};').runInContext(context);
   const bridge=context.testBridge;const snapshot=()=>JSON.parse(JSON.stringify(bridge.selectionSnapshot()));
   const execute=async command=>JSON.parse(JSON.stringify(await bridge.executeCommand(command)));

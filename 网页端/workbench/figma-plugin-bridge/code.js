@@ -16,6 +16,7 @@ const processedResults = new Map()
 const processingCommands = new Map()
 const prototypeWrites = new Set()
 const nativeMotion = typeof createMotionRuntime === 'function' ? createMotionRuntime() : null
+const validateSvgMarkup = typeof createSvgMarkupValidator === 'function' ? createSvgMarkupValidator() : null
 const MAX_ACTIVITY_IDS = 60
 const MAX_ACTIVITY_EVENT_CHANGES = 1000
 const MAX_BRIDGE_ACTIVITY_IDS = 240
@@ -344,6 +345,7 @@ function selectionSnapshot({documentChanged = false} = {}) {
     supportsLayoutImages: layoutImagesAvailable(),
     supportsLayoutGif: layoutImagesAvailable(),
     supportsLayoutVectors: layoutVectorsAvailable(),
+    ...(svgImportAvailable() && {supportsSvgImport: true}),
     supportsAuthorshipGeometry: typeof figma.getNodeByIdAsync === 'function',
     supportsAuthorshipViewport: typeof figma.ui.getPosition === 'function',
     supportsAuthorshipActivity: activityObservation?.page === page && typeof figma.getNodeByIdAsync === 'function',
@@ -1476,6 +1478,8 @@ const LAYOUT_VECTOR_COUNT = 12
 const LAYOUT_VECTOR_BYTES = 64 * 1024
 const LAYOUT_VECTOR_TOTAL_BYTES = 384 * 1024
 const LAYOUT_VECTOR_NATIVE_NODES = 512
+const SVG_IMPORT_NATIVE_NODES = 12000
+const SVG_IMPORT_EDGE_LIMIT = 100000
 const LAYOUT_VECTOR_ATTRIBUTES = new Set(('d x y width height rx ry cx cy r x1 y1 x2 y2 points transform fill stroke opacity ' +
   'fill-opacity stroke-opacity stroke-width stroke-linecap stroke-linejoin fill-rule stroke-miterlimit stroke-dasharray stroke-dashoffset').split(' '))
 const LAYOUT_FONT_STYLES = {
@@ -1491,6 +1495,10 @@ function requireLayoutNumber(value, min, max) {
 
 function layoutVectorsAvailable() {
   return figma.editorType === 'figma' && typeof figma.createNodeFromSvg === 'function'
+}
+
+function svgImportAvailable() {
+  return Boolean(validateSvgMarkup) && layoutVectorsAvailable()
 }
 
 function validLayoutSvg(markup, width, height) {
@@ -1848,30 +1856,112 @@ function layoutMeasurementMatches(node, spec, fields) {
   return fields.every(key => Number.isFinite(node[key]) && Math.abs(node[key] - spec[key]) <= 0.02)
 }
 
-function vectorEditableCount(root, {recordCreation = false} = {}) {
+function vectorEditableCount(root, {recordCreation = false, attachment = false} = {}) {
   const editable = ['VECTOR', 'RECTANGLE', 'ELLIPSE', 'LINE', 'POLYGON', 'STAR', 'BOOLEAN_OPERATION']
+  if (attachment) editable.push('TEXT')
+  const limit = attachment ? SVG_IMPORT_NATIVE_NODES : LAYOUT_VECTOR_NATIVE_NODES
   const pending = [root]
   let visited = 0, count = 0
   while (pending.length) {
     const node = pending.pop()
-    if (node.removed || ++visited > LAYOUT_VECTOR_NATIVE_NODES ||
-      Array.isArray(node.fills) && node.fills.some(paint => paint.type === 'IMAGE')) {
+    const paintStacks = attachment ? [node.fills, node.strokes] : [node.fills]
+    if (node.removed || ++visited > limit || paintStacks.some(paints => Array.isArray(paints) &&
+      paints.some(paint => paint.type === 'IMAGE' || attachment && paint.type === 'VIDEO'))) {
       throw new Error('Figma 返回了无效或已栅格化的 SVG 图层')
     }
     if (recordCreation) recordBridgeActivity(node, {created: true})
     if (node.children?.length) {
       if (!['FRAME', 'GROUP', 'BOOLEAN_OPERATION'].includes(node.type)) throw new Error('Figma 返回了无效的 SVG 结构')
-      if (pending.length + node.children.length + visited > LAYOUT_VECTOR_NATIVE_NODES) throw new Error('SVG 图层过于复杂')
+      if (pending.length + node.children.length + visited > limit) throw new Error('SVG 图层过于复杂')
       pending.push(...node.children)
       continue
     }
     if (!editable.includes(node.type) || ![node.width, node.height].every(Number.isFinite) ||
       node.width < 0 || node.height < 0 || node.width + node.height === 0 ||
+      (node.type === 'TEXT' && !node.characters?.trim()) ||
       (node.type === 'VECTOR' && !node.vectorPaths?.some(path => typeof path.data === 'string' && path.data.trim()) &&
         !(node.vectorNetwork?.vertices?.length >= 2))) throw new Error('Figma 未返回可编辑的 SVG 形状')
     count++
   }
   return count
+}
+
+function svgImportParent(command, page) {
+  if (!Array.isArray(command.targetNodeIds) || command.targetNodeIds.length > 100) {
+    throw new Error('SVG 导入需要完整选区')
+  }
+  const targetIds = new Set(command.targetNodeIds)
+  if (page.id !== command.pageId || targetIds.size !== command.targetNodeIds.length || page.selection.length !== targetIds.size ||
+      !page.selection.every(node => targetIds.has(node.id) && !node.removed && containingPage(node) === page)) {
+    throw new Error('Figma 页面或选区已变化，请重新发送 SVG 导入请求')
+  }
+  return layoutParent(command, page)
+}
+
+function importSvgAttachment(command) {
+  if (!svgImportAvailable()) throw new Error('当前 Figma 插件未开放可编辑 SVG 导入')
+  const asset = command.vectorAsset
+  if (!asset || typeof asset.id !== 'string' || !/^[a-f\d]{64}$/.test(asset.id) ||
+      typeof command.name !== 'string' || !command.name || command.name !== command.name.trim() || command.name.length > 180) {
+    throw new Error('SVG 附件信息无效')
+  }
+  const markup = validateSvgMarkup(asset.markup)
+  selectionSnapshot()
+  const page = figma.currentPage
+  const parent = svgImportParent(command, page)
+  const previousRootIds = new Set(page.children.map(node => node.id))
+  let root, content
+  try {
+    const created = figma.createNodeFromSvg(markup)
+    if (!created?.id || created.parent !== page || previousRootIds.has(created.id)) {
+      throw new Error('Figma 未返回当前页面的新 SVG 图层，请先检查原稿')
+    }
+    root = created
+    const {width, height} = root
+    if (root.type !== 'FRAME' || ![width, height].every(edge => Number.isFinite(edge) && edge > 0 && edge <= SVG_IMPORT_EDGE_LIMIT)) {
+      throw new Error('Figma 返回了无效的 SVG 画框尺寸')
+    }
+    if (svgImportParent(command, page) !== parent) throw new Error('接收 SVG 的画框已变化')
+    const center = figma.viewport.center
+    const position = parent === page
+      ? {x: Number.isFinite(center?.x) ? center.x - width / 2 : root.x,
+        y: Number.isFinite(center?.y) ? center.y - height / 2 : root.y}
+      : {x: Math.max(0, (parent.width - width) / 2), y: Math.max(0, (parent.height - height) / 2)}
+    const absolute = Boolean(parent.layoutMode && parent.layoutMode !== 'NONE')
+    root.name = command.name
+    placeLayoutNode(root, parent, {...position, vectorId: asset.id}, absolute)
+    if (svgImportParent(command, page) !== parent || root.parent !== parent || containingPage(root) !== page || root.name !== command.name ||
+        (absolute && root.layoutPositioning !== 'ABSOLUTE') ||
+        !layoutMeasurementMatches(root, {...position, width, height}, ['x', 'y', 'width', 'height'])) {
+      throw new Error('Figma 未确认 SVG 的图层位置或尺寸')
+    }
+    const vectorCount = vectorEditableCount(root, {attachment: true, recordCreation: true})
+    content = {id: root.id, type: root.type, name: root.name, pageId: page.id, parentId: parent.id,
+      width: root.width, height: root.height, assetId: asset.id, vectorCount}
+  } catch (error) {
+    if (root && !root.removed) {
+      try { root.remove() } catch { /* Check rollback below. */ }
+      if (!root.removed) throw new Error('SVG 导入失败且新图层无法清理，请先检查原稿')
+    }
+    throw error
+  }
+
+  let selectionRevisionAfter
+  try { if (typeof figma.commitUndo === 'function') figma.commitUndo() }
+  catch { /* The verified layer still exists if the undo checkpoint fails. */ }
+  try {
+    if (svgImportParent(command, page) === parent) {
+      const snapshot = selectionSnapshot({documentChanged: true})
+      if (snapshot.revision === command.selectionRevision + 1) selectionRevisionAfter = snapshot.revision
+      figma.ui.postMessage({type: 'selection-snapshot', snapshot})
+    }
+  } catch { /* Preserve the verified receipt if the editor or selection has changed. */ }
+  return resultFor(command, {
+    ok: true, nodeId: content.id, pageId: content.pageId, selectionRevision: command.selectionRevision,
+    ...(selectionRevisionAfter !== undefined && {selectionRevisionAfter}),
+    changedNodeIds: [content.id],
+    data: {format: 'SVG_IMPORT', encoding: 'json', mimeType: 'application/json', nodeId: content.id, content},
+  })
 }
 
 function readLayoutReceipt(nodes, specs, parent, imageHashes, rootSpec) {
@@ -2345,6 +2435,7 @@ async function applyCommand(command) {
   }
   if(command.type==='patch-nodes')return applyPatchCommand(command)
   if(command.type==='replace-image-fill')return replaceImageFill(command)
+  if(command.type==='import-svg')return importSvgAttachment(command)
   if(command.type==='create-layout')return applyCreateLayout(command)
   if(command.type==='get-prototype-links')return readPrototypeLinks(command)
   if(command.type==='set-prototype-link')return writePrototypeLink(command)

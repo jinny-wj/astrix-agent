@@ -12,6 +12,8 @@ const imageExtensions=new Map([['image/png','png'],['image/jpeg','jpg'],['image/
 export const isChatImageType=value=>imageExtensions.has(value);
 const jpegEnd=Buffer.from([0xff,0xd9]);
 const maxMetadataBytes=1024;
+const maxBridgeImageEdge=4096;
+const maxBridgeSourcePixels=40_000_000;
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
 
 function projectKey(projectId){
@@ -55,8 +57,9 @@ function validateImage(bytes,contentType){
     return;
   }
   if(contentType==='image/webp'){
-    if(!staticWebpDimensions(bytes))throw fail('请选择格式有效的静态 WebP 图片',415);
-    return;
+    const dimensions=staticWebpDimensions(bytes);
+    if(!dimensions)throw fail('请选择格式有效的静态 WebP 图片',415);
+    return dimensions;
   }
   if(!(contentType==='image/png'?pngDimensions(bytes):jpegDimensions(bytes)))throw fail('图片文件内容无效或与类型不符',415);
 }
@@ -72,7 +75,7 @@ export function createChatImageStore(dataDir){
 
   async function storeImage({projectId,name,contentType,bytes}){
     const project=projectKey(projectId);
-    validateImage(bytes,contentType);
+    const dimensions=validateImage(bytes,contentType);
     const filename=imageName(name,contentType);
     const id=randomUUID(),folder=path.join(root,project),target=path.join(folder,id),temporary=target+'.tmp';
     const header=Buffer.from(JSON.stringify({name:filename,contentType})+'\n','utf8');
@@ -86,10 +89,37 @@ export function createChatImageStore(dataDir){
         await fs.rename(temporary,target);
       }finally{await fs.unlink(temporary).catch(error=>{if(error.code!=='ENOENT')throw error;});}
     }catch(error){if(error.status)throw error;throw fail('聊天图片保存失败',500);}
-    return {id,url:`/__local/chat-images/${id}?projectId=${project}`,name:filename,contentType,size:bytes.length};
+    return {id,url:`/__local/chat-images/${id}?projectId=${project}`,name:filename,contentType,size:bytes.length,
+      ...(dimensions&&{width:dimensions.width,height:dimensions.height})};
   }
 
-  async function readImage(projectId,id){
+  function validateBridgePng(original,bytes){
+    const source=staticWebpDimensions(original.bytes),png=pngDimensions(bytes,{verifyContents:true});
+    if(!source||source.width*source.height>maxBridgeSourcePixels||!png||bytes.length>maxChatImageBytes||
+       Math.max(png.width,png.height)>maxBridgeImageEdge)throw fail('WebP 的 Bridge 图片转换无效或超出尺寸限制',415);
+    const sameProportions=(width,height)=>png.width<=width&&png.height<=height&&
+      Math.abs(png.width*height-png.height*width)<=Math.max(width,height);
+    if(!sameProportions(source.width,source.height)&&!sameProportions(source.height,source.width))
+      throw fail('转换图片的尺寸与原 WebP 不符',415);
+  }
+
+  async function readBridgePng(file,original){
+    let handle;
+    try{
+      handle=await fs.open(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+      const info=await handle.stat();
+      if(!info.isFile()||info.size>maxChatImageBytes)throw fail('Bridge 转换图片无效',403);
+      const bytes=await handle.readFile();
+      validateBridgePng(original,bytes);
+      return {...original,bytes,size:bytes.length,contentType:'image/png'};
+    }catch(error){
+      if(error.code==='ENOENT')return null;
+      if(error.code==='ELOOP')throw fail('Bridge 转换图片不允许符号链接',403);
+      throw error;
+    }finally{await handle?.close();}
+  }
+
+  async function readImage(projectId,id,{bridgeRaster=false}={}){
     const project=projectKey(projectId);
     if(typeof id!=='string'||!chatImageIdPattern.test(id))throw fail('图片标识无效');
     const folder=path.join(root,project),target=path.join(folder,id);
@@ -104,9 +134,12 @@ export function createChatImageStore(dataDir){
       if(newline<0||newline>=maxMetadataBytes)throw fail('聊天图片元数据无效',403);
       const metadata=JSON.parse(stored.subarray(0,newline).toString('utf8'));
       const bytes=stored.subarray(newline+1);
-      validateImage(bytes,metadata?.contentType);
+      const dimensions=validateImage(bytes,metadata?.contentType);
       if(typeof metadata.name!=='string'||metadata.name!==imageName(metadata.name,metadata.contentType))throw fail('聊天图片元数据无效',403);
-      return {id,name:metadata.name,contentType:metadata.contentType,size:bytes.length,bytes};
+      const image={id,name:metadata.name,contentType:metadata.contentType,size:bytes.length,bytes,
+        ...(dimensions&&{width:dimensions.width,height:dimensions.height})};
+      return bridgeRaster&&image.contentType==='image/webp'
+        ? await readBridgePng(target+'.bridge.png',image)||image : image;
     }catch(error){
       if(error.code==='ENOENT')return null;
       if(error.code==='ELOOP')throw fail('聊天图片不允许符号链接',403);
@@ -115,5 +148,25 @@ export function createChatImageStore(dataDir){
     }finally{await handle?.close();}
   }
 
-  return {storeImage,readImage};
+  async function storeBridgePng(projectId,id,bytes){
+    const project=projectKey(projectId);
+    const original=await readImage(project,id);
+    if(!original)throw fail('此项目中没有这张图片',404);
+    if(original.contentType!=='image/webp')throw fail('只有 WebP 附件需要提供 Bridge 转换图片',415);
+    validateBridgePng(original,bytes);
+    const folder=path.join(root,project);
+    await directory(folder,false);
+    const file=path.join(folder,id+'.bridge.png'),temporary=file+'.'+randomUUID()+'.tmp';
+    try{
+      await fs.writeFile(temporary,bytes,{mode:0o600,flag:'wx'});
+      try{await fs.link(temporary,file);}
+      catch(error){
+        if(error.code!=='EEXIST')throw error;
+        if(!await readBridgePng(file,original))throw fail('无法核对已保存的 WebP 转换图片',409);
+      }
+    }finally{await fs.unlink(temporary).catch(error=>{if(error.code!=='ENOENT')throw error;});}
+    return {id,contentType:'image/png'};
+  }
+
+  return {storeImage,readImage,storeBridgePng};
 }

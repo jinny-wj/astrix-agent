@@ -203,12 +203,57 @@
       return {id,url:url.pathname+url.search};
     }catch{return null;}
   }
+  const preparedChatPng=new Set();
+  const chatImageBytes=3*1024*1024;
+  async function prepareWebpForBridge(image,file,width,height){
+    if(preparedChatPng.has(image.url)||typeof createImageBitmap!=='function'||!file.size||file.size>chatImageBytes||
+       !Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<1||height<1||width*height>40_000_000)return;
+    const bitmap=await createImageBitmap(file);
+    const canvas=document.createElement('canvas');
+    try{
+      const context=canvas.getContext('2d');
+      if(!context)return;
+      let scale=Math.min(1,4096/Math.max(bitmap.width,bitmap.height));
+      for(let attempt=0;attempt<7;attempt++){
+        canvas.width=Math.max(1,Math.round(bitmap.width*scale));
+        canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+        context.drawImage(bitmap,0,0,canvas.width,canvas.height);
+        const encoded=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+        if(!encoded||encoded.type!=='image/png'||!encoded.size)return;
+        if(encoded.size<=chatImageBytes){
+          const url=new URL(image.url,localOrigin);
+          const response=await nativeFetch(url.pathname+'/bridge-png'+url.search,{
+            method:'PUT',credentials:'same-origin',headers:{'content-type':'image/png'},body:encoded,
+          });
+          const stored=response.ok&&await response.json();
+          if(stored?.id===image.id&&stored.contentType==='image/png'){
+            if(preparedChatPng.size>=128)preparedChatPng.delete(preparedChatPng.values().next().value);
+            preparedChatPng.add(image.url);
+          }
+          return;
+        }
+        scale*=Math.max(0.5,Math.min(0.8,0.9*Math.sqrt(chatImageBytes/encoded.size)));
+      }
+    }finally{
+      bitmap.close();
+      canvas.width=canvas.height=0;
+    }
+  }
+  async function prepareSavedWebp(image){
+    if(preparedChatPng.has(image.url))return;
+    const response=await nativeFetch(image.url,{credentials:'same-origin'});
+    if(!response.ok||response.headers.get('content-type')!=='image/webp'||
+       Number(response.headers.get('content-length'))>chatImageBytes)return;
+    const width=Number(response.headers.get('x-astrix-image-width'));
+    const height=Number(response.headers.get('x-astrix-image-height'));
+    await prepareWebpForBridge(image,await response.blob(),width,height);
+  }
   Object.defineProperty(window,'__astrixUploadChatImage',{value:async(fileName,file,contentType)=>{
     const projectId=new URLSearchParams(location.search).get('id');
     if(!projectId||!window.__astrixFigmaChatView()?.canAttachImage)throw new Error('请先打开要添加图片的 Figma 稿件。');
     if(!(file instanceof Blob)||!['image/png','image/jpeg','image/svg+xml','image/webp'].includes(contentType))
       throw new Error('请选择 JPG、PNG、SVG 或静态 WebP 图片。');
-    if(!file.size||file.size>3*1024*1024)throw new Error('单张图片须大于 0 且不超过 3 MB。');
+    if(!file.size||file.size>chatImageBytes)throw new Error('单张图片须大于 0 且不超过 3 MB。');
     const response=await nativeFetch('/__local/chat-images?'+new URLSearchParams({projectId}),{
       method:'POST',credentials:'same-origin',headers:{'content-type':contentType,
         'x-astrix-file-name':encodeURIComponent(String(fileName||'图片').slice(0,180).toWellFormed())},
@@ -218,6 +263,7 @@
     if(!response.ok)throw new Error(asset?.error?.message||asset?.error||'图片上传失败。');
     const image=localChatImage(asset?.url,projectId);
     if(!image||image.id!==asset.id||asset.contentType!==contentType)throw new Error('图片上传未返回有效的本地附件。');
+    if(contentType==='image/webp')await prepareWebpForBridge(image,file,asset.width,asset.height).catch(()=>{});
     return image.url;
   }});
   window.fetch = async (input, init) => {
@@ -241,6 +287,13 @@
                 const image=localChatImage(attachment?.url,projectId);
                 return image?{...image,fileName:attachment.fileName,contentType:attachment.contentType}:attachment;
               });
+              if(captured?.sessionId&&path!=='/__local/workflow/run'){
+                const webp=body.attachmentContext.fileList.filter(attachment=>attachment?.contentType==='image/webp').slice(0,8);
+                for(const attachment of webp){
+                  const image=localChatImage(attachment.url,projectId);
+                  if(image)await prepareSavedWebp(image).catch(()=>{});
+                }
+              }
             }
             init={...init,body:JSON.stringify(body)};
           }

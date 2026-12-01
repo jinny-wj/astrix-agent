@@ -85,6 +85,28 @@ test('static WebP preserves original bytes and verifies lossy, lossless and exte
   await assert.rejects(store.storeImage({projectId:9,contentType,bytes:animation}),{status:415});
 });
 
+test('Bridge raster derivatives are owned by the original WebP attachment and keep its original download',async t=>{
+  const {directory,store}=await fixture(t);
+  const bytes=Buffer.from(webpFixtures[1][2],'base64');
+  const derivative=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC','base64');
+  const original=await store.storeImage({projectId:1,name:'原图.webp',contentType:'image/webp',bytes});
+  assert.deepEqual([original.width,original.height],[8,6]);
+  assert.equal((await store.readImage(1,original.id,{bridgeRaster:true})).contentType,'image/webp');
+  await assert.rejects(store.storeBridgePng(2,original.id,derivative),{status:404});
+  await assert.rejects(store.storeBridgePng(1,original.id,jpeg),{status:415});
+  await Promise.all([store.storeBridgePng(1,original.id,derivative),store.storeBridgePng(1,original.id,derivative)]);
+  const reopened=createChatImageStore(directory);
+  const bridge=await reopened.readImage(1,original.id,{bridgeRaster:true});
+  assert.equal(bridge.id,original.id);
+  assert.equal(bridge.name,'原图.webp');
+  assert.equal(bridge.contentType,'image/png');
+  assert.deepEqual(bridge.bytes,derivative);
+  assert.deepEqual((await reopened.readImage(1,original.id)).bytes,bytes);
+  assert.equal(await reopened.readImage(2,original.id,{bridgeRaster:true}),null);
+  const pngAttachment=await store.storeImage({projectId:1,contentType:'image/png',bytes:derivative});
+  await assert.rejects(store.storeBridgePng(1,pngAttachment.id,derivative),{status:415});
+});
+
 test('image reads refuse symbolic links to another project', {skip:process.platform==='win32'},async t=>{
   const {directory,store}=await fixture(t);
   const image=await store.storeImage({projectId:1,contentType:'image/png',bytes:png});

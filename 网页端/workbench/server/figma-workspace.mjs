@@ -191,8 +191,11 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     if(targetKind==='page'&&(ids.length||live.nodes.length||!raw.pageId||raw.pageId!==live.pageId))throw fail('请先取消选区，再对当前页面发起新建',409);
     return {projectId:binding.projectId,fileKey:binding.fileKey,sessionId:live.sessionId,selectionRevision:live.selectionRevision,
       pageId:live.pageId,pageName:live.pageName,targetKind,targetNodeIds:[...new Set(ids)],
+      ...(live.selection?.supportsSvgImport===true&&!live.selection.selectionTruncated&&
+        new Set(ids).size===live.nodes.length&&{supportsSvgImport:true}),
       nodes:live.nodes.filter(node=>ids.includes(node.id)).map(node=>({
         id:node.id,name:String(node.name||'').slice(0,200),type:node.type,
+        ...(live.selection?.supportsSvgImport===true&&node.type==='FRAME'&&node.locked===true&&{locked:true}),
         ...(live.nodes.length===1&&!live.selection?.selectionTruncated&&node.supports?.annotations===true&&{supportsAnnotations:true}),
         ...(live.nodes.length===1&&!live.selection?.selectionTruncated&&node.supports?.motion===true&&{supportsMotion:true}),
         ...(live.nodes.length===1&&!live.selection?.selectionTruncated&&node.supports?.imageFill===true&&
