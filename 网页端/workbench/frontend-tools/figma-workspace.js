@@ -732,13 +732,27 @@ const motionPreviewInputBytes=8*1024*1024;
 const motionPreviewEdge=1024;
 function selectedMotionTarget(){
   const target=selectedExportTarget();
-  if(!projectId||target?.source!=='native-link'||nativeProbe?.context?.readOnly===true)return null;
+  if(!projectId||!state.native||!target||normalizeFigmaNodeId(target.nodeId)!==target.nodeId)return null;
+  if(target.source==='bridge'){
+    const {pageId,nodes,selectionTruncated}=state.selection;
+    if(!pageId||normalizeFigmaPageId(pageId)!==pageId||nodes.length!==1||selectionTruncated===true||
+       !Number.isSafeInteger(target.selectionRevision)||target.selectionRevision<1)return null;
+    return {...target,pageId};
+  }
+  if(nativeProbe?.context?.readOnly===true)return null;
   return {...target,projectId,pageId:nativeProbe.context.pageId};
 }
-function isCurrentMotion(panel){
+function sameMotionTarget(left,right){
+  return Boolean(left&&left.source===right.source&&left.projectId===right.projectId&&left.fileKey===right.fileKey&&
+    left.sessionId===right.sessionId&&left.pageId===right.pageId&&left.nodeId===right.nodeId);
+}
+function isCurrentMotion(panel,target=panel.target){
   const current=selectedMotionTarget();
-  return motionPanel===panel&&!panel.invalid&&current?.projectId===panel.target.projectId&&
-    current.fileKey===panel.target.fileKey&&current.nodeId===panel.target.nodeId&&current.pageId===panel.target.pageId;
+  return motionPanel===panel&&!panel.invalid&&sameMotionTarget(current,target)&&current.selectionRevision===target.selectionRevision;
+}
+function selectedMotionName(target){
+  const node=target.source==='bridge'?state.selection?.nodes[0]:nativeProbe?.context?.nodes[0];
+  return node?.name||target.nodeId;
 }
 function motionFeedback(text,error=false){
   const status=$('figma-motion-feedback');
@@ -773,17 +787,31 @@ function motionDuration(tracks){return Math.max(0,...tracks.flatMap(track=>track
 function motionTrackNames(tracks){return tracks.map(track=>motionFields[track.field]?.[0]||track.field).join('、');}
 function renderMotionControls(){
   const opener=$('open-figma-motion');
+  const target=selectedMotionTarget();
   opener.hidden=!state.native;
-  opener.disabled=!selectedMotionTarget();
+  opener.disabled=!target;
   const panel=motionPanel;
   if(!panel)return;
-  const current=isCurrentMotion(panel);
-  if(!current&&!panel.invalid){
-    panel.invalid=true;
-    panel.controller.abort();
-    stopMotionPreview(panel);
-    motionFeedback(panel.busy==='apply'?'选区已变化。请在原稿核对本次写入。':'选区已变化，请重新打开动效面板。',true);
+  if(!panel.invalid){
+    const matches=sameMotionTarget(target,panel.target);
+    if(!matches||target.selectionRevision<panel.target.selectionRevision){
+      panel.invalid=true;
+      panel.controller.abort();
+      stopMotionPreview(panel);
+      motionFeedback(panel.busy==='apply'?'选区已变化。请在原稿核对本次写入。':'选区已变化，请重新打开动效面板。',true);
+    }else if(target.selectionRevision!==panel.target.selectionRevision){
+      const applying=panel.busy==='apply';
+      panel.controller.abort();
+      panel.controller=new AbortController();
+      panel.target=target;
+      panel.inspection=null;
+      panel.busy='';
+      stopMotionPreview(panel);
+      $('figma-motion-target').textContent=selectedMotionName(target);
+      motionFeedback(applying?'请重新读取当前轨道，核对本次动效写入。':'选区内容已变化，请重新读取动效轨道。',true);
+    }
   }
+  const current=!panel.invalid;
   const preset=currentMotionPreset(panel),inspection=panel.inspection;
   const ready=current&&!panel.busy;
   const replace=preset?.tracks.filter(track=>inspection?.tracks.some(currentTrack=>currentTrack.field===track.field))||[];
@@ -817,29 +845,36 @@ function verifiedMotionPreset(preset){
       preview.base64.length>0&&preview.base64.length<=Math.ceil(motionPreviewBytes/3)*4&&/^[A-Za-z0-9+/]+={0,2}$/.test(preview.base64));
 }
 function acceptMotionInspection(panel,result){
-  if(result?.target?.fileKey!==panel.target.fileKey||result.target.id!==panel.target.nodeId||
-     typeof result.target.name!=='string'||typeof result.revision!=='string'||!result.revision||!verifiedMotionTracks(result.tracks))
+  const expected=panel.target,target=result?.target;
+  if(target?.fileKey!==expected.fileKey||target.id!==expected.nodeId||
+     (expected.source==='bridge'&&(target.source!=='bridge'||target.sessionId!==expected.sessionId||
+       target.pageId!==expected.pageId||target.selectionRevision!==expected.selectionRevision))||
+     (expected.source==='native-link'&&target.source!==undefined&&target.source!=='native-link')||
+     typeof target.name!=='string'||typeof result.revision!=='string'||!result.revision||!verifiedMotionTracks(result.tracks))
     throw Error('Figma 返回的动效结果与当前选区不匹配。');
   panel.inspection=result;
   $('figma-motion-target').textContent=result.target.name||result.target.id;
 }
 async function runMotion(panel,action,details={}){
   if(!panel||!isCurrentMotion(panel)||panel.busy)return;
+  const {target,controller}=panel;
+  const isCurrent=()=>panel.controller===controller&&isCurrentMotion(panel,target);
   panel.busy=action;
   stopMotionPreview(panel);
   motionFeedback({inspect:'正在读取…',apply:'正在写入 Figma…',save:'正在保存预设…'}[action]);
   renderMotionControls();
   const route='/__local/figma/motion?'+query();
-  const signal=AbortSignal.any([panel.controller.signal,AbortSignal.timeout(45000)]);
-  const {fileKey,nodeId}=panel.target;
+  const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(45000)]);
+  const {fileKey,nodeId}=target;
+  const requestTarget=target.source==='bridge'?target:{fileKey,nodeId};
   try{
     const file=action==='save'&&$('figma-motion-preview-file').files?.[0];
     const preview=file?await readMotionPreview(file,signal):null;
-    if(!isCurrentMotion(panel))return;
-    const request=api(route,{method:'POST',body:JSON.stringify({action,fileKey,nodeId,...details,...(preview&&{preview})}),signal});
+    if(!isCurrent())return;
+    const request=api(route,{method:'POST',body:JSON.stringify({action,...requestTarget,...details,...(preview&&{preview})}),signal});
     if(action==='inspect'){
       const [inspection,library]=await Promise.allSettled([request,api(route,{signal})]);
-      if(!isCurrentMotion(panel))return;
+      if(!isCurrent())return;
       if(library.status==='fulfilled'){
         if(!Array.isArray(library.value.presets)||!library.value.presets.every(verifiedMotionPreset))throw Error('未能读取有效的动效预设。');
         installMotionPresets(panel,library.value.presets);
@@ -851,7 +886,7 @@ async function runMotion(panel,action,details={}){
       return;
     }
     const result=await request;
-    if(!isCurrentMotion(panel))return;
+    if(!isCurrent())return;
     if(action==='apply'){
       if(result.applied!==true||!Array.isArray(result.mutatedNodeIds)||!result.mutatedNodeIds.includes(nodeId))throw Error('Figma 尚未确认动效写入。');
       acceptMotionInspection(panel,result);
@@ -865,12 +900,12 @@ async function runMotion(panel,action,details={}){
       motionFeedback(`已保存预设「${result.preset.name}」。`);
     }
   }catch(error){
-    if(!isCurrentMotion(panel))return;
+    if(!isCurrent())return;
     if(action==='apply'||action==='inspect'||error.status===409)panel.inspection=null;
     const timedOut=signal.aborted||error.name==='TimeoutError';
     motionFeedback(timedOut?(action==='apply'?'未及时收到 Figma 回执，请先读取原稿轨道核对。':'动效请求超时，请重新读取。'):error.message,true);
   }finally{
-    if(motionPanel===panel){panel.busy='';renderMotionControls();}
+    if(motionPanel===panel&&panel.controller===controller){panel.busy='';renderMotionControls();}
   }
 }
 async function makeMotionThumbnail(image,signal){
@@ -921,7 +956,7 @@ async function openFigmaMotion(){
   motionPanel=panel;
   if(!await showDialog('figma-motion-dialog')){motionPanel=null;return;}
   if(!isCurrentMotion(panel)){$('figma-motion-dialog').close();return;}
-  $('figma-motion-target').textContent=nativeProbe.context.nodes[0]?.name||target.nodeId;
+  $('figma-motion-target').textContent=selectedMotionName(panel.target);
   $('figma-motion-search').value='';
   $('figma-motion-name').value='';
   $('figma-motion-preview-file').value='';

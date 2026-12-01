@@ -2,7 +2,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {constants} from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {parseFigmaFilePath,parseFigmaTarget} from '../frontend-tools/figma-file-path.mjs';
+import {normalizeFigmaNodeId,normalizeFigmaPageId,parseFigmaFilePath,parseFigmaTarget} from '../frontend-tools/figma-file-path.mjs';
 import {staticWebpDimensions} from './figma-webp.mjs';
 import {captureImageAssetFromBytes} from './web-capture-images.mjs';
 
@@ -18,7 +18,6 @@ const maxDuration=120;
 const rules={OPACITY:[0,1],TRANSLATION_X:[-10000,10000],TRANSLATION_Y:[-10000,10000],ROTATION:[-3600,3600],SCALE_XY:[0.01,10]};
 const easings=['LINEAR','EASE_IN','EASE_OUT','EASE_IN_AND_OUT','HOLD'];
 const incompatible={TRANSLATION_X:['TRANSLATION_XY'],TRANSLATION_Y:['TRANSLATION_XY'],SCALE_XY:['SCALE_X','SCALE_Y']};
-const scopedNode=/^\d{1,20}:\d{1,20}$/;
 const scopedProject=/^\d{1,20}$/;
 const revisionId=/^[a-f0-9]{64}$/;
 
@@ -137,8 +136,8 @@ function tracksMatch(expected,actual){
   });
 }
 
-function motionCode(nodeId,preset,expected){
-  const config={nodeId,rules,easings,keyframeLimit,maxDuration,incompatible,preset,expected};
+function motionCode(nodeId,pageId,preset,expected){
+  const config={nodeId,pageId,rules,easings,keyframeLimit,maxDuration,incompatible,preset,expected};
   return `
 const config = ${JSON.stringify(config)};
 const readMotion = ${readMotion.toString()};
@@ -146,6 +145,11 @@ const validate = ${validFrames.toString()};
 const identity = ${identity.toString()};
 const matches = ${tracksMatch.toString()};
 const node = await figma.getNodeByIdAsync(config.nodeId);
+if (node && config.pageId) {
+  let page = node;
+  while (page && page.type !== 'PAGE') page = page.parent;
+  if (page?.id !== config.pageId) return {status:'changed-scope'};
+}
 const current = readMotion(node, config, validate);
 if (current.status !== 'ready' || !config.preset) return current;
 if (identity(current) !== config.expected) return {status:'changed'};
@@ -247,38 +251,60 @@ export function createFigmaMotion({workspaceService,mcp,dataDir}){
     return binding;
   }
 
-  async function current(projectId,{fileKey,nodeId},signal){
+  async function current(projectId,input,signal){
+    const {fileKey,nodeId,source='native-link',sessionId,selectionRevision,pageId,targetNodeIds}=input;
     signal?.throwIfAborted();
+    if(!['native-link','bridge'].includes(source)||typeof nodeId!=='string'||normalizeFigmaNodeId(nodeId)!==nodeId)
+      throw fail('请选择有效的 Figma 图层',409);
+    if(pageId!==undefined&&(typeof pageId!=='string'||normalizeFigmaPageId(pageId)!==pageId))
+      throw fail('Figma 页面已变化，请重新选择图层',409);
     const binding=await project(projectId);
     const url=binding.url?new URL(binding.url):null;
     const file=url&&parseFigmaFilePath(url.pathname);
-    if(typeof fileKey!=='string'||!scopedNode.test(nodeId||'')||fileKey!==binding.fileKey||fileKey!==file?.fileKey||
-        !['design','file'].includes(file.kind)||parseFigmaTarget(url)?.nodeId!==nodeId)
+    if(typeof fileKey!=='string'||fileKey!==binding.fileKey||fileKey!==file?.fileKey||!['design','file'].includes(file.kind)||
+       input.projectId!==undefined&&String(input.projectId)!==projectId)
+      throw fail('Figma 文件或选区已变化，请重新选择图层',409);
+    if(source==='bridge'){
+      if(typeof sessionId!=='string'||!sessionId||!pageId||!Number.isSafeInteger(selectionRevision)||selectionRevision<1||
+         !Array.isArray(targetNodeIds)||targetNodeIds.length!==1||targetNodeIds[0]!==nodeId)
+        throw fail('请先在写入插件中选中一个 Figma 图层',409);
+      const captured=await workspaceService.capture(projectId,{
+        projectId,fileKey,sessionId,pageId,selectionRevision,targetNodeIds,
+      },{requireSingleSelection:true,requireExactSelection:true});
+      const capturedFile=parseFigmaFilePath(new URL(captured.url).pathname);
+      if(capturedFile?.fileKey!==fileKey||!['design','file'].includes(capturedFile.kind))
+        throw fail('Figma 文件或选区已变化，请重新选择图层',409);
+      signal?.throwIfAborted();
+      return {source,sessionId:captured.sessionId,pageId:captured.pageId,selectionRevision:captured.selectionRevision};
+    }
+    const linked=parseFigmaTarget(url);
+    if(sessionId!==undefined||selectionRevision!==undefined||targetNodeIds!==undefined||
+       linked?.nodeId!==nodeId||linked.pageId&&pageId!==undefined&&linked.pageId!==pageId)
       throw fail('Figma 文件或选区已变化，请重新选择图层',409);
     signal?.throwIfAborted();
+    return {source,pageId:linked.pageId};
   }
 
-  function summarize(projectId,fileKey,state){
+  function summarize(projectId,fileKey,state,scope){
     const basis=identity(state);
     const tracks=state.tracks.length?presetTracks(state.tracks):[];
-    const revision=createHash('sha256').update(JSON.stringify([projectId,fileKey,basis])).digest('hex');
+    const revision=createHash('sha256').update(JSON.stringify([projectId,fileKey,scope,basis])).digest('hex');
     if(revisions.size>=128&&!revisions.has(revision))revisions.delete(revisions.keys().next().value);
-    revisions.set(revision,{projectId,fileKey,nodeId:state.id,basis});
+    revisions.set(revision,{projectId,fileKey,nodeId:state.id,scope:JSON.stringify(scope),basis});
     const canApply=state.canAnimate&&state.writeCapable&&!state.locked;
     const canSave=state.tracks.length>0&&state.blocked.length===0&&state.styleCount===0;
     const reason=state.locked?'请在 Figma 中解锁选中的图层及其父级。':
       !state.writeCapable?'当前 Figma 会话未开放原生动效写入。':'请选择动效时间轴中的图层。顶层画框请选择其内部元素。';
     const saveReason=state.blocked.length||state.styleCount!==0?'此图层包含当前动效库无法完整收录的轨道或样式。':'此图层尚无可收录的关键帧。';
-    return {target:{id:state.id,name:state.name,fileKey},tracks,revision,canApply,canSave,
+    return {target:{id:state.id,name:state.name,fileKey,...(scope.source==='bridge'&&scope)},tracks,revision,canApply,canSave,
       ...(!canApply&&{reason}),...(!canSave&&{saveReason})};
   }
 
-  async function run(projectId,input,{preset,expected,signal}={}){
-    const verify=()=>current(projectId,input,signal);
+  async function run(input,scope,verify,{preset,expected,signal}={}){
     await verify();
     let state;
     try{
-      state=await mcp.use({fileKey:input.fileKey,code:motionCode(input.nodeId,preset,expected),
+      state=await mcp.use({fileKey:input.fileKey,code:motionCode(input.nodeId,scope.pageId,preset,expected),
         description:preset?'在当前核对过的 Figma 图层应用并验证原生动效':'读取当前 Figma 图层的原生动效轨道',
         skillNames:preset?'figma-use,figma-use-motion,figma-generate-design':'figma-use,figma-use-motion',beforeCall:verify,signal});
     }catch(error){
@@ -287,6 +313,7 @@ export function createFigmaMotion({workspaceService,mcp,dataDir}){
     }
     if(state?.status==='unavailable')throw fail('当前 Figma 会话未开放原生动效功能。',422);
     if(state?.status==='invalid-target')throw fail('请选择动效时间轴中未锁定的 Figma 图层。',409);
+    if(state?.status==='changed-scope')throw fail('Figma 页面已变化，请重新选择图层',409);
     if(state?.status==='changed')throw fail('Figma 动效轨道或目标图层已变化，请重新读取。',409);
     if(state?.status==='incompatible')throw fail('此动效会和当前图层的复杂轨道冲突，请在 Figma 中调整。',409);
     if(state?.status!=='ready'||state.id!==input.nodeId||typeof state.name!=='string'||typeof state.type!=='string'||
@@ -299,9 +326,10 @@ export function createFigmaMotion({workspaceService,mcp,dataDir}){
     return state;
   }
 
-  function requireRevision(projectId,input){
+  function requireRevision(projectId,input,scope){
     const snapshot=revisionId.test(input.revision||'')&&revisions.get(input.revision);
-    if(!snapshot||snapshot.projectId!==projectId||snapshot.fileKey!==input.fileKey||snapshot.nodeId!==input.nodeId)
+    if(!snapshot||snapshot.projectId!==projectId||snapshot.fileKey!==input.fileKey||snapshot.nodeId!==input.nodeId||
+       snapshot.scope!==JSON.stringify(scope))
       throw fail('请重新读取此图层的动效轨道。',409);
     return snapshot;
   }
@@ -313,23 +341,28 @@ export function createFigmaMotion({workspaceService,mcp,dataDir}){
 
   async function perform(projectId,input,signal){
     if(!object(input)||!['inspect','apply','save'].includes(input.action))throw fail('请选择有效的动效操作');
-    if(input.action==='inspect')return summarize(projectId,input.fileKey,await run(projectId,input,{signal}));
-    const previous=requireRevision(projectId,input);
+    const scope=await current(projectId,input,signal);
+    const verify=async()=>{
+      const latest=await current(projectId,input,signal);
+      if(JSON.stringify(latest)!==JSON.stringify(scope))throw fail('Figma 文件或选区已变化，请重新选择图层',409);
+    };
+    if(input.action==='inspect')return summarize(projectId,input.fileKey,await run(input,scope,verify,{signal}),scope);
+    const previous=requireRevision(projectId,input,scope);
     if(input.action==='apply'){
       const {presets}=await list(projectId);
       const preset=presets.find(item=>item.id===input.presetId);
       if(!preset)throw fail('此项目未找到相应的动效预设',404);
-      const state=await run(projectId,input,{preset:preset.tracks,expected:previous.basis,signal});
-      return {...summarize(projectId,input.fileKey,state),applied:true,mutatedNodeIds:state.mutatedNodeIds};
+      const state=await run(input,scope,verify,{preset:preset.tracks,expected:previous.basis,signal});
+      return {...summarize(projectId,input.fileKey,state,scope),applied:true,mutatedNodeIds:state.mutatedNodeIds};
     }
     const name=typeof input.name==='string'?input.name.trim():'';
     if(!name||name.length>100)throw fail('请输入 1 至 100 个字符的动效名称');
     const preview=input.preview===undefined?undefined:presetPreview(input.preview);
-    const state=await run(projectId,input,{signal});
+    const state=await run(input,scope,verify,{signal});
     if(previous.basis!==identity(state))throw fail('Figma 动效轨道已变化，请重新读取。',409);
-    const snapshot=summarize(projectId,input.fileKey,state);
+    const snapshot=summarize(projectId,input.fileKey,state,scope);
     if(!snapshot.canSave)throw fail(snapshot.saveReason,409);
-    return {preset:await store.save(projectId,name,snapshot.tracks,preview,()=>current(projectId,input,signal))};
+    return {preset:await store.save(projectId,name,snapshot.tracks,preview,verify)};
   }
 
   return {list,perform};

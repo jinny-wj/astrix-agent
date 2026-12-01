@@ -8,7 +8,8 @@ const {mkdtempSync,rmSync}=require('node:fs'),os=require('node:os');
 const fs=require('node:fs/promises'),path=require('node:path');
 const checkDraftOpenRecovery=process.argv.includes('--draft-open-recovery');
 const checkDraftHandoff=checkDraftOpenRecovery||process.argv.includes('--draft-handoff');
-const root=path.resolve(__dirname,'..'),port=checkDraftHandoff?4362:4361,origin='http://127.0.0.1:'+port;
+const checkMotionBridgeOnly=process.argv.includes('--motion-bridge');
+const root=path.resolve(__dirname,'..'),port=checkMotionBridgeOnly?4363:checkDraftHandoff?4362:4361,origin='http://127.0.0.1:'+port;
 const checkDesignPanelsOnly=process.argv.includes('--design-panels');
 const checkStartupRecoveryOnly=process.argv.includes('--workspace-startup-recovery');
 const captureScreenshots=!checkDraftHandoff&&!process.argv.includes('--skip-screenshots');
@@ -22,22 +23,50 @@ const checkPublicWebCapture=checkWebCaptureRegion||checkWebCaptureImages||checkW
 process.env.M0_LOCAL_PROFILE='real-figma-integration';process.env.M0_LOCAL_PORT=String(port);
 process.env.M0_LOCAL_DATA_DIR=path.join(root,'.local-data/real-figma-integration');process.env.M0_LOCAL_WORKSPACE=path.join(process.env.M0_LOCAL_DATA_DIR,'workspace');delete process.env.M0_LOCAL_URL;
 const draftTestRoot=checkDraftHandoff?mkdtempSync(path.join(os.tmpdir(),'astrix-draft-handoff-')):null;
-if(draftTestRoot){
-  Object.assign(process.env,{ASTRIX_PROFILE:'draft-handoff',ASTRIX_PORT:String(port),ASTRIX_STATE_ROOT:draftTestRoot,
-    ASTRIX_PROFILE_ROOT:path.join(draftTestRoot,'profiles'),ASTRIX_DATA_DIR:path.join(draftTestRoot,'data'),
-    ASTRIX_WORKSPACE:path.join(draftTestRoot,'workspace'),ASTRIX_DIAGNOSTICS_DIR:path.join(draftTestRoot,'diagnostics')});
+const motionTestRoot=checkMotionBridgeOnly?mkdtempSync(path.join(os.tmpdir(),'astrix-motion-bridge-')):null;
+const isolatedRoot=draftTestRoot||motionTestRoot;
+if(isolatedRoot){
+  Object.assign(process.env,{ASTRIX_PROFILE:checkMotionBridgeOnly?'motion-bridge':'draft-handoff',ASTRIX_PORT:String(port),
+    ASTRIX_STATE_ROOT:isolatedRoot,ASTRIX_PROFILE_ROOT:path.join(isolatedRoot,'profiles'),ASTRIX_DATA_DIR:path.join(isolatedRoot,'data'),
+    ASTRIX_WORKSPACE:path.join(isolatedRoot,'workspace'),ASTRIX_DIAGNOSTICS_DIR:path.join(isolatedRoot,'diagnostics')});
   delete process.env.ASTRIX_URL;
   delete process.env.ASTRIX_INSTANCE_ID;
-  process.once('exit',()=>rmSync(draftTestRoot,{recursive:true,force:true}));
+  process.once('exit',()=>rmSync(isolatedRoot,{recursive:true,force:true}));
 }
-const report={mode:checkDraftHandoff?'signed-in-draft-handoff-fixture':'real-website-desktop-and-plugin-api-fixture',
+const report={mode:checkMotionBridgeOnly?'isolated-desktop-motion-and-bridge-fixture':
+  checkDraftHandoff?'signed-in-draft-handoff-fixture':'real-website-desktop-and-plugin-api-fixture',
   assertions:{},steps:[]};let win,finishing=false,pump,ui,plugin,fixtureGuestPull;
+let closeMotionFixture;
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn,label,ms=30000){const end=Date.now()+ms;while(Date.now()<end){const v=await fn();if(v)return v;await delay(150);}throw Error(label+' timed out');}
 const watchdog=setTimeout(()=>finish(false,Error('Real Figma integration exceeded 180 seconds')),180000);
 const request=async(route,body,method=body?'POST':'GET')=>{const response=await fetch(origin+route,{method,headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined});const value=await response.json();if(!response.ok)throw Error(JSON.stringify(value));return value;};
 const main=code=>win.webContents.executeJavaScript(code,true);
 const frame=code=>main(`document.querySelector('[data-m0-figma-workspace-frame]').contentWindow.eval(${JSON.stringify(code)})`);
+
+async function startMotionFixture(){
+  const {createServer}=require('node:http');
+  const {randomUUID}=require('node:crypto');
+  const {runInNewContext}=require('node:vm');
+  const {createWorkbenchApplication}=await import(path.join(layout.webRoot,'server/application.mjs'));
+  const instanceId=randomUUID();
+  const figmaCodexMcp={async use({fileKey,code,beforeCall}){
+    if(!plugin||fileKey!==plugin.figma.fileKey)throw Error('Motion fixture only accepts the paired test file');
+    await beforeCall();
+    const result=await runInNewContext('(async()=>{'+code+'})()',{figma:plugin.figma});
+    return JSON.parse(JSON.stringify(result));
+  }};
+  const application=createWorkbenchApplication({port,surface:'desktop',instanceId,figmaCodexMcp,
+    dataDir:path.join(motionTestRoot,'data'),workspaceRoot:path.join(motionTestRoot,'workspace')});
+  const server=createServer((req,res)=>void application.handle(req,res));
+  server.on('upgrade',(req,socket)=>{if(!application.handleUpgrade(req,socket))socket.destroy();});
+  closeMotionFixture=async()=>{await application.close();server.closeAllConnections();server.close();};
+  await new Promise((resolve,reject)=>{
+    server.once('error',reject);server.listen(port,'127.0.0.1',resolve);
+  });
+  process.env.ASTRIX_URL=origin;
+  process.env.ASTRIX_INSTANCE_ID=instanceId;
+}
 
 function installDraftFixture(){
   const {PARTITION}=require('../desktop/figma-host.cjs');
@@ -659,6 +688,96 @@ function findOwnWorker(){
     row&&Number(row[2])===process.pid&&row[3].endsWith(' '+serverEntry));
   return candidates.length===1?Number(candidates[0][1]):null;
 }
+
+async function checkBridgeMotion(host){
+  const source=plugin.text;
+  const second={...source,id:'1:3',name:'Second motion layer'};
+  plugin.nodes.set(second.id,second);
+  const mutations=[];
+  const timeline={id:plugin.frame.id,duration:0.2};
+  for(const node of [source,second]){
+    plugin.frame.appendChild(node);
+    Object.assign(node,{
+      animationStyles:[],timelines:[timeline],manualKeyframeTracks:{},
+      applyManualKeyframeTrack(field,track){
+        mutations.push([this.id,field.name]);
+        this.manualKeyframeTracks[field.name]={...track,id:track.id||'fixture-'+field.name,
+          baseValue:track.baseValue||{type:'FLOAT',value:1},
+          keyframes:track.keyframes.map((item,index)=>({...item,id:'frame-'+index}))};
+      },
+      setTimelineDuration(id,duration){
+        if(id!==this.timelines[0].id)throw Error('Unexpected fixture timeline');
+        this.timelines[0].duration=duration;
+      },
+    });
+  }
+  const guest=host.view?.webContents;
+  const initialText=source.characters;
+  const tracked=id=>main(`window.__astrixFigmaChatContext()?.targetNodeIds.join()==='${id}'`);
+  const standaloneURL=host.status().url;
+  const open=()=>frame("document.getElementById('open-figma-motion').click()");
+  const close=()=>frame(`new Promise((resolve,reject)=>{
+    const dialog=document.getElementById('figma-motion-dialog');
+    if(!dialog.open){reject(Error('Expected an open motion panel'));return;}
+    dialog.addEventListener('close',()=>resolve(true),{once:true});
+    dialog.close();
+  })`);
+  const apply=()=>frame("document.getElementById('figma-motion-apply').click()");
+  const applyReady=()=>frame(`document.getElementById('figma-motion-dialog').open&&
+    Boolean(document.getElementById('figma-motion-preset').value)&&
+    !document.getElementById('figma-motion-apply').disabled`);
+  await until(async()=>await tracked(source.id)&&await frame(`window.m0FigmaWorkspace.getStatus().online&&
+    !document.getElementById('open-figma-motion').disabled`),'Astrix chat and Motion see the same paired layer');
+  await open();
+  await until(applyReady,'Motion inspects the live Bridge selection');
+  await apply();
+  await until(()=>frame("document.getElementById('figma-motion-feedback').textContent.includes('Figma 已确认写入')"),
+    'Motion panel has the native keyframe readback');
+  report.assertions.bridgeMotionAppliesToLiveSelection=
+    JSON.stringify(mutations)===JSON.stringify([[source.id,'OPACITY']])&&
+    source.manualKeyframeTracks.OPACITY?.keyframes.at(-1)?.timelinePosition===0.45&&
+    timeline.duration===0.45&&source.characters===initialText&&Object.keys(second.manualKeyframeTracks).length===0;
+
+  const preview='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC';
+  await frame(`(() => {
+    document.querySelector('.motion-save').open=true;
+    const name=document.getElementById('figma-motion-name');
+    name.value='Bridge Motion Fixture';
+    name.dispatchEvent(new Event('input',{bubbles:true}));
+    const transfer=new DataTransfer();
+    transfer.items.add(new File([Uint8Array.from(atob(${JSON.stringify(preview)}),s=>s.charCodeAt(0))],
+      'motion.png',{type:'image/png'}));
+    document.getElementById('figma-motion-preview-file').files=transfer.files;
+    document.getElementById('figma-motion-save').click();
+  })()`);
+  await until(()=>frame("document.getElementById('figma-motion-feedback').textContent.includes('已保存预设')"),
+    'Collects native keyframes and the preview without changing the paired layer');
+  selectFixtureLayers([second]);
+  await until(async()=>await tracked(second.id)&&!await applyReady(),'Changing a Bridge selection invalidates the old panel');
+  await close();
+  await until(()=>host.status().visible&&host.view?.webContents===guest,'Closing the old panel resumes the same Figma editor');
+  await open();
+  await until(applyReady,'Motion reads the second paired layer');
+  await frame(`(() => {
+    const search=document.getElementById('figma-motion-search');
+    search.value='Bridge Motion Fixture';
+    search.dispatchEvent(new Event('input',{bubbles:true}));
+  })()`);
+  await until(()=>frame(`document.getElementById('figma-motion-preview-image').naturalWidth>0&&
+    document.getElementById('figma-motion-preset').selectedOptions[0]?.textContent==='Bridge Motion Fixture'`),
+    'Reloaded project preset retains its preview for reuse');
+  await apply();
+  await until(()=>frame("document.getElementById('figma-motion-feedback').textContent.includes('Figma 已确认写入')"),
+    'Collected preset is applied and read back on the second paired layer');
+  report.assertions.bridgeMotionReusesPresetOnSecondSelection=
+    JSON.stringify(mutations)===JSON.stringify([[source.id,'OPACITY'],[second.id,'OPACITY']])&&
+    second.manualKeyframeTracks.OPACITY?.keyframes.at(-1)?.timelinePosition===0.45;
+  await close();
+  await until(()=>host.status().visible&&host.view?.webContents===guest,'Motion modal returns to the same Figma editor');
+  report.assertions.bridgeMotionPreservesCanvasAndChat=host.status().url===standaloneURL&&await tracked(second.id);
+  console.log('Step: native motion readback and collected preset reuse both followed the shared Bridge selection');
+}
+
 async function checkDesktopRecovery(){
   const backend=findOwnWorker();
   if(!backend)throw Error('Could not identify this isolated Electron process’s own API worker');
@@ -1154,13 +1273,18 @@ async function finish(ok,error){
   clearInterval(pump);
   report.ok=ok;
   if(error)report.error={message:error.message,stack:error.stack};
-  const diagnostics=path.join(draftTestRoot||root,'diagnostics');
+  const diagnostics=path.join(isolatedRoot||root,'diagnostics');
   await fs.mkdir(diagnostics,{recursive:true});
   try{
     report.url=win?.webContents.getURL();
     report.host=win?.figmaHost?.status();
     report.text=await main('document.body.innerText.slice(-12000)');
     report.frames=await main('[...document.querySelectorAll("iframe")].map(f=>({src:f.src,width:f.offsetWidth,height:f.offsetHeight}))');
+    if(checkMotionBridgeOnly&&!ok)report.motion=await frame(`({
+      feedback:document.getElementById('figma-motion-feedback').textContent,
+      applyDisabled:document.getElementById('figma-motion-apply').disabled,
+      selection:window.m0FigmaWorkspace?.getStatus().selection?.revision
+    })`);
     if(win&&!win.isDestroyed())await screenshot('real-figma-final');
     const remote=win?.figmaHost?.view?.webContents;
     if(remote&&!remote.isDestroyed()){
@@ -1170,7 +1294,8 @@ async function finish(ok,error){
   }catch{}
   await fs.writeFile(path.join(diagnostics,'real-figma-integration.json'),JSON.stringify(report,null,2));
   console.log(JSON.stringify({ok,assertions:report.assertions,error:report.error?.message,
-    ...(checkDraftHandoff&&{draftFixture:report.draftFixture})}));
+    ...(checkDraftHandoff&&{draftFixture:report.draftFixture}),...(report.motion&&{motion:report.motion})}));
+  await closeMotionFixture?.();
   app.once('will-quit',event=>{event.preventDefault();app.exit(ok?0:1);});
   app.quit();
   setTimeout(()=>app.exit(ok?0:1),2000).unref();
@@ -1243,6 +1368,11 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   report.assertions.realSelectionContext=await main(`window.__M0_FIGMA_CONTEXT__?.fileKey===${JSON.stringify(plugin.figma.fileKey)}&&window.__M0_FIGMA_CONTEXT__.targetNodeIds.includes('1:1')`);
   await checkChatSelection();
   await checkDesignPanelSwitch(host,remote);
+  if(checkMotionBridgeOnly){
+    await checkBridgeMotion(host);
+    if(!Object.values(report.assertions).every(Boolean))throw Error('A Bridge motion integration assertion failed');
+    return await finish(true);
+  }
   if(checkStartupRecoveryOnly){
     await checkWorkspaceStartupRecovery();
     if(!Object.values(report.assertions).every(Boolean))throw Error('A workspace startup recovery assertion failed');
@@ -1288,4 +1418,5 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   const terminalText=await until(async()=>{const text=await win.originalEditor.view.webContents.executeJavaScript(`window.devtoolsExport.getTerminalContent(${terminal.terminal.id},120)`);report.terminalText=text;return text.includes('FIGMA_SWITCH_TERMINAL_OK')&&text.replace(/\s/g,'').includes(terminal.workspace.replace(/\s/g,''))?text:null},'Recovered real pty output');report.assertions.originalTerminalPreserved=terminalText.replace(/\s/g,'').includes(terminal.workspace.replace(/\s/g,''));
   if(!Object.values(report.assertions).every(Boolean))throw Error('A Figma desktop integration assertion failed');await finish(true);
 }catch(error){await finish(false,error);}});});
-require('../desktop/main.cjs');
+if(checkMotionBridgeOnly)void startMotionFixture().then(()=>require('../desktop/main.cjs')).catch(error=>finish(false,error));
+else require('../desktop/main.cjs');

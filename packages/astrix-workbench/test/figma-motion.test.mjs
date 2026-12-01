@@ -7,6 +7,7 @@ import test from 'node:test';
 import {runInNewContext} from 'node:vm';
 import {createWorkbenchApplication} from '../../../网页端/workbench/server/application.mjs';
 import {createFigmaMotion} from '../../../网页端/workbench/server/figma-motion.mjs';
+import {createPluginHarness,createPluginUiHarness} from '../../../网页端/workbench/figma-plugin-bridge/test-harness.mjs';
 
 const projectId='1';
 const nodeId='1:2';
@@ -213,7 +214,7 @@ test('rejects the live Figma sentinel timeline instead of advertising editable m
   assert.equal(f.writes,0);
 });
 
-test('the desktop HTTP entry point binds inspect and apply to the selected project and rejects foreign origins',async t=>{
+async function httpFixture(t){
   const f=await fixture(t);
   const application=createWorkbenchApplication({dataDir:f.dataDir,workspaceRoot:path.join(f.dataDir,'workspace'),surface:'desktop',figmaCodexMcp:f.mcp});
   const server=http.createServer((req,res)=>{void application.handle(req,res);});
@@ -224,6 +225,12 @@ test('the desktop HTTP entry point binds inspect and apply to the selected proje
   const query=`?projectId=${project.id}`;
   const send=(route,method,body,headers={})=>fetch(root+route+query,{method,headers:{'content-type':'application/json',...headers},
     ...(body&&{body:JSON.stringify(body)})});
+  return {...f,root,project,send,get writes(){return f.writes;}};
+}
+
+test('the desktop HTTP entry point binds inspect and apply to the selected project and rejects foreign origins',async t=>{
+  const f=await httpFixture(t);
+  const {send}=f;
   assert.equal((await send('/__local/figma/workspace','PUT',{url})).status,200);
   const presets=await (await send('/__local/figma/motion','GET')).json();
   assert.equal(presets.presets[0].id,'astrix-fade-in');
@@ -249,4 +256,84 @@ test('the desktop HTTP entry point binds inspect and apply to the selected proje
   assert.deepEqual(reused.mutatedNodeIds,[f.secondNode.id,'1:1']);
   assert.deepEqual(reused.tracks,result.tracks);
   assert.equal(f.requests.at(-1).code.includes(preview.base64),false);
+});
+
+test('the paired Bridge supplies the exact motion target without a Figma URL selection',async t=>{
+  const f=await httpFixture(t);
+  const {send,root,project}=f;
+  const plugin=createPluginHarness(fileKey);
+  plugin.page.selection=[plugin.frame];
+  plugin.frame.type=f.node.type;
+  plugin.frame.name=f.node.name;
+  await send('/__local/figma/workspace','PUT',{url:url.replace('?node-id=1-2','')});
+  const pair=await send('/__local/figma/bridge/pair','POST',{action:'create',projectId:project.id}).then(result=>result.json());
+  const ui=await createPluginUiHarness({plugin,baseUrl:root});
+  await ui.pair(pair.code);
+
+  async function selected(node){
+    for(let count=0;count<100;count++){
+      const data=await send('/__local/figma/bridge/status','GET').then(result=>result.json());
+      const selection=data.sessions?.find(session=>session.online&&session.sessionId===plugin.id)?.selection;
+      if(selection?.nodes.length===1&&selection.nodes[0].id===node.id){
+        return {source:'bridge',fileKey,nodeId:node.id,sessionId:selection.sessionId,
+          pageId:selection.pageId,selectionRevision:selection.revision,targetNodeIds:[node.id]};
+      }
+      await new Promise(resolve=>setTimeout(resolve,5));
+    }
+    throw Error('Fixture did not publish the selected Bridge layer');
+  }
+  const operate=(selection,action,details={})=>send('/__local/figma/motion','POST',{action,...selection,...details});
+  const original=await selected(plugin.frame);
+  assert.equal((await operate(target,'inspect')).status,409);
+  for(const invalid of [{pageId:'8:9'},{pageId:undefined},{sessionId:'wrong-session'},
+    {selectionRevision:original.selectionRevision+1},{projectId:'9876'},{targetNodeIds:[nodeId,plugin.text.id]},
+    {nodeId:plugin.text.id}]){
+    assert.equal((await operate({...original,...invalid},'inspect')).status,409,JSON.stringify(invalid));
+  }
+  assert.equal(f.requests.length,0);
+  const inspection=await operate(original,'inspect').then(result=>result.json());
+  assert.deepEqual(inspection.target,{id:nodeId,name:f.node.name,fileKey,source:'bridge',sessionId:original.sessionId,
+    pageId:original.pageId,selectionRevision:original.selectionRevision});
+  assert.ok(inspection.revision);
+
+  const apply={revision:inspection.revision,presetId:'astrix-fade-in'};
+  f.beforeDispatch(async()=>{
+    plugin.page.selection=[plugin.text];
+    plugin.publish();
+    await selected(plugin.text);
+  });
+  assert.equal((await operate(original,'apply',apply)).status,409);
+  assert.equal(f.requests.length,1);
+  assert.equal(f.writes,0);
+
+  f.beforeDispatch(()=>{});
+  plugin.page.selection=[plugin.frame];
+  plugin.publish();
+  const restored=await selected(plugin.frame);
+  assert.ok(restored.selectionRevision>original.selectionRevision);
+  assert.equal((await operate(restored,'apply',apply)).status,409,'reselection requires a fresh motion inspection');
+  const before=await operate(restored,'inspect').then(result=>result.json());
+  const ownerPage=f.node.parent.parent;
+  f.node.parent.parent={id:'8:9',type:'PAGE'};
+  assert.equal((await operate(restored,'inspect')).status,409);
+  assert.equal((await operate(restored,'apply',{...apply,revision:before.revision})).status,409);
+  assert.equal(f.writes,0,'MCP independently verifies the actual ancestor page before writing');
+
+  f.node.parent.parent=ownerPage;
+  const applied=await operate(restored,'apply',{...apply,revision:before.revision}).then(result=>result.json());
+  assert.equal(applied.applied,true);
+  assert.ok(applied.mutatedNodeIds.includes(nodeId));
+  assert.deepEqual(applied.target,before.target);
+  assert.equal(f.writes,1);
+  const saved=await operate(restored,'save',{revision:applied.revision,name:'桥接动效',preview}).then(result=>result.json());
+  assert.deepEqual(saved.preset.tracks,applied.tracks);
+  assert.deepEqual(saved.preset.preview,preview);
+  assert.equal(f.writes,1);
+
+  await send('/__local/figma/workspace','PUT',{url});
+  const linked=await operate(target,'inspect').then(result=>result.json());
+  assert.notEqual(linked.revision,applied.revision);
+  assert.equal((await operate(target,'apply',{...apply,revision:applied.revision})).status,409);
+  assert.equal((await operate(restored,'apply',{...apply,revision:linked.revision})).status,409);
+  assert.equal(f.writes,1,'a revision is never transferable between independent selection sources');
 });
