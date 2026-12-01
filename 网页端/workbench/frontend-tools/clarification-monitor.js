@@ -6,6 +6,7 @@
   window.__ASTRIX_CLARIFICATION_MONITOR__ = true;
   const sourceFetch = window.fetch.bind(window);
   const storagePrefix = 'astrix-clarification-session:';
+  const figmaWriteModeKey = 'm0-figma-permission-mode';
   let panel, heading, content, statusLine, toggle, current = null, context = null;
   let generation = 0, restoring = 0, busy = false, route = '', nextNewTask = false;
   const drafts = new Map();
@@ -109,8 +110,26 @@
     figmaApproval.element.remove();
     figmaApproval=null;
   }
+  async function postFigmaApproval(approval,approved) {
+    const response=await sourceFetch('/__local/conversations/'+encodeURIComponent(approval.sessionId)+'/figma-approval',{
+      method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id:approval.id,projectId:approval.projectId,approved})
+    });
+    if(response.ok||response.status===409)return;
+    const error=await response.json().catch(()=>({}));
+    throw Error(error.error||'提交结果失败');
+  }
+  const figmaWriteDenied=()=>localStorage.getItem(figmaWriteModeKey)==='deny';
+  function rejectFigmaApproval(approval=figmaApproval?.approval) {
+    if(!approval)return;
+    const submitting=figmaApproval?.id===approval.id&&figmaApproval.submitting;
+    closeFigmaApproval(approval.id);
+    if(!submitting)void postFigmaApproval(approval,false).catch(()=>{});
+  }
+  function rejectOtherSessionApproval(sessionId) {
+    if(sessionId&&figmaApproval&&figmaApproval.approval.sessionId!==sessionId)rejectFigmaApproval();
+  }
   function showFigmaApproval(approval,requestContext) {
-    if(!approval?.id||!approval.sessionId||!sameProject(approval))return;
+    if(figmaApproval?.id===approval.id)return;
     closeFigmaApproval();
     const panel=document.createElement('section'),title=document.createElement('strong'),changes=document.createElement('ul');
     panel.className='astrix-figma-approval';
@@ -130,19 +149,17 @@
     reject.type=allow.type='button';
     reject.textContent='拒绝';
     allow.textContent='允许这次修改';
+    const card={id:approval.id,approval,element:panel,requestContext,submitting:false};
     async function answer(approved) {
+      if(figmaApproval!==card||card.submitting)return;
+      if(approved&&figmaWriteDenied()){rejectFigmaApproval(approval);return;}
+      card.submitting=true;
       reject.disabled=allow.disabled=true;
       try{
-        const response=await sourceFetch('/__local/conversations/'+encodeURIComponent(approval.sessionId)+'/figma-approval',{
-          method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id:approval.id,projectId:approval.projectId,approved})
-        });
-        if(response.status===409){closeFigmaApproval(approval.id);return;}
-        if(!response.ok){
-          const error=await response.json().catch(()=>({}));
-          throw Error(error.error||'提交结果失败');
-        }
+        await postFigmaApproval(approval,approved);
         closeFigmaApproval(approval.id);
       }catch(error){
+        card.submitting=false;
         notice.textContent=error.message;
         reject.disabled=allow.disabled=false;
       }
@@ -155,7 +172,7 @@
     panel.append(changes);
     if(approval.more>0)panel.append(message('另有 '+approval.more+' 个图层'));
     panel.append(notice,actions);
-    figmaApproval={id:approval.id,element:panel,requestContext};
+    figmaApproval=card;
     document.body.append(panel);
   }
   function receive(event, requestContext) {
@@ -167,17 +184,31 @@
       }
       return;
     }
+    if (event.type === 'CUSTOM' && event.name === 'local-figma-approval') {
+      const approval=event.value;
+      if(!approval?.id||!approval.sessionId)return;
+      const sameSession=requestContext===context||approval.sessionId===context?.sessionId;
+      if(!sameSession||!sameProject(approval)||figmaWriteDenied())rejectFigmaApproval(approval);
+      else showFigmaApproval(approval,requestContext);
+      return;
+    }
+    if (event.type === 'CUSTOM' && event.name === 'local-figma-approval-closed') {
+      if(event.value?.id)closeFigmaApproval(event.value.id,requestContext);
+      return;
+    }
+    if (event.type === 'RUN_FINISHED' || event.type === 'RUN_ERROR')closeFigmaApproval(null,requestContext);
     if (requestContext !== context || !sameProject(requestContext)) return;
-    if (event.type === 'RUN_FINISHED') { closeFigmaApproval();requestContext.finished = true;return; }
-    if (event.type === 'CUSTOM' && event.name === 'local-figma-approval') {showFigmaApproval(event.value,requestContext);return;}
-    if (event.type === 'CUSTOM' && event.name === 'local-figma-approval-closed') {closeFigmaApproval(event.value?.id);return;}
-    if (event.type === 'RUN_STARTED') { requestContext.sessionId = event.threadId || requestContext.sessionId; return; }
+    if (event.type === 'RUN_FINISHED') { requestContext.finished = true;return; }
+    if (event.type === 'RUN_STARTED') {
+      requestContext.sessionId = event.threadId || requestContext.sessionId;
+      rejectOtherSessionApproval(requestContext.sessionId);
+      return;
+    }
     if (event.type === 'CUSTOM' && event.name === 'local-clarification') {
       const pending = event.value; accept({...pending,sessionId:pending.sessionId || requestContext.sessionId,projectId:requestContext.projectId,status:'awaiting_user',pending,display:true},requestContext); return;
     }
     if (event.type === 'CUSTOM' && event.name === 'local-conversation') { accept({...event.value,projectId:event.value?.projectId ?? requestContext.projectId},requestContext); return; }
     if (event.type === 'TEXT_MESSAGE_CONTENT' && current?.sessionId === requestContext.sessionId && requestContext.direct) { current.output = (current.output || '') + String(event.delta || ''); current.display = true; render(); }
-    if(event.type==='RUN_ERROR')closeFigmaApproval();
     if (event.type === 'RUN_ERROR' && current?.sessionId === requestContext.sessionId) { current.error = String(event.message || '请求未完成，请重试。'); if(current.status === 'running')current.status = 'error'; render(); }
   }
   function observe(response, requestContext) {
@@ -200,7 +231,7 @@
       statusLine.className = 'astrix-status astrix-error';
       return;
     }
-    const mode = figmaContext?.writeMode || localStorage.getItem('m0-figma-permission-mode');
+    const mode = figmaContext?.writeMode || localStorage.getItem(figmaWriteModeKey);
     const figmaWriteMode = ['deny','ask_each_time','allow_all'].includes(mode) ? mode : undefined;
     busy = true;
     const id = requestId(), requestContext = {sessionId:snapshot.sessionId,projectId:snapshot.projectId,direct:true,generation:++generation}; context = requestContext;
@@ -230,8 +261,15 @@
     catch{/* A failed optional restore cannot interfere with the existing chat. */}
   }
   function routeChanged() {
-    const query = new URL(location.href).searchParams;const storageScope = scope(), next = storageScope + '|' + (query.get('sessionId') || query.get('threadId') || '');if(next === route)return;closeFigmaApproval();route = next;generation++;context = null;current = null;busy = false;nextNewTask = false;if(panel)panel.hidden = true;
+    const query = new URL(location.href).searchParams;
+    const storageScope = scope();
     let id = session(query.get('sessionId') || query.get('threadId'));
+    const next = storageScope + '|' + id;
+    if(next === route)return;
+    route = next;
+    if(figmaApproval&&(!sameProject(figmaApproval.approval)||id!==figmaApproval.approval.sessionId))rejectFigmaApproval();
+    if(id&&context?.sessionId===id&&sameProject(context))return;
+    generation++;context = null;current = null;busy = false;nextNewTask = false;if(panel)panel.hidden = true;
     if(!id)try{const saved = JSON.parse(localStorage.getItem(storagePrefix + storageScope) || 'null');if(saved && (!saved.projectId || String(saved.projectId) === project()))id = session(saved.sessionId);}catch{}
     if(id)void restore(id);
   }
@@ -244,6 +282,7 @@
         routeChanged();const raw = init?.body ?? (input instanceof Request ? await input.clone().text() : null);let body = {};
         if(typeof raw === 'string')try{body = JSON.parse(raw);}catch{}
         requestContext = {sessionId:session(body.sessionId || body.threadId),projectId:body.projectId ?? project(),direct:false,generation:++generation};context = requestContext;
+        rejectOtherSessionApproval(requestContext.sessionId);
         if(nextNewTask && typeof raw === 'string'){init = {...init,body:JSON.stringify({...body,newTask:true})};nextNewTask = false;}
         if(current?.sessionId === requestContext.sessionId){current.output = '';current.error = '';}
       }
@@ -252,6 +291,8 @@
   };
   window.fetch = monitored;window.nativeFetch = monitored;
   window.astrixClarification = Object.freeze({restore:()=>{const id = current?.sessionId;if(id)return restore(id,current.projectId);},getState:()=>current ? structuredClone(current) : null});
+  addEventListener('m0-figma-permission-mode-change',()=>{if(figmaWriteDenied())rejectFigmaApproval();});
+  addEventListener('storage',event=>{if(event.key===figmaWriteModeKey&&figmaWriteDenied())rejectFigmaApproval();});
   addEventListener('popstate',routeChanged);addEventListener('hashchange',routeChanged);
   for(const method of ['pushState','replaceState']){const original = history[method];history[method] = function(...args){const result = original.apply(this,args);routeChanged();return result;};}
   if(document.readyState === 'loading')addEventListener('DOMContentLoaded',routeChanged,{once:true});else routeChanged();

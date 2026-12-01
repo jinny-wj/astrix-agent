@@ -61,8 +61,12 @@
     if(page?(value.targetNodeIds.length!==0||value.nodes.length!==0):
       (value.targetKind!=='selection'||value.targetNodeIds.length!==1||value.nodes.length!==1||value.nodes[0]?.id!==nodeId))return false;
     try{
-      const url=new URL(value.url),fileKey=/^\/(?:design|file)\/([A-Za-z0-9_-]+)(?:\/|$)/.exec(url.pathname)?.[1];
+      const url=new URL(value.url);
+      const [,kind,mainKey,section,branchKey]=url.pathname.split('/');
+      const fileKey=section==='branch'?branchKey:mainKey;
+      const validKey=/^[A-Za-z0-9_-]{1,128}$/;
       return url.protocol==='https:'&&!url.username&&!url.password&&!url.port&&['www.figma.com','figma.com'].includes(url.hostname)&&
+        ['design','file'].includes(kind)&&validKey.test(mainKey||'')&&validKey.test(fileKey||'')&&
         value.fileKey===fileKey&&url.searchParams.get('node-id')?.replace('-',':')===nodeId;
     }catch{return false;}
   }
@@ -425,14 +429,32 @@
       if(!host||!visible(host)){if(shown)await hide();return;}
       const outer=frame.getBoundingClientRect(),inner=host.getBoundingClientRect(),bounds={x:Math.max(0,Math.round(outer.x+frame.clientLeft+inner.x)),y:Math.max(0,Math.round(outer.y+frame.clientTop+inner.y)),width:Math.round(Math.min(inner.width,outer.width)),height:Math.round(Math.min(inner.height,outer.height))};
       const key=JSON.stringify({bounds,url:record.url,projectId:record.projectId});
-      if(pending)return;if(shown&&current===frame&&lastKey===key)return;
-      const same=shown&&current===frame&&record.shownURL===record.url;
+      if(pending)return;if(shown&&current===frame&&lastKey===key&&!record.workspaceOpenId)return;
+      const same=!record.workspaceOpenId&&shown&&current===frame&&record.shownURL===record.url;
       current=frame;lastKey=key;pending=true;shown=true;const token=++sequence,url=record.url,projectId=record.projectId,version=record.version;activeRequest={frame,version};
-      try{const status=same?await native.updateBounds(bounds):await native.show({url,bounds,projectId});const superseded=version!==record.version;if(!superseded){record.shownURL=url;if(status?.fileKey&&!status.loading&&status.url)record.url=record.shownURL=status.url;send(frame,'host-status',status);}if(superseded||token!==sequence||isBlocked(frame,record)||!frame.isConnected){shown=false;await native.hide();}}
-      catch(error){shown=false;record.failedVersion=version;send(frame,'host-status',{available:true,error:error.message,projectId:record.projectId});}
+      try{
+        const status=same?await native.updateBounds(bounds):await native.show({url,bounds,projectId});
+        const superseded=version!==record.version;
+        if(!superseded&&token===sequence){
+          const workspaceOpenId=record.workspaceOpenId;
+          record.workspaceOpenId=undefined;
+          record.shownURL=url;
+          if(status?.fileKey&&!status.loading&&!status.error&&status.url)record.url=record.shownURL=status.url;
+          send(frame,'host-status',workspaceOpenId?{...status,workspaceOpenId}:status);
+        }
+        if(superseded||token!==sequence||isBlocked(frame,record)||!frame.isConnected){shown=false;await native.hide();}
+      }catch(error){
+        shown=false;
+        if(version===record.version&&token===sequence){
+          const workspaceOpenId=record.workspaceOpenId;
+          record.workspaceOpenId=undefined;
+          record.failedVersion=version;
+          send(frame,'host-status',{available:true,error:error.message,projectId,workspaceOpenId});
+        }
+      }
       finally{pending=false;activeRequest=null;schedule();}
     }
-    if(native){void native.available().then(value=>{available=value===true;for(const frame of frames())send(frame,'capabilities',{nativeAvailable:available});schedule();}).catch(()=>{});native.onStatus?.(status=>{for(const frame of frames()){const record=records.get(frame);if(record&&String(status.projectId??'')===String(record.projectId??'')){if(pending&&activeRequest?.frame===frame&&activeRequest.version!==record.version)continue;if(!pending&&status.fileKey&&!status.loading&&status.url){record.url=status.url;record.shownURL=status.url;}send(frame,'host-status',status);}}});}
+    if(native){void native.available().then(value=>{available=value===true;for(const frame of frames())send(frame,'capabilities',{nativeAvailable:available});schedule();}).catch(()=>{});native.onStatus?.(status=>{for(const frame of frames()){const record=records.get(frame);if(record&&String(status.projectId??'')===String(record.projectId??'')){if(record.workspaceOpenId||pending&&activeRequest?.frame===frame&&activeRequest.version!==record.version)continue;if(!pending&&status.fileKey&&!status.loading&&!status.error&&status.url){record.url=status.url;record.shownURL=status.url;}send(frame,'host-status',status);}}});}
     addEventListener('message',async event=>{
       if(event.origin!==localOrigin||event.data?.source!=='m0-local-figma')return;
       const frame=frames().find(frame=>frame.contentWindow===event.source);if(!frame)return;
@@ -462,7 +484,7 @@
         setFigmaContext({projectId:payload.projectId,fileKey:payload.fileKey,sessionId:payload.sessionId,pageId,selectionRevision:payload.selectionRevision,selectionVersion:payload.selectionRevision,targetNodeIds:payload.targetNodeIds,nodes:Array.isArray(payload.nodes)?payload.nodes:[]},frame,status);return;
       }
       if(type!=='host-request')return;
-      if(payload.action==='show'){record.url=payload.url||record.url;record.projectId=payload.projectId??record.projectId;record.version++;record.requested=true;record.suspended=false;schedule();}
+      if(payload.action==='show'){record.url=payload.url||record.url;record.projectId=payload.projectId??record.projectId;record.workspaceOpenId=payload.workspaceOpenId;record.version++;record.requested=true;record.suspended=false;schedule();}
       else if(payload.action==='suspend'||payload.action==='hide'){record.suspended=true;await hide();if(payload.requestId)send(frame,'host-action',{requestId:payload.requestId,ok:true});}
       else if(payload.action==='resume'||payload.action==='layout'){if(payload.action==='resume')record.suspended=false;schedule();}
       else if(['login','account-status'].includes(payload.action)){

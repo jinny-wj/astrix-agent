@@ -1,4 +1,4 @@
-const filePath=/^\/(?:design|file|board|slides|proto|draw|make)\/([a-zA-Z0-9_-]{1,128})(?:\/|$)/;
+import {parseFigmaFilePath} from './figma-file-path.mjs';
 
 export function figmaCatalogInput(value) {
   let url;try{url=new URL(String(value).trim());}catch{throw Error('请粘贴完整的 Figma 链接。');}
@@ -6,7 +6,7 @@ export function figmaCatalogInput(value) {
   url.hash='';
   const allowed=new Set(['node-id','page-id','mode','viewport','scaling','content-scaling','hide-ui']);
   for(const key of [...url.searchParams.keys()])if(!allowed.has(key))url.searchParams.delete(key);
-  return {url:url.href,kind:filePath.test(url.pathname)?'file':'source'};
+  return {url:url.href,kind:parseFigmaFilePath(url.pathname)?'file':'source'};
 }
 
 export function figmaThumbnailUrl(value) {
@@ -20,7 +20,7 @@ export function normalizeFigmaCatalog(value) {
   for(const file of value.files){
     if(!file||typeof file.key!=='string'||typeof file.name!=='string'||!file.name.trim())continue;
     let input;try{input=figmaCatalogInput(file.url);}catch{continue;}
-    const key=filePath.exec(new URL(input.url).pathname)?.[1];
+    const key=parseFigmaFilePath(new URL(input.url).pathname)?.fileKey;
     if(input.kind!=='file'||key!==file.key||seen.has(key))continue;
     seen.add(key);files.push({key,name:file.name.trim().slice(0,500),url:input.url,thumbnailUrl:figmaThumbnailUrl(file.thumbnailUrl),lastModified:typeof file.lastModified==='string'&&!Number.isNaN(Date.parse(file.lastModified))?file.lastModified:null,source:['saved','workspace','team'].includes(file.source)?file.source:null});
   }
@@ -128,7 +128,7 @@ export function requestFigmaCatalogOpen(value,{request,open,desktop=false,signal
 export function desktopFigmaDraftURL(value) {
   let input;
   try{input=figmaCatalogInput(value?.url);}catch{throw Error('Figma 未返回有效的设计稿链接。');}
-  const key=filePath.exec(new URL(input.url).pathname)?.[1];
+  const key=parseFigmaFilePath(new URL(input.url).pathname)?.fileKey;
   if(!key||key!==value?.fileKey)throw Error('Figma 未返回有效的设计稿链接。');
   return input.url;
 }

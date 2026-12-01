@@ -47,6 +47,8 @@ export async function stageWorkbench({layout = getLayout(), outputDir = path.joi
     for (const folder of ['server', 'public', 'plugins', 'canvas', 'figma-plugin-bridge']) {
       await copy(path.join(layout.webRoot, folder), path.join(webDestination, folder));
     }
+    const figmaFilePath = 'frontend-tools/figma-file-path.mjs';
+    await copy(path.join(layout.webRoot, figmaFilePath), path.join(webDestination, figmaFilePath));
     const desktopDestination = path.join(workbenchRoot, '客户端/workbench');
     await copy(path.join(layout.desktopRoot, 'desktop'), path.join(desktopDestination, 'desktop'));
     for (const name of ['authentic-editor-guard.cjs', 'authentic-editor-preload.cjs', 'authentic-editor-child.cjs']) {

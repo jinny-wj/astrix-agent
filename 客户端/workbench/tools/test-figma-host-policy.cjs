@@ -127,6 +127,17 @@ test('only a real official design file URL identifies a completed draft',()=>{
     'https://name:pass@www.figma.com/design/DraftFixture123',
   ])assert.equal(host.draftFromURL(url),null,url);
 });
+test('a branch URL uses the branch file key and malformed branches never fall back to the main file',()=>{
+  const main='https://www.figma.com/design/MainFileKey123';
+  assert.deepEqual(host.contextFromURL(`${main}/branch/BranchFileKey456/Review?node-id=1-2`),{
+    fileKey:'BranchFileKey456',nodeId:'1:2',
+  });
+  assert.equal(host.draftFromURL(`${main}/branch/BranchFileKey456/Review`),null);
+  assert.equal(host.contextFromURL(`${main}/Review`).fileKey,'MainFileKey123');
+  for(const suffix of ['/branch','/branch/','/branch//Review','/branch/%3F/Review']){
+    assert.equal(host.contextFromURL(main+suffix).fileKey,null,suffix);
+  }
+});
 test('official login uses the same isolated session as the Design view',async t=>{
   const f=officialWindowFixture();
   t.after(()=>f.manager.dispose());
@@ -155,6 +166,8 @@ test('official login restores the original Design file after a hidden login page
   await completeOfficialLogin(f);
   assert.equal(view.getVisible(),false);
   assert.equal(f.manager.show({bounds,projectId}).url,file);
+  assert.equal(view.getVisible(),false);
+  commitOfficialNavigation(view,file);
   assert.equal(view.getVisible(),true);
   assert.deepEqual(view.webContents.loads,[file,file]);
 });
@@ -315,17 +328,75 @@ test('closing or timing out the official draft never reports a file and releases
   await completeOfficialLogin(f);
   t.mock.timers.enable({apis:['setTimeout']});
 
-  const closed=assert.rejects(f.manager.createDraft());
+  const closed=assert.rejects(f.manager.createDraft(),/窗口已关闭.*请先检查 Figma 草稿列表/);
   (await windowAt(f,1)).close();
   await closed;
 
-  const timedOut=assert.rejects(f.manager.createDraft());
+  const timedOut=assert.rejects(f.manager.createDraft(),/尚未返回新草稿.*请先检查 Figma 草稿列表/);
   const window=await windowAt(f,2);
   t.mock.timers.tick(6_000);
   assert.equal(window.shown,true);
   t.mock.timers.tick(84_000);
   await timedOut;
   assert.equal(window.isDestroyed(),true);
+});
+test('draft staging ignores subframe and aborted loads, then stops on a later main-frame failure',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.signedIn=true;
+  await f.manager.getStatus();
+  const pending=f.manager.createDraft();
+  const failed=assert.rejects(pending,/页面加载失败（-105）.*请先检查 Figma 草稿列表/);
+  const staging=await windowAt(f,0);
+  const contents=staging.webContents;
+  const chooser='https://www.figma.com/new';
+  commitOfficialNavigation(staging,chooser);
+  contents.emit('did-fail-load',event(),-105,'ERR_NAME_NOT_RESOLVED',chooser,false);
+  contents.emit('did-fail-load',event(),-3,'ERR_ABORTED',chooser,true);
+  assert.equal(f.manager.createDraft(),pending);
+  contents.emit('did-fail-load',event(),-105,'ERR_NAME_NOT_RESOLVED',chooser,true);
+  await failed;
+  assert.equal(staging.isDestroyed(),true);
+  assert.equal(contents.listenerCount('did-fail-load'),0);
+  assert.equal(contents.listenerCount('render-process-gone'),0);
+  assert.equal(contents.listenerCount('destroyed'),0);
+  assert.equal(f.windows.length,1);
+
+  const retry=f.manager.createDraft();
+  const next=await windowAt(f,1);
+  const url='https://www.figma.com/design/DraftFixture123';
+  commitOfficialNavigation(next,url);
+  assert.deepEqual(await retry,{url,fileKey:'DraftFixture123'});
+});
+test('draft renderer exit immediately rejects and clears the delayed reveal',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.signedIn=true;
+  await f.manager.getStatus();
+  t.mock.timers.enable({apis:['setTimeout']});
+  const failed=assert.rejects(f.manager.createDraft(),/网页进程已退出.*请先检查 Figma 草稿列表/);
+  const staging=await windowAt(f,0);
+  staging.webContents.emit('render-process-gone',event(),{reason:'crashed'});
+  await failed;
+  t.mock.timers.tick(6000);
+  assert.equal(staging.shown,undefined);
+  assert.equal(staging.isDestroyed(),true);
+  assert.equal(f.windows.length,1);
+});
+test('a synchronous official window load failure releases navigation listeners',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.signedIn=true;
+  await f.manager.getStatus();
+  const BrowserWindow=f.electron.BrowserWindow;
+  f.electron.BrowserWindow=class extends BrowserWindow {
+    loadURL(){throw new Error('fixture load failure');}
+  };
+  await assert.rejects(f.manager.createDraft(),/页面未能打开.*请先检查 Figma 草稿列表/);
+  const [staging]=f.windows;
+  assert.equal(staging.isDestroyed(),true);
+  assert.equal(staging.webContents.listenerCount('did-navigate'),0);
+  assert.equal(staging.listenerCount('closed'),0);
 });
 test('isolated web resource policy enables public Figma/CDN/WSS dependencies while blocking local and privileged schemes',()=>{for(const url of ['https://www.figma.com/design/a','https://static.figma.com/app.js','https://cdn.example.com/font.woff2','wss://collab.figma.com/session','data:image/png;base64,AAAA','blob:https://www.figma.com/id'])assert.equal(host.allowsRemoteRequest(url),true,url);for(const url of ['http://127.0.0.1:4317/__local/model','https://127.0.0.1/private','https://2130706433/private','https://[::1]/private','https://[::ffff:127.0.0.1]/private','https://10.1.2.3/','https://192.168.1.1/','https://172.16.0.1/','https://host.local/','https://localhost/','ws://collab.figma.com/','file:///etc/passwd','vscode-remote://m0/workspace','https://u:p@example.com/'])assert.equal(host.allowsRemoteRequest(url),false,url);});
 test('local Workbench preview exception admits only HTTPS images on official Figma host boundaries',()=>{
@@ -339,6 +410,47 @@ test('thumbnail exception never grants scripts, data requests, frames or other r
 });
 test('new view has no preload or Node and accurately follows bounds, URL/context, loading and route hiding',()=>{const f=fixture(),s=f.manager.show({url:'https://www.figma.com/design/A/name',bounds,projectId:1}),view=f.manager.view;assert.equal(s.url,'https://www.figma.com/design/A/name');assert.equal(s.fileKey,'A');assert.equal(s.projectId,'1');assert.equal(s.loading,true);for(const key of ['nodeIntegration','nodeIntegrationInSubFrames','webviewTag','allowRunningInsecureContent'])assert.equal(view.options.webPreferences[key],false);for(const key of ['contextIsolation','sandbox','webSecurity'])assert.equal(view.options.webPreferences[key],true);assert.equal(Object.hasOwn(view.options.webPreferences,'preload'),false);commitOfficialNavigation(view,s.url);view.webContents.emit('did-navigate-in-page',{},'https://www.figma.com/design/A/name?node-id=4-8',true);assert.equal(f.manager.status().nodeId,'4:8');view.webContents.emit('did-navigate-in-page',{},'https://www.figma.com/design/A/name?node-id=6-9',false);assert.equal(f.manager.status().nodeId,'4:8');assert.equal(f.manager.status().loading,false);f.manager.updateBounds({x:1100,y:750,width:500,height:500});assert.deepEqual(view.getBounds(),{x:1100,y:750,width:100,height:50});f.window.webContents.emit('did-start-navigation',{},'http://127.0.0.1:4317/home',false,true);assert.equal(view.visible,false);assert.equal(f.manager.status().visible,false);f.manager.dispose();assert.equal(view.webContents.closed,true);assert.equal(f.window.children.length,0);assert.equal(f.session.listenerCount('will-download'),0);});
 test('requested new file B is emitted immediately and a stale A navigation cannot reset its status',()=>{const f=fixture();f.manager.show({url:'https://www.figma.com/design/A/name',bounds,projectId:'1'});f.manager.show({url:'https://www.figma.com/design/B/name',bounds,projectId:'1'});assert.equal(f.manager.status().fileKey,'B');f.manager.view.webContents.emit('did-fail-load',{},-105,'old A DNS error','https://www.figma.com/design/A/name',true);assert.equal(f.manager.status().error,null);assert.equal(f.manager.status().loading,true);f.manager.view.webContents.emit('did-navigate',{},'https://www.figma.com/design/A/name');assert.equal(f.manager.status().fileKey,'B');f.manager.view.webContents.emit('did-navigate',{},'https://www.figma.com/design/B/name?node-id=7-9');assert.equal(f.manager.status().nodeId,'7:9');f.manager.show({bounds,projectId:'2'});assert.equal(f.manager.status().url,host.DEFAULT_URL);f.manager.dispose();});
+test('switching from a main file to its branch keeps the old content hidden until the branch commits',t=>{
+  const f=fixture({navigationTimeoutMs:20});
+  t.after(()=>f.manager.dispose());
+  t.mock.timers.enable({apis:['setTimeout']});
+  const main='https://www.figma.com/design/MainFileKey123/Design';
+  const branch='https://www.figma.com/design/MainFileKey123/branch/BranchFileKey456/Review';
+  f.manager.show({url:main,bounds,projectId:'1'});
+  const view=f.manager.view;
+  commitOfficialNavigation(view,main);
+  assert.deepEqual(f.window.children,[view]);
+  const status=f.manager.show({url:branch,bounds,projectId:'1'});
+  assert.equal(status.fileKey,'BranchFileKey456');
+  assert.equal(status.visible,false);
+  assert.deepEqual(f.window.children,[]);
+  view.webContents.emit('did-navigate-in-page',event(),main+'?node-id=7-9',true);
+  assert.equal(f.manager.status().nodeId,null);
+  t.mock.timers.tick(20);
+  commitOfficialNavigation(view,main);
+  assert.match(f.manager.status().error,/加载超时/);
+  assert.equal(f.manager.status().visible,false);
+  assert.equal(f.manager.status().fileKey,'BranchFileKey456');
+  commitOfficialNavigation(view,branch);
+  assert.equal(f.manager.status().error,null);
+  assert.equal(f.manager.status().visible,true);
+  assert.deepEqual(f.window.children,[view]);
+});
+
+test('an explicit hash-only design navigation restores the same committed document',t=>{
+  const f=fixture(),url='https://www.figma.com/design/FixtureKey/Fixture';
+  t.after(()=>f.manager.dispose());
+  f.manager.show({url,bounds});
+  const view=f.manager.view;
+  commitOfficialNavigation(view,url);
+  const target=url+'#node-id=4-8';
+  f.manager.show({url:target,bounds});
+  assert.equal(f.manager.status().visible,false);
+  view.webContents.emit('did-navigate-in-page',event(),target,true);
+  assert.equal(f.manager.status().nodeId,'4:8');
+  assert.equal(f.manager.status().loading,false);
+  assert.equal(f.manager.status().visible,true);
+});
 test('reopening the same in-flight or committed target never reloads it for tracking-only URL changes',t=>{
   const f=fixture(),url='https://www.figma.com/design/FixtureKey/Fixture?node-id=1-2';
   t.after(()=>f.manager.dispose());
@@ -391,10 +503,11 @@ test('owner navigation prevents stale status requests from restoring the remote 
   const url='https://www.figma.com/design/FixtureKey/Fixture';
   owner.url=ownerDesign;
   const open=()=>f.manager.show({url,bounds,projectId:'1'});
-  assert.equal(open().visible,true);
+  assert.equal(open().visible,false);
   const view=f.manager.view;
-  assert.deepEqual(f.window.children,[view]);
+  assert.deepEqual(f.window.children,[]);
   commitOfficialNavigation(view,url);
+  assert.deepEqual(f.window.children,[view]);
   assert.equal(f.manager.show({url,bounds,projectId:'2'}).visible,true);
   assert.equal(f.manager.status().projectId,'1');
   view.webContents.isFocused=()=>true;

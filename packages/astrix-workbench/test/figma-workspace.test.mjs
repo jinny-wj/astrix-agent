@@ -48,6 +48,18 @@ test('Figma workspace URLs normalize canonical HTTPS links and reject other orig
   for(const value of ['http://www.figma.com/design/key','https://www.figma.com.evil.example/design/key','https://name:pass@www.figma.com/design/key','https://www.figma.com:444/design/key','https://www.figma.com/design/%2Fescape','file:///tmp/figma','javascript:alert(1)','https://www.figma.com/account'])assert.throws(()=>normalizeFigmaWorkspaceURL(value),undefined,value);
 });
 
+test('Figma workspace recovers branch identity from existing links and never falls back to the main file',async t=>{
+  const f=await fixture(t);
+  const url='https://www.figma.com/design/MainFileKey123/branch/BranchFileKey456/Review?node-id=1-2';
+  Object.assign(f.projects[0],{figmaUrl:url,figmaKey:'MainFileKey123'});
+  assert.deepEqual(await f.workspace.get(1),{projectId:1,url,fileKey:'BranchFileKey456'});
+  await f.workspace.set(1,{url});
+  assert.equal(f.projects[0].figmaKey,'BranchFileKey456');
+  for(const suffix of ['', '/','/%2Fescape']){
+    assert.throws(()=>normalizeFigmaWorkspaceURL('https://figma.com/design/MainFileKey123/branch'+suffix));
+  }
+});
+
 test('project file bindings persist through the project store and captured selections require the exact live scope',async t=>{
   const f=await fixture(t),live=await f.connect(),captured=await f.workspace.capture(1,live.captured);assert.equal(captured.nodes[0].id,'1:1');assert.ok(f.saved>0);assert.equal((await f.workspace.get(1)).fileKey,FILE);
   await assert.rejects(f.workspace.capture(2,live.captured),error=>error.status===409);await assert.rejects(f.workspace.capture(1,{...live.captured,fileKey:OTHER}),error=>error.status===409);await assert.rejects(f.workspace.capture(1,{...live.captured,sessionId:'wrong-session'}),error=>error.status===409);await assert.rejects(f.workspace.capture(1,{...live.captured,targetNodeIds:['outside']}),error=>error.status===409);

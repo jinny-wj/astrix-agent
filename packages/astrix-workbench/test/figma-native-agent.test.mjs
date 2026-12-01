@@ -7,6 +7,7 @@ import test from 'node:test';
 import {runInNewContext} from 'node:vm';
 import {createWorkbenchApplication} from '../../../网页端/workbench/server/application.mjs';
 import {createFigmaNativeAgent} from '../../../网页端/workbench/server/figma-native-agent.mjs';
+import {normalizeFigmaWorkspaceURL} from '../../../网页端/workbench/server/figma-workspace.mjs';
 
 function fixture(){
   let nodeId='1-2';
@@ -56,6 +57,24 @@ test('a verified Figma canvas link locks one node and verifies the change from t
   f.applyChanges(false);
   await assert.rejects(scope.call('figma_update_nodes',{updates:[{nodeId:'1:2',text:'no receipt'}]}),/未确认/);
   assert.equal(writes.length,1);
+});
+
+test('native chat reads and writes the branch even when its main file has the same node ID',async()=>{
+  const main=fixture(),branch=fixture();
+  const url='https://www.figma.com/design/MainFileKey123/branch/BranchFileKey456/Review?node-id=1-2';
+  const binding={projectId:1,...normalizeFigmaWorkspaceURL(url)};
+  const agent=createFigmaNativeAgent({workspaceService:{get:async()=>binding},mcp:{
+    use:request=>({MainFileKey123:main,BranchFileKey456:branch})[request.fileKey].mcp.use(request),
+  }});
+  const context=await agent.inspect(1,'1:2');
+  const scope=await agent.createScope({projectId:1,context,allowWrite:true,canWrite:()=>true});
+  const result=await scope.call('figma_update_nodes',{updates:[{nodeId:'1:2',text:'Branch only'}]});
+  assert.equal(result.fileKey,'BranchFileKey456');
+  assert.equal(branch.node.characters,'Branch only');
+  assert.equal(main.node.characters,'初始文字');
+  assert.equal(main.requests.length,0);
+  binding.fileKey='MainFileKey123';
+  assert.equal(await agent.inspect(1,'1:2'),null);
 });
 
 test('selecting another Figma node during a write confirmation leaves the old layer intact',async()=>{

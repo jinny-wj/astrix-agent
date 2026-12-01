@@ -12,6 +12,7 @@ const NEW_DRAFT_URL = 'https://figma.new/';
 const DRAFT_SIGN_IN_MAX_AGE_MS = 120_000;
 const NAVIGATION_TIMEOUT_MS = 30_000;
 const PASSIVE_PARAMETERS = new Set(['p', 't']);
+const FILE_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const WEB_PREFERENCES = Object.freeze({ partition: PARTITION, nodeIntegration: false, nodeIntegrationInSubFrames: false, contextIsolation: true, sandbox: true, webSecurity: true, webviewTag: false, allowRunningInsecureContent: false });
 const under = (candidate, root) => candidate === root || candidate.startsWith(root + path.sep);
 
@@ -35,11 +36,12 @@ function figmaAccountState(value) {
 }
 function draftFromURL(value) {
   const pathname = officialFigmaURL(value)?.pathname || '';
-  const fileKey = /^\/(?:design|file)\/([a-zA-Z0-9]{12,128})(?:\/|$)/.exec(pathname)?.[1];
-  return fileKey ? { url: `https://www.figma.com/design/${fileKey}`, fileKey } : null;
+  const [, kind, fileKey, route] = pathname.split('/');
+  if (!['design', 'file'].includes(kind) || !/^[a-zA-Z0-9]{12,128}$/.test(fileKey || '') || route === 'branch') return null;
+  return { url: `https://www.figma.com/design/${fileKey}`, fileKey };
 }
 
-function waitForMainPage(popup, url, match, timeoutMs, timeoutMessage, probe) {
+function waitForMainPage(popup, url, match, { timeoutMs, timeoutMessage, probe, failureHint = '请重新打开后重试' }) {
   const contents = popup.webContents;
   return new Promise((resolve, reject) => {
     let settled = false, checking = false;
@@ -51,6 +53,9 @@ function waitForMainPage(popup, url, match, timeoutMs, timeoutMessage, probe) {
       popup.removeListener('closed', closed);
       contents.removeListener('did-navigate', navigate);
       contents.removeListener('did-navigate-in-page', navigateInPage);
+      contents.removeListener('did-fail-load', loadFailed);
+      contents.removeListener('render-process-gone', rendererGone);
+      contents.removeListener('destroyed', closed);
       if (error) reject(error);
       else resolve(result);
     }
@@ -62,14 +67,22 @@ function waitForMainPage(popup, url, match, timeoutMs, timeoutMessage, probe) {
         finish(error);
       }
     }
+    function fail(message) { finish(new Error(`${message}。${failureHint}`)); }
     function navigate(_event, location, status) {
-      if (status >= 400) finish(new Error(`Figma 页面加载失败 (${status})`));
+      if (status >= 400) fail(`Figma 页面加载失败（HTTP ${status}）`);
       else visit(location);
     }
     function navigateInPage(_event, location, isMainFrame) {
       if (isMainFrame) visit(location);
     }
-    function closed() { finish(new Error('Figma 窗口已关闭')); }
+    function loadFailed(_event, code, _description, _url, mainFrame) {
+      if (mainFrame && code !== -3) fail(`Figma 页面加载失败（${code}）`);
+    }
+    function rendererGone() { fail('Figma 网页进程已退出'); }
+    function closed() { fail('Figma 窗口已关闭'); }
+    function loadRejected(error) {
+      if (error?.code !== 'ERR_ABORTED') fail('Figma 页面未能打开');
+    }
     async function checkSession() {
       if (checking || settled) return;
       checking = true;
@@ -83,9 +96,11 @@ function waitForMainPage(popup, url, match, timeoutMs, timeoutMessage, probe) {
     popup.once('closed', closed);
     contents.on('did-navigate', navigate);
     contents.on('did-navigate-in-page', navigateInPage);
-    void popup.loadURL(url).catch(error => {
-      if (error.code !== 'ERR_ABORTED') finish(new Error('Figma 页面未能打开，请检查网络后重试'));
-    });
+    contents.on('did-fail-load', loadFailed);
+    contents.once('render-process-gone', rendererGone);
+    contents.once('destroyed', closed);
+    try { void popup.loadURL(url).catch(loadRejected); }
+    catch (error) { loadRejected(error); }
   });
 }
 
@@ -144,18 +159,32 @@ function opaqueChildFrame(frame,contents){try{return Boolean(frame&&contents&&!f
 function ownsRequest(details,contents){return Boolean(contents&&(details.webContents===contents||Number.isInteger(contents.id)&&details.webContentsId===contents.id));}
 function allowsBridgeRequest(details,baseURL,contents){const expected=bridgeEndpoint(details.url,baseURL);return Boolean(expected&&ownsRequest(details,contents)&&isFigmaNavigation(contents.getURL())&&opaqueChildFrame(details.frame,contents)&&(details.method===expected&&details.resourceType==='xhr'||details.method==='OPTIONS'&&['xhr','other'].includes(details.resourceType)));}
 function allowsBridgeHeaders(details,baseURL,contents){if(!allowsBridgeRequest(details,baseURL,contents))return false;const headers=Object.fromEntries(Object.entries(details.requestHeaders||{}).map(([k,v])=>[k.toLowerCase(),v]));if(headers.origin!=='null')return false;if(details.method==='OPTIONS'){if(headers['access-control-request-method']!==bridgeEndpoint(details.url,baseURL))return false;if(String(headers['access-control-request-headers']||'').split(',').some(name=>name.trim()&&!['authorization','content-type'].includes(name.trim().toLowerCase())))return false;}return true;}
-function contextFromURL(value){try{const u=new URL(value);if(!isFigmaNavigation(value))return{fileKey:null,nodeId:null};const parts=u.pathname.split('/').filter(Boolean),fileKey=['design','file','proto','board','slides','draw','make'].includes(parts[0])?parts[1]||null:null;let nodeId=u.searchParams.get('node-id')||u.searchParams.get('node_id');if(!nodeId&&u.hash){const hash=u.hash.slice(1),p=new URLSearchParams(hash.includes('?')?hash.slice(hash.indexOf('?')+1):hash);nodeId=p.get('node-id')||p.get('node_id');}if(nodeId&&/^\d+-\d+$/.test(nodeId))nodeId=nodeId.replace('-',':');return{fileKey,nodeId:nodeId?.slice(0,200)||null};}catch{return{fileKey:null,nodeId:null};}}
+function contextFromURL(value){
+  try{
+    const u=new URL(value);
+    if(!isFigmaNavigation(value))return{fileKey:null,nodeId:null};
+    const [,kind,mainKey,route,branchKey]=u.pathname.split('/');
+    const key=route==='branch'?branchKey:mainKey;
+    const fileKey=['design','file','proto','board','slides','draw','make'].includes(kind)&&
+      FILE_KEY_PATTERN.test(mainKey||'')&&FILE_KEY_PATTERN.test(key||'')?key:null;
+    let nodeId=u.searchParams.get('node-id')||u.searchParams.get('node_id');
+    if(!nodeId&&u.hash){const hash=u.hash.slice(1),p=new URLSearchParams(hash.includes('?')?hash.slice(hash.indexOf('?')+1):hash);nodeId=p.get('node-id')||p.get('node_id');}
+    if(nodeId&&/^\d+-\d+$/.test(nodeId))nodeId=nodeId.replace('-',':');
+    return{fileKey,nodeId:nodeId?.slice(0,200)||null};
+  }catch{return{fileKey:null,nodeId:null};}
+}
 function normalizeProjectId(value){if(value===undefined||value===null||value==='')return null;if(!['string','number'].includes(typeof value)||!/^[A-Za-z0-9_-]{1,128}$/.test(String(value)))throw new Error('Figma 项目标识无效');return String(value);}
 function normalizeBounds(value){if(!value||!['x','y','width','height'].every(k=>typeof value[k]==='number'&&Number.isFinite(value[k])&&Math.abs(value[k])<=100000))throw new Error('Figma 容器需要有限 CSS 像素矩形');return Object.fromEntries(['x','y','width','height'].map(k=>[k,Math.round(value[k])]));}
 function permitsGesturePermission(permission,{trusted=false,visible=false,recentGesture=false,isMainFrame=false}={}){return trusted&&visible&&recentGesture&&isMainFrame&&['clipboard-read','clipboard-sanitized-write','fullscreen'].includes(permission);}
 function isTrustedLocalMainFrame(event,window,baseURL){try{const u=new URL(event.senderFrame?.url||'');return Boolean(window&&!window.isDestroyed()&&event.sender===window.webContents&&event.senderFrame===window.webContents.mainFrame&&u.origin===new URL(baseURL).origin&&!u.username&&!u.password);}catch{return false;}}
 
-function sameLoadTarget(left, right) {
+function sameLoadTarget(left, right, { ignoreHash = false } = {}) {
   if (!left || !right) return false;
   function target(value) {
     const url = new URL(value);
     for (const key of PASSIVE_PARAMETERS) url.searchParams.delete(key);
     url.searchParams.sort();
+    if (ignoreHash) url.hash = '';
     return url.href;
   }
   return target(left) === target(right);
@@ -257,7 +286,7 @@ class FigmaHostManager {
         // official Figma session even if the original window never navigates.
         const result = await waitForMainPage(popup, FILES_URL, url => (
           figmaAccountState(url) === 'signed-in' ? { state: 'signed-in' } : null
-        ), 300000, '等待 Figma 登录超时，请重试', () => this.getStatus());
+        ), { timeoutMs: 300000, timeoutMessage: '等待 Figma 登录超时，请重试', probe: () => this.getStatus() });
         this.draftSignInUntil = Date.now() + DRAFT_SIGN_IN_MAX_AGE_MS;
         this.resumeWorkspaceAfterLogin(projectId, targetURL, status.state === 'signed-out');
         return result;
@@ -296,7 +325,11 @@ class FigmaHostManager {
             throw new Error('Figma 画布登录已过期。再次点击「新建设计稿」可重新登录。');
           }
           return draftFromURL(url);
-        }, 90000, 'Figma 尚未返回新草稿，请先检查 Figma 草稿列表');
+        }, {
+          timeoutMs: 90000,
+          timeoutMessage: 'Figma 尚未返回新草稿，请先检查 Figma 草稿列表',
+          failureHint: '请先检查 Figma 草稿列表',
+        });
       } finally {
         clearTimeout(reveal);
         this.draftWindow = null;
@@ -367,11 +400,20 @@ class FigmaHostManager {
         return;
       }
       this.committedNavigation=this.navigationGeneration;
+      this.applyBounds();
       this.emit();
     };
     contents.on('did-navigate',location);
     contents.on('did-navigate-in-page',(_event,url,isMainFrame)=>{
-      if(isMainFrame&&this.updateLocation(url))this.emit();
+      if(!isMainFrame)return;
+      const pendingDocument=this.committedNavigation!==this.navigationGeneration;
+      if(pendingDocument&&(!sameLoadTarget(url,this.requestedURL)||
+        !sameLoadTarget(url,this.committedURL,{ignoreHash:true})))return;
+      if(!this.updateLocation(url))return;
+      if(pendingDocument){
+        this.committedNavigation=this.navigationGeneration;
+        this.finishNavigation();
+      }else this.emit();
     });
     contents.on('page-title-updated',(_event,title)=>{this.title=String(title).slice(0,200)||'Figma';this.emit();});
     contents.on('did-fail-load',(_event,code,description,url,mainFrame)=>{
@@ -388,7 +430,7 @@ class FigmaHostManager {
   openAuthWindow(url){if(!publicHTTPS(url)||this.authWindows.size>=4||this.disposed)return;const popup=new this.electron.BrowserWindow({parent:this.window,width:620,height:820,title:'Figma 登录 · '+new URL(url).hostname,webPreferences:{...WEB_PREFERENCES,session:this.session}});this.secureAuthWindow(popup);void popup.loadURL(url).catch(()=>{});}
   beginNavigation(url) {
     const generation=++this.navigationGeneration;
-    this.previousURL=this.url;
+    this.previousURL=this.committedURL;
     this.requestedURL=url;
     this.initialNavigationURL=url;
     this.url=url;
@@ -407,10 +449,12 @@ class FigmaHostManager {
     return generation;
   }
   updateLocation(url) {
-    if(!isFigmaNavigation(url)||this.loading&&url===this.previousURL&&url!==this.requestedURL)return false;
+    const awaitingNavigation=this.loading||this.timedOutNavigation===this.navigationGeneration;
+    if(!isFigmaNavigation(url)||awaitingNavigation&&url===this.previousURL&&url!==this.requestedURL)return false;
     const requestedFile=contextFromURL(this.requestedURL).fileKey, actualFile=contextFromURL(url).fileKey;
-    if(this.loading&&requestedFile&&actualFile&&requestedFile!==actualFile)return false;
+    if(awaitingNavigation&&requestedFile&&actualFile&&requestedFile!==actualFile)return false;
     this.url=url;
+    this.committedURL=url;
     return true;
   }
   finishNavigation(error=null,timedOutNavigation=null) {
@@ -450,10 +494,10 @@ class FigmaHostManager {
     this.initialize();
     this.visible = true;
     this.bounds = nextBounds;
-    this.applyBounds();
     const inFlight = this.loading && (sameLoadTarget(nextURL,this.initialNavigationURL) || sameLoadTarget(nextURL,this.requestedURL));
-    const loaded = sameLoadTarget(nextURL,this.url) && this.view.webContents.getURL();
+    const loaded = this.committedNavigation===this.navigationGeneration && sameLoadTarget(nextURL,this.url) && this.view.webContents.getURL();
     if (!inFlight && (!loaded || this.error)) this.navigate(nextURL);
+    else this.applyBounds();
     this.emit();
     return this.status();
   }
@@ -473,7 +517,7 @@ class FigmaHostManager {
     if(!this.view||!this.bounds||this.disposed||this.window.isDestroyed())return;
     const [width,height]=this.window.getContentSize();
     const x=Math.max(0,Math.min(width,this.bounds.x)),y=Math.max(0,Math.min(height,this.bounds.y));
-    if(!this.visible||this.error||this.ownerNavigationURL||
+    if(!this.visible||this.error||this.ownerNavigationURL||this.committedNavigation!==this.navigationGeneration||
       !ownerAllowsFigma(this.ownerContents.getURL(),this.baseURL,this.projectId)||
       this.bounds.width<=1||this.bounds.height<=1||x>=width||y>=height){
       this.detachView();

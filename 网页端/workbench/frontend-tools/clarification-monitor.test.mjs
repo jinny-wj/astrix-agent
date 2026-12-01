@@ -12,7 +12,7 @@ function harness({stored = new Map(),url = 'http://127.0.0.1:5273/aicode-v2?id=1
   const elements = [], calls = [], listeners = new Map();
   function element(tag) {
     const item = {tag,children:[],textContent:'',hidden:false,disabled:false,value:'',dataset:{},attributes:{},
-      setAttribute(name,value){this.attributes[name] = value;},append(...items){this.children.push(...items);},replaceChildren(...items){this.children = [...items];},focus(){this.focused = true;}};
+      setAttribute(name,value){this.attributes[name] = value;},append(...items){this.children.push(...items);},replaceChildren(...items){this.children = [...items];},remove(){this.removed = true;},focus(){this.focused = true;}};
     elements.push(item); return item;
   }
   const location = {href:url}, document = {head:element('head'),body:element('body'),createElement:element,readyState:'complete'};
@@ -21,7 +21,7 @@ function harness({stored = new Map(),url = 'http://127.0.0.1:5273/aicode-v2?id=1
   const window = {ReadableStream,crypto:{randomUUID:()=> 'request-proof'},fetch:async(input,init) => {const target = new URL(input instanceof Request ? input.url : String(input),location.href);const call = {url:target,pathname:target.pathname,init,body:typeof init?.body === 'string' ? JSON.parse(init.body) : null};calls.push(call);return handler(call);}};
   vm.runInNewContext(source,{window,document,Response,Request,ReadableStream,TextDecoder,URL,location,history,localStorage:{getItem:key=>stored.get(key) || null,setItem:(key,value)=>stored.set(key,value)},structuredClone,addEventListener:(name,callback)=>listeners.set(name,callback)});
   const settle = async() => {for(let i = 0;i < 8;i++)await new Promise(resolve=>setImmediate(resolve));};
-  return {window,document,elements,calls,stored,location,history,settle,
+  return {window,document,elements,calls,stored,location,history,settle,dispatch:(name,event)=>listeners.get(name)?.(event),
     setResponder:fn=>{handler = fn;},
     button:label=>elements.filter(item=>item.tag === 'button' && item.textContent === label).at(-1),
     field:()=>elements.filter(item=>item.tag === 'textarea').at(-1),
@@ -100,6 +100,94 @@ test('clarification retains the current write restriction while the Figma target
   const response=h.calls.find(call=>call.body?.clarificationAnswer);
   assert.equal(response.body.figmaWriteMode,'ask_each_time');
   assert.equal(response.body.figmaContext,undefined);
+});
+
+function figmaApprovalHarness(){
+  const streams=new Map();
+  const h=harness({stored:new Map([['m0-figma-permission-mode','ask_each_time']]),responder:call=>{
+    if(call.pathname.endsWith('/figma-approval'))return Response.json({ok:true});
+    if(call.pathname!=='/__local/chat')return new Response('{}',{status:404});
+    if(streams.has(call.body.sessionId))return new Response('{}',{status:409});
+    return new Response(new ReadableStream({start(controller){streams.set(call.body.sessionId,controller);}}),{
+      headers:{'content-type':'text/event-stream'},
+    });
+  }});
+  const start=(sessionId='session-one')=>h.window.fetch('/__local/chat',{
+    method:'POST',body:JSON.stringify({sessionId,projectId:'1'}),
+  });
+  async function receiveApproval(reader,sessionId='session-one'){
+    const value={id:'approval-'+sessionId,sessionId,projectId:'1',targets:[{name:'Frame 1',changes:['修改填色']}]};
+    streams.get(sessionId).enqueue(new TextEncoder().encode(events([{type:'RUN_STARTED',threadId:sessionId},{type:'CUSTOM',name:'local-figma-approval',value}])));
+    await reader.read();
+    return h.elements.find(item=>item.attributes['aria-label']==='Figma 写入确认');
+  }
+  return {...h,start,receiveApproval,submissions:()=>h.calls.filter(call=>call.pathname.endsWith('/figma-approval'))};
+}
+
+for(const trigger of ['permission event','another window','approval click']){
+  test('pending Figma approval honors deny via '+trigger,async()=>{
+    const h=figmaApprovalHarness();
+    const reader=(await h.start()).body.getReader();
+    const card=await h.receiveApproval(reader);
+    const allow=h.button('允许这次修改');
+    assert.ok(allow);
+    h.stored.set('m0-figma-permission-mode','deny');
+    if(trigger==='permission event')h.dispatch('m0-figma-permission-mode-change');
+    if(trigger==='another window')h.dispatch('storage',{key:'m0-figma-permission-mode'});
+    if(trigger!=='approval click')assert.equal(card.removed,true);
+    allow.onclick();
+    allow.onclick();
+    await h.settle();
+    assert.equal(card.removed,true);
+    assert.deepEqual(h.submissions().map(call=>call.body.approved),[false]);
+    await reader.cancel();
+  });
+}
+
+test('an approval that arrives after deny is rejected without showing a card',async()=>{
+  const h=figmaApprovalHarness();
+  const reader=(await h.start()).body.getReader();
+  h.stored.set('m0-figma-permission-mode','deny');
+  assert.equal(await h.receiveApproval(reader),undefined);
+  assert.deepEqual(h.submissions().map(call=>call.body.approved),[false]);
+  await reader.cancel();
+});
+
+test('a same-project chat in another session rejects the previous approval',async()=>{
+  const h=figmaApprovalHarness();
+  const first=(await h.start()).body.getReader();
+  const card=await h.receiveApproval(first);
+  const oldAllow=h.button('允许这次修改');
+  const second=(await h.start('session-two')).body.getReader();
+  oldAllow.onclick();
+  assert.equal(card.removed,true);
+  assert.deepEqual(h.submissions().map(call=>[call.pathname,call.body.approved]),[
+    ['/__local/conversations/session-one/figma-approval',false],
+  ]);
+  await second.cancel();
+  await first.cancel();
+});
+
+test('a late approval in the previous project is rejected after navigation',async()=>{
+  const h=figmaApprovalHarness();
+  const reader=(await h.start()).body.getReader();
+  h.history.pushState({},'','/aicode-v2?id=2&sessionId=session-two');
+  assert.equal(await h.receiveApproval(reader),undefined);
+  assert.deepEqual(h.submissions().map(call=>[call.body.projectId,call.body.approved]),[['1',false]]);
+  await reader.cancel();
+});
+
+test('setting the URL to the current chat and repeating its request preserves its approval',async()=>{
+  const h=figmaApprovalHarness();
+  const reader=(await h.start()).body.getReader();
+  const card=await h.receiveApproval(reader);
+  h.history.pushState({},'','/aicode-v2?id=1&sessionId=session-one');
+  assert.equal((await h.start()).status,409);
+  assert.equal(card.removed,undefined);
+  h.button('允许这次修改').onclick();
+  await h.settle();
+  assert.deepEqual(h.submissions().map(call=>call.body.approved),[true]);
+  await reader.cancel();
 });
 
 test('refresh restores pending task and transcript with identifiers only in local storage',async() => {

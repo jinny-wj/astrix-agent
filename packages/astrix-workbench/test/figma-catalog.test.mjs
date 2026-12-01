@@ -92,6 +92,22 @@ test('saving a verified canonical URL persists per account and permission revoca
   assert.doesNotMatch(await fs.readFile(path.join(folder,files[0]),'utf8'),/Real Saved|fixture-token|fixture-secret|private@example/);
 });
 
+test('branch catalog entries verify the branch key and keep the original editor path on reopen',async t=>{
+  const f=await fixture(t),cookie=await f.login('A');
+  const url='https://www.figma.com/design/MainFileKey123/branch/BranchFileKey456/Review?node-id=1-2';
+  const saved=await f.request('/api/auth/figma/catalog/files',{cookie,body:{url:url+'&tracking=private'}});
+  assert.equal(saved.response.status,201);
+  assert.equal(saved.body.file.key,'BranchFileKey456');
+  assert.equal(saved.body.file.url,url);
+  f.recreate();
+  const restored=await f.request('/api/auth/figma/catalog',{cookie});
+  assert.equal(restored.body.files[0].url,url);
+  const opened=await f.request('/open?url='+encodeURIComponent(url),{cookie});
+  assert.equal(opened.body.file.url,url);
+  assert.ok(f.calls.some(call=>call.path==='/v1/files/BranchFileKey456/meta'));
+  assert.ok(f.calls.every(call=>!call.path.includes('MainFileKey123')));
+});
+
 test('403/404 additions are not saved; rate limits stop further requests and expose explicit partial status',async t=>{
   const f=await fixture(t),cookie=await f.login('A');
   for(const status of [403,404]){f.statuses.set('DeniedFile123',status);assert.equal((await f.request('/api/auth/figma/catalog/files',{cookie,body:{url:'https://www.figma.com/design/DeniedFile123'}})).response.status,status);}

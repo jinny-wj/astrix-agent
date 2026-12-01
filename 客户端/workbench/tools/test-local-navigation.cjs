@@ -4,7 +4,7 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const {EventEmitter}=require('node:events');
-const {navigateAndWait}=require('../desktop/local-navigation.cjs');
+const {navigateAndWait,createLocalNavigationQueue}=require('../desktop/local-navigation.cjs');
 const nextTurn=()=>new Promise(resolve=>setImmediate(resolve));
 const target='http://127.0.0.1:4317/__local/settings';
 function mockContents(){
@@ -44,4 +44,39 @@ test('timeout rejects a navigation without commit and cleans every listener',asy
   assert.deepEqual(contents.eventNames(),[]);
   // Late lifecycle events after timeout have no remaining transaction handler.
   contents.commit(target);contents.finish();assert.deepEqual(contents.eventNames(),[]);
+});
+
+test('only adjacent pending navigations share a promise and the latest A wins after A → B → A',async()=>{
+  const home='http://127.0.0.1:4317/home';
+  const commits=[];
+  let releaseFirst;
+  const firstLoad=new Promise(resolve=>{releaseFirst=resolve;});
+  const enqueue=createLocalNavigationQueue(async url=>{
+    if (!commits.length) await firstLoad;
+    commits.push(url);
+  });
+  const firstHome=enqueue(home);
+  assert.equal(enqueue(home),firstHome);
+  const settings=enqueue(target);
+  assert.equal(enqueue(target),settings);
+  const finalHome=enqueue(home);
+  assert.notEqual(finalHome,firstHome);
+  assert.equal(enqueue(home),finalHome);
+  releaseFirst();
+  await Promise.all([firstHome,settings,finalHome]);
+  assert.deepEqual(commits,[home,target,home]);
+});
+
+test('failed local navigation releases the queue so later requests and retries can run',async()=>{
+  const home='http://127.0.0.1:4317/home';
+  const attempts=[];
+  const enqueue=createLocalNavigationQueue(url=>{
+    attempts.push(url);
+    if (attempts.length===1) throw new Error('unable to load settings');
+  });
+  const failed=assert.rejects(enqueue(target),/unable to load settings/);
+  const next=enqueue(home);
+  await Promise.all([failed,next]);
+  await enqueue(target);
+  assert.deepEqual(attempts,[target,home,target]);
 });

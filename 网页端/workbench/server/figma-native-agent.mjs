@@ -6,6 +6,7 @@ import {editLayerTool,editSubtreeTool,figmaSubtreeContainers,readLayersTool,
 import {manageLayerTool,prepareFigmaLayerManagement} from './figma-native-structure.mjs';
 import {figmaDesignSystemReadCode,figmaDesignSystemReadTool,figmaDesignSystemTool,
   prepareFigmaDesignSystemOperation,verifyFigmaDesignSystemResult} from './figma-native-design-system.mjs';
+import {parseFigmaFilePath} from '../frontend-tools/figma-file-path.mjs';
 
 const fail=message=>Object.assign(new Error(message),{status:409});
 const numericId=/^\d+:\d+$/;
@@ -47,8 +48,9 @@ const changeTool=schema(
 function canvasTarget(binding){
   if(!binding?.fileKey||!binding.url)return null;
   const url=new URL(binding.url);
+  const file=parseFigmaFilePath(url.pathname);
   const id=selectionId(url.searchParams.get('node-id'));
-  if(!/^\/(?:design|file)\//.test(url.pathname)||!numericId.test(id))return null;
+  if(file?.fileKey!==binding.fileKey||!['design','file'].includes(file.kind)||!numericId.test(id))return null;
   return {...binding,id};
 }
 

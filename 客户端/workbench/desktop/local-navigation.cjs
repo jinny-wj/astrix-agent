@@ -58,4 +58,17 @@ function navigateAndWait(contents, url, { timeoutMs = 20000, trace = () => {} } 
   });
 }
 
-module.exports = { navigateAndWait };
+function createLocalNavigationQueue(navigate) {
+  let pending = null;
+  return url => {
+    if (pending?.url === url) return pending.operation;
+    const previous = pending?.operation ?? Promise.resolve();
+    const operation = previous.catch(() => {}).then(() => navigate(url));
+    pending = { url, operation };
+    const clear = () => { if (pending?.operation === operation) pending = null; };
+    operation.then(clear, clear);
+    return operation;
+  };
+}
+
+module.exports = { navigateAndWait, createLocalNavigationQueue };

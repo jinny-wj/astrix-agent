@@ -2,6 +2,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual, } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync, } from 'node:fs';
 import { dirname, resolve, join } from 'node:path';
+import {parseFigmaFilePath} from '../frontend-tools/figma-file-path.mjs';
 const legacyDataPath = (name) => join(process.env.DESIGN_STUDIO_DATA_DIR?.trim()
     ? resolve(process.env.DESIGN_STUDIO_DATA_DIR.trim())
     : join(process.cwd(), '.design-studio'), name);
@@ -1603,15 +1604,15 @@ export function createFigmaOAuthMiddleware(options) {
     function catalogURL(value) {
         let url;
         try { url = new URL(typeof value === 'string' ? value.trim() : ''); } catch {}
-        const match = url?.pathname.match(/^\/(design|file|board|slides|proto|draw|make)\/([A-Za-z0-9_-]{1,128})(?:\/|$)/);
-        if (!url || url.protocol !== 'https:' || !['www.figma.com','figma.com'].includes(url.hostname) || url.username || url.password || url.port || value.length > 4096 || !match)
+        const file=url&&parseFigmaFilePath(url.pathname);
+        if (!url || url.protocol !== 'https:' || !['www.figma.com','figma.com'].includes(url.hostname) || url.username || url.password || url.port || value.length > 4096 || !file)
             throw new ApiError({status:400,code:'INVALID_FIGMA_URL',message:'请输入官方 Figma 文件链接。'});
-        const canonical=new URL(`https://www.figma.com/${match[1]}/${match[2]}`);
+        const canonical=new URL(file.isBranch?url.pathname:`/${file.kind}/${file.fileKey}`,'https://www.figma.com');
         for(const key of ['node-id','page-id','mode','viewport','scaling','content-scaling','hide-ui']) {
             const value=url.searchParams.get(key);
             if(value!==null&&value.length<=300&&!/[\u0000-\u001f\u007f]/.test(value))canonical.searchParams.set(key,value);
         }
-        return {key:match[2],url:canonical.href};
+        return {key:file.fileKey,url:canonical.href};
     }
     function catalogSource(value) {
         let url;

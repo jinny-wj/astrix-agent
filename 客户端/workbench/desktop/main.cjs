@@ -9,7 +9,7 @@ const net = require('node:net');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { OriginalEditorManager, registerOriginalEditorSchemes } = require('./original-editor.cjs');
-const { navigateAndWait } = require('./local-navigation.cjs');
+const { navigateAndWait, createLocalNavigationQueue } = require('./local-navigation.cjs');
 const { FigmaHostManager, isTrustedLocalMainFrame, allowsFigmaThumbnailRequest } = require('./figma-host.cjs');
 const {isOAuthStartURL,createOAuthWindow}=require('./figma-oauth-window.cjs');
 
@@ -58,8 +58,6 @@ let quitPrepared = false;
 let preparingQuit = false;
 let navigationPrepared = false;
 let navigationTarget = null;
-let navigationTail = Promise.resolve();
-const pendingNavigations = new Map();
 const diagnostics = { url: baseURL.href, mode: 'local-reconstruction', errors: [], console: [] };
 function navigationTrace(step, extra={}) { diagnostics.navigation ||= [];if(diagnostics.navigation.length<80)diagnostics.navigation.push({step,time:Date.now(),...extra}); }
 
@@ -109,37 +107,34 @@ function getInfo() {
   };
 }
 
+const enqueueLocalPage = createLocalNavigationQueue(async url => {
+  if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Local application window is closed');
+  if (mainWindow.webContents.getURL() === url && !mainWindow.webContents.isLoadingMainFrame()) return;
+  navigationTrace('local-page-request', { url });
+  navigationTarget = url;
+  activeSurface = 'none';surfaceRequest++;figmaHost?.hide();
+  if (originalEditor) originalEditor.allowNavigate = true;
+  try {
+    await originalEditor?.flush();
+    navigationTrace('files-flushed', { url });
+    navigationPrepared = true;
+    if (originalEditor?.visible) originalEditor.hide();
+    await navigateAndWait(mainWindow.webContents, url, { trace: navigationTrace });
+    if (activeSurface==='none') mainWindow.webContents.focus();
+    navigationTrace('local-page-loaded', { url, actual: mainWindow.webContents.getURL() });
+  } catch (error) {
+    navigationTrace('local-page-failed', { url, error: error.message });
+    throw error;
+  } finally {
+    navigationPrepared = false;
+    navigationTarget = null;
+    if (originalEditor) originalEditor.allowNavigate = false;
+  }
+});
+
 function openLocalPage(url) {
   if (!isLocalURL(url)) throw new Error('Only local application pages may open');
-  if (pendingNavigations.has(url)) return pendingNavigations.get(url);
-  const operation = navigationTail.catch(() => {}).then(async () => {
-    if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Local application window is closed');
-    if (mainWindow.webContents.getURL() === url && !mainWindow.webContents.isLoadingMainFrame()) return;
-    navigationTrace('local-page-request', { url });
-    navigationTarget = url;
-    activeSurface = 'none';surfaceRequest++;figmaHost?.hide();
-    if (originalEditor) originalEditor.allowNavigate = true;
-    try {
-      await originalEditor?.flush();
-      navigationTrace('files-flushed', { url });
-      navigationPrepared = true;
-      if (originalEditor?.visible) originalEditor.hide();
-      await navigateAndWait(mainWindow.webContents, url, { trace: navigationTrace });
-      if (activeSurface==='none') mainWindow.webContents.focus();
-      navigationTrace('local-page-loaded', { url, actual: mainWindow.webContents.getURL() });
-    } catch (error) {
-      navigationTrace('local-page-failed', { url, error: error.message });
-      throw error;
-    } finally {
-      navigationPrepared = false;
-      navigationTarget = null;
-      if (originalEditor) originalEditor.allowNavigate = false;
-    }
-  });
-  pendingNavigations.set(url, operation);
-  navigationTail = operation;
-  operation.then(() => pendingNavigations.delete(url), () => pendingNavigations.delete(url));
-  return operation;
+  return enqueueLocalPage(url);
 }
 
 function openFigmaOAuthWindow(url){
