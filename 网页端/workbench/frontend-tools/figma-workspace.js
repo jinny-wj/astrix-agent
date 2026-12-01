@@ -204,6 +204,10 @@ function selectedExportTarget(){
 function sameExportTarget(target){
   return target&&JSON.stringify(target)===JSON.stringify(selectedExportTarget());
 }
+function sameAssetSelection(opened,current=selectedExportTarget()){
+  return Boolean(opened&&current&&opened.source===current.source&&opened.fileKey===current.fileKey&&
+    opened.sessionId===current.sessionId&&opened.nodeId===current.nodeId);
+}
 function renderExportControls(){
   const target=selectedExportTarget();
   if(selectionExport&&JSON.stringify(target)!==selectionExport.key)selectionExport.controller.abort();
@@ -213,7 +217,7 @@ function renderExportControls(){
   button.textContent=copying?'正在导出…':'复制 HTML';
   button.ariaBusy=String(copying);
   $('export-figma-assets').disabled=button.disabled;
-  const matchingAsset=sameExportTarget(assetDialogTarget);
+  const matchingAsset=sameAssetSelection(assetDialogTarget,target);
   if(assetDialogTarget&&!matchingAsset)assetStatus('选区已变化，请重新打开导出面板。',true);
   const canDownload=matchingAsset&&!selectionExport;
   $('export-figma-png').disabled=!canDownload;
@@ -499,14 +503,16 @@ async function openFigmaAssets(){
   if(!target||selectionExport)return;
   const node=state.online?context().nodes[0]:nativeProbe?.context?.nodes[0];
   if(!await showDialog('figma-assets-dialog'))return;
-  if(!sameExportTarget(target)){$('figma-assets-dialog').close();return;}
+  if(!sameAssetSelection(target)){$('figma-assets-dialog').close();return;}
   assetDialogTarget=target;
   $('figma-assets-selection').textContent=node?.name||target.nodeId;
   assetStatus('');
   renderExportControls();
 }
 function downloadFigmaAsset(format){
-  return runSelectionExport({target:assetDialogTarget,format,onStatus:assetStatus,accept:result=>{
+  const target=selectedExportTarget();
+  if(!sameAssetSelection(assetDialogTarget,target))return;
+  return runSelectionExport({target,format,onStatus:assetStatus,accept:result=>{
     const contentType=assetFormats[format];
     if(result.format!==format||result.contentType!==contentType||typeof result.content!=='string'||!result.content||result.content.length>24*1024*1024)
       throw Error('Figma 未返回有效的 '+format+' 文件。');

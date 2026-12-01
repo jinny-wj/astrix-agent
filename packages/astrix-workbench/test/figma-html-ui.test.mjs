@@ -166,3 +166,18 @@ test('does not download wrong-format responses or export a previous modal select
   assert.equal(f.downloads.length,0);
   assert.equal(svg.disabled,true);
 });
+
+test('export panel uses the latest revision when Figma reports the same selected layer again',async()=>{
+  const f=fixture();
+  f.actions.bridge(['3:2']);
+  await f.elements.get('export-figma-assets').onclick();
+  f.actions.bridge(['3:2'],2);
+  const button=f.elements.get('export-figma-png');
+  assert.equal(button.disabled,false);
+  const pending=button.onclick();
+  assert.equal(f.requests[0].body.selectionRevision,2);
+  assert.equal(f.requests[0].body.nodeId,'3:2');
+  f.requests[0].resolve(Response.json({fileKey,nodeId:'3:2',format:'PNG',contentType:'image/png',content:'AQID',name:'Frame'}));
+  await pending;
+  assert.equal(f.downloads.length,1);
+});
