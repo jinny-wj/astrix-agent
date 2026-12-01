@@ -3,11 +3,13 @@ const {getLayout}=require('../../../packages/astrix-workbench/layout.cjs');
 const layout=getLayout();
 // Real desktop host and recovered M0 shell. Plugin execution uses an explicitly
 // named Plugin API fixture, never an authenticated Figma account.
-const {app}=require('electron');
+const {app,session:electronSession}=require('electron');
+const {mkdtempSync,rmSync}=require('node:fs'),os=require('node:os');
 const fs=require('node:fs/promises'),path=require('node:path');
-const root=path.resolve(__dirname,'..'),port=4361,origin='http://127.0.0.1:'+port;
+const checkDraftHandoff=process.argv.includes('--draft-handoff');
+const root=path.resolve(__dirname,'..'),port=checkDraftHandoff?4362:4361,origin='http://127.0.0.1:'+port;
 const checkDesignPanelsOnly=process.argv.includes('--design-panels');
-const captureScreenshots=!process.argv.includes('--skip-screenshots');
+const captureScreenshots=!checkDraftHandoff&&!process.argv.includes('--skip-screenshots');
 const checkWebCaptureRegion=process.argv.includes('--web-capture-region');
 const checkWebCaptureBackground=process.argv.includes('--web-capture-background');
 const checkWebCaptureVectors=process.argv.includes('--web-capture-vectors');
@@ -17,13 +19,115 @@ const checkWebCaptureImages=checkWebCaptureBackground||checkWebCaptureGif||proce
 const checkPublicWebCapture=checkWebCaptureRegion||checkWebCaptureImages||checkWebCaptureVectors||checkWebCaptureWebp||process.argv.includes('--web-capture');
 process.env.M0_LOCAL_PROFILE='real-figma-integration';process.env.M0_LOCAL_PORT=String(port);
 process.env.M0_LOCAL_DATA_DIR=path.join(root,'.local-data/real-figma-integration');process.env.M0_LOCAL_WORKSPACE=path.join(process.env.M0_LOCAL_DATA_DIR,'workspace');delete process.env.M0_LOCAL_URL;
-const report={mode:'real-website-desktop-and-plugin-api-fixture',assertions:{},steps:[]};let win,finishing=false,pump,ui,plugin,fixtureGuestPull;
+const draftTestRoot=checkDraftHandoff?mkdtempSync(path.join(os.tmpdir(),'astrix-draft-handoff-')):null;
+if(draftTestRoot){
+  Object.assign(process.env,{ASTRIX_PROFILE:'draft-handoff',ASTRIX_PORT:String(port),ASTRIX_STATE_ROOT:draftTestRoot,
+    ASTRIX_PROFILE_ROOT:path.join(draftTestRoot,'profiles'),ASTRIX_DATA_DIR:path.join(draftTestRoot,'data'),
+    ASTRIX_WORKSPACE:path.join(draftTestRoot,'workspace'),ASTRIX_DIAGNOSTICS_DIR:path.join(draftTestRoot,'diagnostics')});
+  delete process.env.ASTRIX_URL;
+  delete process.env.ASTRIX_INSTANCE_ID;
+  process.once('exit',()=>rmSync(draftTestRoot,{recursive:true,force:true}));
+}
+const report={mode:checkDraftHandoff?'signed-in-draft-handoff-fixture':'real-website-desktop-and-plugin-api-fixture',
+  assertions:{},steps:[]};let win,finishing=false,pump,ui,plugin,fixtureGuestPull;
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn,label,ms=30000){const end=Date.now()+ms;while(Date.now()<end){const v=await fn();if(v)return v;await delay(150);}throw Error(label+' timed out');}
 const watchdog=setTimeout(()=>finish(false,Error('Real Figma integration exceeded 180 seconds')),180000);
 const request=async(route,body,method=body?'POST':'GET')=>{const response=await fetch(origin+route,{method,headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined});const value=await response.json();if(!response.ok)throw Error(JSON.stringify(value));return value;};
 const main=code=>win.webContents.executeJavaScript(code,true);
 const frame=code=>main(`document.querySelector('[data-m0-figma-workspace-frame]').contentWindow.eval(${JSON.stringify(code)})`);
+
+function installDraftFixture(){
+  const {PARTITION}=require('../desktop/figma-host.cjs');
+  const filesURL='https://www.figma.com/files/recent',shortcutURL='https://figma.new/';
+  const fileKey='AstrixDraftHandoffFixture001',draftURL=`https://www.figma.com/design/${fileKey}/Astrix-Test-Draft`;
+  const requests=[],navigations=[];
+  const fixtureCookie={name:'astrix_draft_fixture',value:'signed-in'};
+  let partition;
+  function observe(_event,contents){
+    contents.on('did-start-navigation',details=>{
+      if(details.isMainFrame&&!details.isSameDocument&&/^https:\/\/(?:figma\.new|(?:www\.)?figma\.com)\//.test(details.url)){
+        navigations.push({url:details.url,id:contents.id});
+      }
+    });
+  }
+  app.on('web-contents-created',observe);
+  const ready=app.whenReady().then(async()=>{
+    partition=electronSession.fromPartition(PARTITION);
+    const deny=()=>new Response(null,{status:403});
+    electronSession.defaultSession.protocol.handle('https',deny);
+    partition.protocol.handle('https',async incoming=>{
+      const {method,url}=incoming;
+      const route=url===filesURL?'files':url===shortcutURL?'shortcut':url===draftURL?'draft':null;
+      // The fixture intentionally denies everything else in this isolated partition.
+      // A bad route must never reach the network or create a real Figma draft.
+      if(!route||method!=='GET')return deny();
+      // Electron custom protocol requests do not consistently expose cookie
+      // headers. Keep the fixture's sign-in state in the isolated cookie jar.
+      const signedIn=route!=='shortcut'&&(await partition.cookies.get({url,name:fixtureCookie.name}))
+        .some(cookie=>cookie.value===fixtureCookie.value);
+      requests.push({route,method,signedIn});
+      const headers={'cache-control':'no-store'};
+      if(route==='shortcut')return new Response(null,{status:302,headers:{...headers,location:draftURL}});
+      if(!signedIn)return new Response(null,{status:401,headers});
+      const title=route==='draft'?'Astrix draft handoff fixture':'Figma signed-in fixture';
+      const html=`<!doctype html><meta charset="utf-8"><title>${title}</title>
+        <link rel="icon" href="data:,"><main data-draft-fixture="${route}">${title}</main>`;
+      return new Response(html,{headers:{...headers,'content-type':'text/html; charset=utf-8'}});
+    });
+    await partition.cookies.set({url:filesURL,...fixtureCookie,path:'/',
+      secure:true,httpOnly:true,sameSite:'lax'});
+  });
+  return {ready,shortcutURL,draftURL,fileKey,requests,navigations,usesPartition:contents=>contents.session===partition};
+}
+const draftFixture=checkDraftHandoff?installDraftFixture():null;
+if(draftFixture){
+  report.draftFixture={requests:draftFixture.requests,navigations:draftFixture.navigations};
+  draftFixture.ready.catch(error=>void finish(false,error));
+}
+
+async function checkDraftCreationHandoff(){
+  await draftFixture.ready;
+  const {shortcutURL,draftURL,fileKey,requests,navigations,usesPartition}=draftFixture;
+  await until(()=>main(`(()=>{
+    const button=document.querySelector('.catalog-create');
+    return document.getElementById('astrix-figma-web-status')?.dataset.state==='connected'&&
+      button?.offsetWidth>0&&!button.disabled&&button.textContent.trim()==='新建设计稿';
+  })()`),'Signed-in Figma fixture and the Home new draft button',15000);
+  const host=win.figmaHost;
+  report.assertions.homeHadNoFigmaEditor=Boolean(host&&!host.view);
+  if(!report.assertions.homeHadNoFigmaEditor)throw Error('Expected a fresh Workbench without an attached Figma editor');
+  await main(`document.querySelector('.catalog-create').click();true`);
+  const route=await until(()=>{
+    const url=new URL(win.webContents.getURL());
+    return url.pathname==='/aicode-v2'&&url.searchParams.get('autoOpenFigma')==='true'&&url;
+  },'Home creates and opens the Figma draft',18000).catch(async error=>{
+    const notice=await main(`document.querySelector('.catalog-create')?.parentElement.parentElement.nextElementSibling?.textContent||''`);
+    throw Error(error.message+(notice?' '+notice:''));
+  });
+  const projectId=route.searchParams.get('id');
+  report.projectId=projectId;
+  const binding=await request('/__local/figma/workspace?projectId='+encodeURIComponent(projectId||''));
+  report.assertions.draftBoundToActualDesignRoute=Boolean(projectId&&route.searchParams.get('mode')==='spark'&&
+    String(binding.projectId)===projectId&&binding.fileKey===fileKey&&binding.url===draftURL);
+  const remote=await until(async()=>{
+    const contents=host.view?.webContents;
+    if(!host.status().visible||host.status().projectId!==projectId||!contents||contents.isLoadingMainFrame()||
+      contents.getURL()!==draftURL)return null;
+    const rendered=await contents.executeJavaScript(`document.querySelector('[data-draft-fixture]')?.dataset.draftFixture==='draft'`);
+    return rendered?contents:null;
+  },'Astrix displays the committed fixture draft in Design',18000);
+  const started=navigations.filter(navigation=>navigation.url===shortcutURL);
+  report.draftFixture.adoptedContentsId=remote.id;
+  report.assertions.draftReusesStagedContents=started.length===1&&started[0].id===remote.id;
+  report.assertions.draftOnlyOneTopLevelLoad=requests.filter(request=>request.route==='shortcut').length===1&&
+    requests.filter(request=>request.route==='draft').length===1;
+  report.assertions.draftReusesSignedInPartition=usesPartition(remote)&&requests.some(request=>request.route==='files'&&request.signedIn)&&
+    requests.some(request=>request.route==='draft'&&request.signedIn)&&
+    navigations.every(navigation=>navigation.url===shortcutURL||navigation.url===draftURL);
+  if(!Object.values(report.assertions).every(Boolean))throw Error('A Figma draft handoff assertion failed');
+}
+
 const designPanels=()=>frame(`(()=>{
   const visible=element=>Boolean(element?.offsetWidth&&element.offsetHeight);
   const skills=document.getElementById('design-skills-panel');
@@ -889,7 +993,7 @@ async function finish(ok,error){
   clearInterval(pump);
   report.ok=ok;
   if(error)report.error={message:error.message,stack:error.stack};
-  const diagnostics=path.join(root,'diagnostics');
+  const diagnostics=path.join(draftTestRoot||root,'diagnostics');
   await fs.mkdir(diagnostics,{recursive:true});
   try{
     report.url=win?.webContents.getURL();
@@ -904,7 +1008,8 @@ async function finish(ok,error){
     }
   }catch{}
   await fs.writeFile(path.join(diagnostics,'real-figma-integration.json'),JSON.stringify(report,null,2));
-  console.log(JSON.stringify({ok,assertions:report.assertions,error:report.error?.message}));
+  console.log(JSON.stringify({ok,assertions:report.assertions,error:report.error?.message,
+    ...(checkDraftHandoff&&{draftFixture:report.draftFixture})}));
   app.once('will-quit',event=>{event.preventDefault();app.exit(ok?0:1);});
   app.quit();
   setTimeout(()=>app.exit(ok?0:1),2000).unref();
@@ -914,6 +1019,10 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   // A user can open Design only after the workbench is shown. Navigating the
   // still-hidden test window early can suspend its animation-frame scheduler.
   await until(()=>win.isVisible()&&main(`document.visibilityState==='visible'`),'Visible Astrix home');
+  if(checkDraftHandoff){
+    await checkDraftCreationHandoff();
+    return await finish(true);
+  }
   const project=await request('/api/project/v2/create',{projectName:'真实 Figma 接线验收',mode:'design'}),session=await request('/api/session/v2/create',{projectId:project.id});report.projectId=project.id;
   await win.loadURL(origin+'/aicode-v2?id='+project.id+'&mode=spark&autoOpenFigma=true&sessionId='+session.sessionId);
   // The same route used by New Design opens the Design panel itself. Do not

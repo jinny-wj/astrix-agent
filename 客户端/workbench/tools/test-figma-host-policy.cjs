@@ -60,6 +60,33 @@ function officialWindowFixture() {
     isVisible() {return Boolean(this.shown);}
     focus() {this.focused=true;}
   };
+  f.electron.BaseWindow=class extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options=options;
+      this.children=[];
+      this.contentView={
+        addChildView:view=>{this.children.push(view);this.lastView=view;},
+        removeChildView:view=>{this.children=this.children.filter(child=>child!==view);},
+      };
+      windows.push(this);
+    }
+    // Retain the test reference after detach. A real BaseWindow does not own
+    // the WebContents of a child view or destroy them at window close.
+    get webContents() {return this.lastView?.webContents;}
+    getContentSize() {return [this.options.width,this.options.height];}
+    getContentBounds() {return {x:0,y:0,width:this.options.width,height:this.options.height};}
+    isDestroyed() {return Boolean(this.destroyed);}
+    isVisible() {return Boolean(this.shown)&&!this.isDestroyed();}
+    show() {this.shown=true;}
+    hide() {this.shown=false;}
+    close() {this.destroy();}
+    destroy() {
+      if(this.isDestroyed())return;
+      this.destroyed=true;
+      this.emit('closed');
+    }
+  };
   return {...f,windows,account,probes};
 }
 
@@ -224,7 +251,7 @@ test('a verified Figma session completes login and starts the draft while the lo
   assert.equal(popup.webContents.getURL(),loginURL);
   assert.equal(popup.isDestroyed(),true);
   assert.equal(staging.webContents.getURL(),'https://figma.new/');
-  assert.equal(staging.options.webPreferences.session,f.session);
+  assert.equal(staging.lastView.options.webPreferences.session,f.session);
 
   const url='https://www.figma.com/design/DraftFixture123';
   commitOfficialNavigation(staging,url);
@@ -254,6 +281,48 @@ test('the account probe follows an official files redirect and verifies the fina
   assert.deepEqual(await f.manager.getStatus(),{state:'unknown'});
   assert.deepEqual(f.probes[1].followed,[files]);
 });
+test('a probe started before native login does not replace the confirmed account state',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  const login=f.manager.login();
+  const loginWindow=await windowAt(f,0);
+  const originalRequest=f.electron.net.request;
+  const request=new EventEmitter();
+  request.end=()=>{};
+  request.abort=()=>{};
+  f.electron.net.request=()=>request;
+  const pendingProbe=f.manager.getStatus();
+  f.electron.net.request=originalRequest;
+
+  commitOfficialNavigation(loginWindow,'https://www.figma.com/files/recent');
+  assert.deepEqual(await login,{state:'signed-in'});
+  request.emit('redirect',302,'GET','https://www.figma.com/login');
+  assert.deepEqual(await pendingProbe,{state:'signed-in'});
+
+  const pendingDraft=f.manager.createDraft();
+  const staging=await windowAt(f,1);
+  assert.equal(staging.webContents.getURL(),'https://figma.new/');
+  assert.equal(f.probes.length,1);
+  const url='https://www.figma.com/design/DraftFixture123';
+  commitOfficialNavigation(staging,url);
+  assert.deepEqual(await pendingDraft,{url,fileKey:'DraftFixture123'});
+});
+test('a temporary account probe failure keeps a recent verified session usable for new drafts',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.signedIn=true;
+  assert.deepEqual(await f.manager.getStatus(),{state:'signed-in'});
+  f.account.statusCode=503;
+  assert.deepEqual(await f.manager.getStatus(),{state:'unknown'});
+
+  const pendingDraft=f.manager.createDraft();
+  const staging=await windowAt(f,0);
+  assert.equal(staging.webContents.getURL(),'https://figma.new/');
+  assert.equal(f.probes.length,2);
+  const url='https://www.figma.com/design/DraftFixture123';
+  commitOfficialNavigation(staging,url);
+  assert.deepEqual(await pendingDraft,{url,fileKey:'DraftFixture123'});
+});
 test('figma.new launches once and resolves only a committed main-frame Figma design file',async t=>{
   const f=officialWindowFixture();
   t.after(()=>f.manager.dispose());
@@ -264,8 +333,9 @@ test('figma.new launches once and resolves only a committed main-frame Figma des
   const window=await windowAt(f,1);
   assert.equal(window.webContents.getURL(),'https://figma.new/');
   assert.equal(window.options.show,false);
-  assert.equal(window.options.webPreferences.session,f.session);
-  assert.equal(window.options.webPreferences.sandbox,true);
+  assert.equal(window.lastView.options.webPreferences.session,f.session);
+  assert.equal(window.lastView.options.webPreferences.sandbox,true);
+  assert.equal(window.lastView.options.webPreferences.nodeIntegration,false);
 
   assert.equal(f.manager.createDraft(),draft);
   assert.equal(f.windows.length,2);
@@ -286,7 +356,9 @@ test('figma.new launches once and resolves only a committed main-frame Figma des
   commitOfficialNavigation(window,file);
   const result=await observed;
   assert.deepEqual(result,{url:file,fileKey:'DraftFixture123'});
-  assert.equal(window.isDestroyed(),true);
+  assert.equal(window.isVisible(),false);
+  assert.equal(window.isDestroyed(),false);
+  assert.equal(window.webContents.isDestroyed(),false);
   assert.equal(f.windows.length,2);
   assert.equal(f.opened.length,0);
 });
@@ -315,6 +387,7 @@ test('a draft remains pending after leaving Home until the exact project canvas 
   const url='https://www.figma.com/design/DraftFixture123';
   commitOfficialNavigation(staging,url);
   assert.deepEqual(await original,{url,fileKey:'DraftFixture123'});
+  assert.equal(staging.isVisible(),false);
   assert.equal(f.manager.view,null);
   assert.deepEqual(await f.manager.createDraft(),await original);
   assert.equal(f.windows.length,1);
@@ -322,6 +395,7 @@ test('a draft remains pending after leaving Home until the exact project canvas 
   const branch=url+'/branch/BranchFixture123/Review';
   f.manager.show({bounds,url:branch,projectId:'1'});
   const view=f.manager.view;
+  assert.notEqual(view,staging.lastView);
   commitOfficialNavigation(view,branch);
   assert.equal(f.manager.getPendingDraft().fileKey,'DraftFixture123');
   f.manager.show({bounds,url,projectId:'1'});
@@ -333,7 +407,121 @@ test('a draft remains pending after leaving Home until the exact project canvas 
   assert.equal(f.manager.getPendingDraft().fileKey,'DraftFixture123');
   f.manager.show({bounds,url,projectId:'1'});
   assert.equal(view.getVisible(),true);
+  assert.equal(f.manager.view,view);
   assert.equal(f.manager.getPendingDraft(),null);
+});
+
+test('the exact draft resumes in the Design owner with its original native view and no second load',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.signedIn=true;
+  await f.manager.getStatus();
+  commitOfficialNavigation(f.window,'http://127.0.0.1:4317/home');
+  const draft=f.manager.createDraft();
+  const staging=await windowAt(f,0);
+  const view=staging.lastView,contents=view.webContents;
+  const url='https://www.figma.com/design/DraftFixture123/Untitled';
+  commitOfficialNavigation(staging,url);
+  assert.deepEqual(await draft,{url,fileKey:'DraftFixture123'});
+  assert.deepEqual(contents.loads,['https://figma.new/']);
+  assert.equal(f.manager.status().visible,false);
+
+  f.manager.show({bounds,url,projectId:'1'});
+  assert.equal(f.manager.view,null);
+  commitOfficialNavigation(f.window,'http://127.0.0.1:4317/aicode-v2?id=2');
+  f.manager.show({bounds,url,projectId:'1'});
+  assert.equal(f.manager.view,null);
+  assert.equal(staging.isDestroyed(),false);
+
+  commitOfficialNavigation(f.window,'http://127.0.0.1:4317/aicode-v2?id=1');
+  const status=f.manager.show({bounds,url,projectId:'1'});
+  assert.equal(status.visible,true);
+  assert.equal(status.fileKey,'DraftFixture123');
+  assert.equal(f.manager.view,view);
+  assert.equal(f.manager.view.webContents,contents);
+  assert.equal(f.manager.view.webContents.isDestroyed(),false);
+  assert.equal(staging.isDestroyed(),true);
+  assert.deepEqual(staging.children,[]);
+  assert.deepEqual(f.window.children,[view]);
+  assert.deepEqual(contents.loads,['https://figma.new/']);
+  assert.equal(f.manager.getPendingDraft(),null);
+});
+
+test('a committed draft still loading keeps its original renderer through first DOM readiness',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.signedIn=true;
+  await f.manager.getStatus();
+  commitOfficialNavigation(f.window,'http://127.0.0.1:4317/home');
+  const draft=f.manager.createDraft();
+  const staging=await windowAt(f,0);
+  const contents=staging.webContents,url='https://www.figma.com/design/DraftFixture123/Untitled';
+  contents.url=url;
+  contents.mainFrame.url=url;
+  contents.isLoadingMainFrame=()=>true;
+  contents.emit('did-navigate',event(),url,200,'OK');
+  const expected=await draft;
+
+  commitOfficialNavigation(f.window,'http://127.0.0.1:4317/aicode-v2?id=1');
+  const status=f.manager.show({bounds,url,projectId:'1'});
+  assert.equal(status.loading,true);
+  assert.equal(f.manager.view.webContents,contents);
+  assert.equal(staging.isDestroyed(),true);
+  assert.deepEqual(contents.loads,['https://figma.new/']);
+  assert.deepEqual(f.manager.getPendingDraft(),expected);
+  contents.emit('dom-ready');
+  assert.equal(f.manager.status().loading,false);
+  assert.equal(f.manager.status().visible,true);
+  assert.equal(f.manager.getPendingDraft(),null);
+});
+
+test('a crashed staged guest preserves its pending draft URL and opens only that file in a replacement view',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.signedIn=true;
+  await f.manager.getStatus();
+  commitOfficialNavigation(f.window,'http://127.0.0.1:4317/home');
+  const draft=f.manager.createDraft();
+  const staging=await windowAt(f,0);
+  const crashed=staging.webContents,url='https://www.figma.com/design/DraftFixture123/Untitled';
+  commitOfficialNavigation(staging,url);
+  const expected=await draft;
+  crashed.emit('render-process-gone',event(),{reason:'crashed'});
+  assert.deepEqual(f.manager.getPendingDraft(),expected);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(staging.isDestroyed(),true);
+  assert.equal(crashed.isDestroyed(),true);
+
+  commitOfficialNavigation(f.window,'http://127.0.0.1:4317/aicode-v2?id=1');
+  const status=f.manager.show({bounds,url,projectId:'1'});
+  const replacement=f.manager.view;
+  assert.equal(status.visible,false);
+  assert.notEqual(replacement.webContents,crashed);
+  assert.deepEqual(replacement.webContents.loads,[url]);
+  assert.equal(f.windows.length,1);
+  commitOfficialNavigation(replacement,url);
+  assert.equal(f.manager.status().visible,true);
+  assert.equal(f.manager.getPendingDraft(),null);
+});
+
+test('staging expires without dropping the confirmed URL or creating another draft',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.signedIn=true;
+  await f.manager.getStatus();
+  t.mock.timers.enable({apis:['setTimeout']});
+  const draft=f.manager.createDraft();
+  const staging=await windowAt(f,0);
+  const url='https://www.figma.com/design/DraftFixture123/Untitled';
+  commitOfficialNavigation(staging,url);
+  const expected=await draft;
+  t.mock.timers.tick(29_999);
+  assert.equal(staging.isDestroyed(),false);
+  t.mock.timers.tick(1);
+  assert.equal(staging.isDestroyed(),true);
+  assert.equal(staging.webContents.isDestroyed(),true);
+  assert.deepEqual(await f.manager.createDraft(),expected);
+  assert.equal(f.windows.length,1);
 });
 test('a recently verified session skips the draft preflight and a sign-in redirect invalidates it',async t=>{
   const f=officialWindowFixture();
@@ -443,9 +631,12 @@ test('a synchronous official window load failure releases navigation listeners',
   t.after(()=>f.manager.dispose());
   f.account.signedIn=true;
   await f.manager.getStatus();
-  const BrowserWindow=f.electron.BrowserWindow;
-  f.electron.BrowserWindow=class extends BrowserWindow {
-    loadURL(){throw new Error('fixture load failure');}
+  const WebContentsView=f.electron.WebContentsView;
+  f.electron.WebContentsView=class extends WebContentsView {
+    constructor(options){
+      super(options);
+      this.webContents.loadURL=()=>{throw new Error('fixture load failure');};
+    }
   };
   await assert.rejects(f.manager.createDraft(),/页面未能打开.*请先检查 Figma 草稿列表/);
   const [staging]=f.windows;

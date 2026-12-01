@@ -13,6 +13,7 @@ const FILES_URL = 'https://www.figma.com/files/recent';
 const NEW_DRAFT_URL = 'https://figma.new/';
 const DRAFT_SIGN_IN_MAX_AGE_MS = 120_000;
 const NAVIGATION_TIMEOUT_MS = 30_000;
+const DRAFT_VIEW_HANDOFF_MS = 30_000;
 const PASSIVE_PARAMETERS = new Set(['p', 't']);
 const DRAFT_PARAMETERS = new Set(['node-id', 'page-id', 'mode', 'viewport', 'scaling', 'content-scaling', 'hide-ui']);
 const FILE_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
@@ -50,8 +51,7 @@ function draftFromURL(value) {
   return { url: url.href, fileKey };
 }
 
-function waitForMainPage(popup, url, match, { timeoutMs, timeoutMessage, probe, failureHint = '请重新打开后重试' }) {
-  const contents = popup.webContents;
+function waitForMainPage(popup, contents, url, match, { timeoutMs, timeoutMessage, probe, failureHint = '请重新打开后重试' }) {
   return new Promise((resolve, reject) => {
     let settled = false, checking = false;
     function finish(error, result) {
@@ -108,7 +108,7 @@ function waitForMainPage(popup, url, match, { timeoutMs, timeoutMessage, probe, 
     contents.on('did-fail-load', loadFailed);
     contents.once('render-process-gone', rendererGone);
     contents.once('destroyed', closed);
-    try { void popup.loadURL(url).catch(loadRejected); }
+    try { void contents.loadURL(url).catch(loadRejected); }
     catch (error) { loadRejected(error); }
   });
 }
@@ -232,6 +232,7 @@ class FigmaHostManager {
     this.draftSignInUntil = 0;
     this.draftAuthRevision = 0;
     this.pendingDraft = null;
+    this.pendingDraftView = null;
     this.navigationTimeoutMs = navigationTimeoutMs;
     this.ownerNavigationURL = null;
     this.viewAttached = false;
@@ -313,15 +314,18 @@ class FigmaHostManager {
     this.initializeSession();
     if (!this.accountProbe) {
       const revision = this.draftAuthRevision;
-      this.accountProbe = probeFigmaAccount(this.electron.net, this.session)
+      const accountProbe = probeFigmaAccount(this.electron.net, this.session)
         .catch(() => ({ state: 'unknown' }))
         .then(status => {
-          if (revision === this.draftAuthRevision) {
-            this.draftSignInUntil = status.state === 'signed-in' ? Date.now() + DRAFT_SIGN_IN_MAX_AGE_MS : 0;
+          if (revision !== this.draftAuthRevision) {
+            return { state: this.draftSignInUntil > Date.now() ? 'signed-in' : 'unknown' };
           }
+          if (status.state === 'signed-in') this.draftSignInUntil = Date.now() + DRAFT_SIGN_IN_MAX_AGE_MS;
+          else if (status.state === 'signed-out') this.draftSignInUntil = 0;
           return status;
         })
-        .finally(() => { this.accountProbe = null; });
+        .finally(() => { if (this.accountProbe === accountProbe) this.accountProbe = null; });
+      this.accountProbe = accountProbe;
     }
     return this.accountProbe;
   }
@@ -357,9 +361,12 @@ class FigmaHostManager {
       try {
         // An identity provider can complete in a child window. Check the same
         // official Figma session even if the original window never navigates.
-        const result = await waitForMainPage(popup, FILES_URL, url => (
+        const result = await waitForMainPage(popup, popup.webContents, FILES_URL, url => (
           figmaAccountState(url) === 'signed-in' ? { state: 'signed-in' } : null
         ), { timeoutMs: 300000, timeoutMessage: '等待 Figma 登录超时，请重试', probe: () => this.getStatus() });
+        // A probe started before the login completed can still return the old session.
+        this.draftAuthRevision++;
+        this.accountProbe = null;
         this.draftSignInUntil = Date.now() + DRAFT_SIGN_IN_MAX_AGE_MS;
         this.resumeWorkspaceAfterLogin(projectId, targetURL, status.state === 'signed-out' ? navigationGeneration : undefined);
         return result;
@@ -385,6 +392,99 @@ class FigmaHostManager {
   getPendingDraft() {
     return this.draftFlight || this.pendingDraft;
   }
+  makeDraftWindow() {
+    if (this.disposed) throw new Error('Figma 网页宿主已关闭');
+    this.initializeSession();
+    const { BaseWindow, WebContentsView } = this.electron;
+    const popup = new BaseWindow({ parent: this.window, title: 'Figma 正在创建草稿', width: 760, height: 860, show: false });
+    let view;
+    try {
+      view = new WebContentsView({ webPreferences: { ...WEB_PREFERENCES, session: this.session } });
+      popup.contentView.addChildView(view);
+      view.setVisible(true);
+    } catch (error) {
+      popup.destroy();
+      if (view && !view.webContents.isDestroyed()) view.webContents.close({waitForBeforeUnload:false});
+      throw error;
+    }
+    const contents = view.webContents;
+    const stage = { popup, view, contents, ready: false, failed: false, expiry: null };
+    const failStage = () => {
+      stage.failed = true;
+      if (this.pendingDraftView === stage) setImmediate(() => {
+        if (this.pendingDraftView === stage) this.releasePendingDraftView();
+      });
+    };
+    const on = {
+      'will-navigate': (event, legacyURL) => {
+        if (!officialFigmaURL(event.url ?? legacyURL)) event.preventDefault();
+      },
+      'will-redirect': event => {
+        if (event.isMainFrame && !officialFigmaURL(event.url)) event.preventDefault();
+      },
+      'did-start-navigation': (details, _url, inPlace, mainFrame) => {
+        if ((details?.isMainFrame ?? mainFrame) && !(details?.isSameDocument ?? inPlace)) stage.ready = false;
+      },
+      'dom-ready': () => { stage.ready = Boolean(draftFromURL(contents.getURL())); },
+      'did-navigate': (_event, _url, status) => { if (status >= 400) failStage(); },
+      'did-fail-load': (_event, code, _description, _url, mainFrame) => {
+        if (mainFrame && code !== -3) failStage();
+      },
+      'render-process-gone': failStage,
+    };
+    const resize = () => {
+      const [width, height] = popup.getContentSize();
+      view.setBounds({x:0,y:0,width,height});
+    };
+    const closeContents = () => {
+      if (!contents.isDestroyed()) contents.close({waitForBeforeUnload:false});
+    };
+    for (const [event, handler] of Object.entries(on)) contents.on(event, handler);
+    popup.on('resize', resize);
+    popup.once('closed', closeContents);
+    resize();
+    contents.setWindowOpenHandler(({ url }) => {
+      if (draftFromURL(url)) void contents.loadURL(url).catch(() => {});
+      return { action: 'deny' };
+    });
+    stage.release = ({ keepView = false } = {}) => {
+      clearTimeout(stage.expiry);
+      for (const [event, handler] of Object.entries(on)) contents.removeListener(event, handler);
+      popup.removeListener('resize', resize);
+      popup.removeListener('closed', closeContents);
+      if (!popup.isDestroyed()) {
+        popup.contentView.removeChildView(view);
+        popup.destroy();
+      }
+      if (!keepView) closeContents();
+    };
+    return stage;
+  }
+  releasePendingDraftView() {
+    const stage = this.pendingDraftView;
+    this.pendingDraftView = null;
+    stage?.release();
+  }
+  adoptDraftView(url) {
+    const stage = this.pendingDraftView;
+    if (!stage || this.hasLivePage() || !sameLoadTarget(url, this.pendingDraft?.url)) return false;
+    const {contents} = stage;
+    const currentURL = contents.isDestroyed() ? null : contents.getURL();
+    if (stage.failed || stage.popup.isDestroyed() || !sameLoadTarget(url, currentURL)) return false;
+    this.pendingDraftView = null;
+    stage.release({keepView:true});
+    if (this.view) this.detachView();
+    this.view = stage.view;
+    this.bindView();
+    const generation = this.beginNavigation(url);
+    this.committedURL = this.url = currentURL;
+    this.committedProject = this.projectId;
+    this.committedNavigation = generation;
+    this.title = contents.getTitle?.() || 'Figma';
+    if (stage.ready || !contents.isLoadingMainFrame()) this.finishNavigation();
+    else this.applyBounds();
+    return true;
+  }
   createDraft() {
     if (this.draftFlight) return this.draftFlight;
     if (this.pendingDraft) return Promise.resolve(this.pendingDraft);
@@ -392,19 +492,9 @@ class FigmaHostManager {
       // The editor uses the same cookie partition as the recent account check.
       // Figma still authenticates the draft request and can require sign-in.
       if (this.loginFlight || Date.now() >= this.draftSignInUntil) await this.login();
-      const popup = this.makeFigmaWindow('Figma 正在创建草稿', { show: false });
+      const stage = this.makeDraftWindow();
+      const {popup,view} = stage;
       this.draftWindow = popup;
-      const contents = popup.webContents;
-      contents.on('will-navigate', (event, legacyURL) => {
-        if (!officialFigmaURL(event.url ?? legacyURL)) event.preventDefault();
-      });
-      contents.on('will-redirect', event => {
-        if (event.isMainFrame && !officialFigmaURL(event.url)) event.preventDefault();
-      });
-      contents.setWindowOpenHandler(({ url }) => {
-        if (draftFromURL(url)) void popup.loadURL(url).catch(() => {});
-        return { action: 'deny' };
-      });
       // Normally the official shortcut commits a file immediately. Show Figma's
       // own page if it needs input, for example to choose a Drafts location.
       const reveal = setTimeout(() => {
@@ -412,7 +502,7 @@ class FigmaHostManager {
         this.updateDraftWindowVisibility();
       }, 6000);
       try {
-        const draft = await waitForMainPage(popup, NEW_DRAFT_URL, url => {
+        const draft = await waitForMainPage(popup, view.webContents, NEW_DRAFT_URL, url => {
           if (figmaAccountState(url) === 'signed-out') {
             this.draftSignInUntil = 0;
             this.draftAuthRevision++;
@@ -425,12 +515,18 @@ class FigmaHostManager {
           failureHint: '请先检查 Figma 草稿列表',
         });
         this.pendingDraft = draft;
+        if (!this.hasLivePage() && !this.disposed && !popup.isDestroyed() && !stage.failed) {
+          popup.hide();
+          this.pendingDraftView = stage;
+          stage.expiry = setTimeout(() => this.releasePendingDraftView(), DRAFT_VIEW_HANDOFF_MS);
+          stage.expiry.unref?.();
+        }
         return draft;
       } finally {
         clearTimeout(reveal);
         this.draftRevealReady = false;
         this.draftWindow = null;
-        if (!popup.isDestroyed()) popup.destroy();
+        if (this.pendingDraftView !== stage) stage.release();
       }
     })().finally(() => { this.draftFlight = null; });
     return this.draftFlight;
@@ -471,6 +567,9 @@ class FigmaHostManager {
     this.initializeSession();
     const {WebContentsView}=this.electron;
     this.view=new WebContentsView({webPreferences:{...WEB_PREFERENCES,session:this.session}});
+    this.bindView();
+  }
+  bindView(){
     const view=this.view,contents=view.webContents;
     const current=()=>!this.disposed&&view===this.view;
     view.setBackgroundColor('#f5f5f5');
@@ -723,10 +822,12 @@ class FigmaHostManager {
     const nextBounds = normalizeBounds(bounds || this.bounds);
     this.projectId = nextProject;
     if (!(resumeCurrent && figmaAccountState(nextURL) === 'signed-out')) this.workspaceTarget = nextURL;
-    const reuseView=this.hasLivePage();
-    this.initialize();
     this.visible = true;
     this.bounds = nextBounds;
+    if(this.adoptDraftView(nextURL)){this.emit();return this.status();}
+    if(sameLoadTarget(nextURL,this.pendingDraft?.url))this.releasePendingDraftView();
+    const reuseView=this.hasLivePage();
+    this.initialize();
     const inFlight = reuseView && this.loading && (sameLoadTarget(nextURL,this.initialNavigationURL) || sameLoadTarget(nextURL,this.requestedURL));
     const loaded = reuseView && this.committedNavigation===this.navigationGeneration && sameLoadTarget(nextURL,this.url) && this.view.webContents.getURL();
     const sameFailedTarget=reuseView&&sameProject&&this.error&&
@@ -800,7 +901,7 @@ class FigmaHostManager {
     try{contents.close({waitForBeforeUnload:true});}catch(error){cleanup();reject(Object.assign(error,{code:'FIGMA_CLOSE_FAILED'}));}
     return promise;
   }
-  dispose(){if(this.disposed)return;this.disposed=true;this.visible=false;clearTimeout(this.navigationTimer);if(this.draftWindow&&!this.draftWindow.isDestroyed())this.draftWindow.destroy();for(const popup of this.authWindows){try{popup.destroy();}catch{}}this.authWindows.clear();if(this.download)this.session?.removeListener('will-download',this.download);
+  dispose(){if(this.disposed)return;this.disposed=true;this.visible=false;clearTimeout(this.navigationTimer);if(this.draftWindow&&!this.draftWindow.isDestroyed())this.draftWindow.destroy();this.releasePendingDraftView();for(const popup of this.authWindows){try{popup.destroy();}catch{}}this.authWindows.clear();if(this.download)this.session?.removeListener('will-download',this.download);
     const contents=this.view?.webContents;
     this.detachView();
     this.heatmap.dispose();
