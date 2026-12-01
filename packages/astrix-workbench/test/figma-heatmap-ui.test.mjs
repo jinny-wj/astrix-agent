@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {randomUUID} from 'node:crypto';
 import {runInNewContext} from 'node:vm';
 import {parseFigmaFilePath} from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
 
@@ -15,22 +16,36 @@ const source=readFileSync(new URL('../../../网页端/workbench/frontend-tools/f
   .replace(/^import \{parseFigmaFilePath\} from .*;\n/m,'');
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
-function fixture(){
-  const elements=new Map(),reads=[],commands=[];
+function fixture({canvas=false,embedded=false}={}){
+  const elements=new Map(),reads=[],commands=[],overlayRequests=[],statusListeners=new Set(),listeners=new Map();
+  let cleared=0;
   function createElement(tag){
     const attributes=new Map();
     return {tag,textContent:'',value:'',style:{},dataset:{},children:[],clientWidth:620,clientHeight:316,
       append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;},
-      setAttribute(name,value){attributes.set(name,value);},getAttribute(name){return attributes.get(name);},
-      showModal(){this.open=true;},close(){this.open=false;this.onclose?.();}};
+      setAttribute(name,value){attributes.set(name,value);},getAttribute(name){return attributes.get(name);},hasAttribute(name){return attributes.has(name);},
+      classList:{toggle(){}},showModal(){this.open=true;},close(){this.open=false;this.onclose?.();}};
   }
   function get(id){
     if(!elements.has(id))elements.set(id,createElement(id));
     return elements.get(id);
   }
-  const window={},location=new URL(`http://localhost:4317/figma-workspace.html?projectId=${projectId}`);
-  const scope={window,parent:window,location,URL,URLSearchParams,AbortController,AbortSignal,parseFigmaFilePath,
-    Option:class {},CustomEvent:class {},addEventListener(){},dispatchEvent(){},
+  const nativeHost={
+    async hide(){},
+    setHeatmap(value){return new Promise(resolve=>overlayRequests.push({value:JSON.parse(JSON.stringify(value)),reply:resolve}));},
+    async clearHeatmap(){cleared++;},
+    onHeatmapStatus(fn){statusListeners.add(fn);return ()=>statusListeners.delete(fn);},
+  };
+  const desktop=canvas?{m0LocalDesktop:{figmaHost:nativeHost}}:{};
+  const window=embedded?{}:{...desktop},location=new URL(`http://localhost:4317/figma-workspace.html?projectId=${projectId}`);
+  const parent=embedded?{...desktop,postMessage(message){
+    if(message.type==='host-request'&&message.payload.action==='suspend')queueMicrotask(()=>listeners.get('message')({
+      origin:location.origin,source:parent,data:{source:'m0-local-figma-parent',type:'host-action',payload:{requestId:message.payload.requestId}},
+    }));
+  }}:window;
+  const scope={window,parent,location,URL,URLSearchParams,AbortController,AbortSignal,parseFigmaFilePath,
+    crypto:{randomUUID},setTimeout:()=>0,clearTimeout(){},
+    Option:class {},CustomEvent:class {},addEventListener(type,fn){listeners.set(type,fn);},dispatchEvent(){},
     document:{getElementById:get,createElement,querySelectorAll:()=>[]},
     fetch(url,options){
       const route=new URL(url,location);
@@ -62,6 +77,13 @@ globalThis.select=(pageId,ids=[])=>{
   renderSelection();
 };
 globalThis.hide=value=>{document.hidden=value;renderHeatmapControls();};
+globalThis.hostSnapshot=(available=true)=>{
+  state.native=true;
+  state.host={available,projectId:'${projectId}',mode:'remote-figma-web',fileKey:'${fileKey}'};
+  renderHeatmapControls();
+};
+globalThis.loseService=()=>applyDesktopServiceStatus({state:'recovering'});
+globalThis.openSkills=()=>switchDesignPane('skills');
 globalThis.useReadOnlyNative=()=>{
   state.online=false;state.native=true;
   state.url='https://www.figma.com/design/${fileKey}?node-id=1-1';
@@ -71,7 +93,11 @@ globalThis.useReadOnlyNative=()=>{
   renderSelection();
 };`,scope);
   scope.select(pageId,[first.id]);
-  return {get,reads,commands,select:scope.select,openFile:scope.openFile,hide:scope.hide,native:scope.useReadOnlyNative,
+  if(canvas)scope.hostSnapshot();
+  return {get,reads,commands,overlayRequests,get cleared(){return cleared;},hostSnapshot:scope.hostSnapshot,
+    loseService:scope.loseService,openSkills:scope.openSkills,
+    canvasStatus:value=>{for(const fn of statusListeners)fn(value);},
+    select:scope.select,openFile:scope.openFile,hide:scope.hide,native:scope.useReadOnlyNative,
     open:()=>get('open-figma-heatmap').onclick(),refresh:()=>get('figma-heatmap-refresh').onclick(),
     stage:()=>get('figma-heatmap-viewport').children[0],list:()=>get('figma-heatmap-list').children};
 }
@@ -86,6 +112,7 @@ test('displays exact Figma geometry with uniform scale and filters by confirmed 
   f.reads[0].reply(payload({truncated:true}));
   await open;
   assert.equal(f.get('figma-heatmap-result').hidden,false);
+  assert.equal(f.get('figma-heatmap-show-on-canvas').hidden,true);
   assert.equal(f.stage().style.width,'600px');
   assert.equal(f.stage().style.height,'300px');
   const [anchor,titleMarker, ,lineMarker]=f.stage().children;
@@ -185,4 +212,115 @@ test('read-only verified Figma pages support heatmap reads, with no spots for un
   assert.equal(f.stage(),undefined);
   assert.equal(f.list().length,0);
   assert.match(f.get('figma-heatmap-feedback').textContent,/暂无带可核实坐标的已确认写入/);
+});
+
+test('confirmed Bridge heatmap resumes the canvas, uses scope-bound status and lets the banner filter and clear',async()=>{
+  const f=fixture({canvas:true,embedded:true}),opening=f.open();
+  await tick();
+  const show=f.get('figma-heatmap-show-on-canvas');
+  assert.equal(show.disabled,true);
+  f.reads[0].reply(payload());
+  await opening;
+  const filter=f.get('figma-heatmap-filter');
+  filter.value='create';filter.onchange();
+  assert.equal(show.disabled,false);
+  const applying=show.onclick();
+  assert.equal(f.get('figma-heatmap-dialog').open,false);
+  const bar=f.get('figma-canvas-heatmap'),status=f.get('figma-canvas-heatmap-status');
+  assert.equal(bar.hidden,false);
+  assert.equal(status.dataset.state,'pending');
+  const [request]=f.overlayRequests;
+  assert.deepEqual(request.value,{target:f.reads[0].body.target,scope:'page',filter:'create'});
+  const event={projectId,fileKey,pageId,sessionId,scope:'page',filter:'create',active:true,pending:false};
+  f.canvasStatus({...event,fileKey:'OtherFile456'});
+  assert.equal(status.dataset.state,'pending');
+  f.canvasStatus(event);
+  request.reply({active:false,pending:true});
+  await applying;
+  assert.equal(status.dataset.state,'active');
+  assert.match(status.textContent,/实验页面 · 当前页面/);
+
+  f.select(pageId,[mixed.id]);
+  assert.equal(bar.hidden,false);
+  const liveFilter=f.get('figma-canvas-heatmap-filter');
+  liveFilter.value='edit';
+  const editing=liveFilter.onchange();
+  const latest=f.overlayRequests[1];
+  assert.equal(latest.value.filter,'edit');
+  assert.deepEqual(latest.value.target.targetNodeIds,[mixed.id]);
+  assert.notEqual(latest.value.target.selectionRevision,request.value.target.selectionRevision);
+  f.canvasStatus(event);
+  assert.equal(status.dataset.state,'pending');
+  latest.reply({active:true,pending:false});
+  await editing;
+  assert.equal(status.dataset.state,'active');
+  await f.get('figma-canvas-heatmap-clear').onclick();
+  assert.equal(bar.hidden,true);
+  assert.equal(f.cleared,1);
+  assert.equal(f.commands.length,0);
+  assert.equal(f.reads.length,1);
+});
+
+test('selection overlays clear on selection changes and ignore late replies, then clear a page overlay when the service is lost',async()=>{
+  const f=fixture({canvas:true}),opening=f.open();
+  await tick();
+  const scope=f.get('figma-heatmap-scope');
+  scope.value='selection';
+  const reading=scope.onchange();
+  await tick();
+  f.reads[0].reply(payload());
+  f.reads[1].reply(payload({scope:'selection',nodes:[first]}));
+  await Promise.all([opening,reading]);
+  const show=f.get('figma-heatmap-show-on-canvas'),late=show.onclick();
+  assert.equal(f.overlayRequests[0].value.scope,'selection');
+  f.select(pageId,[mixed.id]);
+  assert.equal(f.get('figma-canvas-heatmap').hidden,true);
+  assert.equal(f.cleared,1);
+  f.overlayRequests[0].reply({active:true,pending:false});
+  await late;
+  assert.equal(f.get('figma-canvas-heatmap').hidden,true);
+
+  const next=f.open();
+  await tick();
+  f.reads[2].reply(payload());
+  await next;
+  const displaying=show.onclick();
+  f.overlayRequests[1].reply({active:true,pending:false});
+  await displaying;
+  assert.equal(f.get('figma-canvas-heatmap').hidden,false);
+  f.loseService();
+  assert.equal(f.get('figma-canvas-heatmap').hidden,true);
+  assert.equal(f.cleared,2);
+});
+
+test('an unavailable native canvas keeps the map and locator available without requesting an overlay',async()=>{
+  const f=fixture({canvas:true}),opening=f.open();
+  await tick();
+  f.reads[0].reply(payload());
+  await opening;
+  f.hostSnapshot(false);
+  assert.equal(f.get('figma-heatmap-result').hidden,false);
+  assert.equal(f.list().length,3);
+  const show=f.get('figma-heatmap-show-on-canvas');
+  assert.equal(show.disabled,true);
+  await show.onclick();
+  assert.equal(f.overlayRequests.length,0);
+  assert.equal(f.get('figma-heatmap-dialog').open,true);
+});
+
+test('switching to Skills or another Figma page clears the current canvas overlay',async()=>{
+  for(const leave of [f=>f.openSkills(),f=>f.select('1:2',[mixed.id])]){
+    const f=fixture({canvas:true}),opening=f.open();
+    await tick();
+    f.reads[0].reply(payload());
+    await opening;
+    const applying=f.get('figma-heatmap-show-on-canvas').onclick();
+    f.overlayRequests[0].reply({active:true,pending:false});
+    await applying;
+    assert.equal(f.get('figma-canvas-heatmap').hidden,false);
+    await leave(f);
+    assert.equal(f.get('figma-canvas-heatmap').hidden,true);
+    assert.equal(f.cleared,1);
+    assert.equal(f.reads.length,1);
+  }
 });

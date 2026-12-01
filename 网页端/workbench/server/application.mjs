@@ -17,7 +17,7 @@ import {createFigmaBridge} from './figma-bridge.mjs';
 import {createFigmaWorkspace} from './figma-workspace.mjs';
 import {createFigmaNativeAgent} from './figma-native-agent.mjs';
 import {createFigmaAuthorship} from './figma-authorship.mjs';
-import {createFigmaAuthorshipHeatmap} from './figma-authorship-heatmap.mjs';
+import {createFigmaAuthorshipHeatmap,createFigmaAuthorshipViewport} from './figma-authorship-heatmap.mjs';
 import {createFigmaNativeAuthorshipGeometry} from './figma-native-authorship-geometry.mjs';
 import {createFigmaMotion} from './figma-motion.mjs';
 import {createFigmaWebCapture} from './figma-web-capture.mjs';
@@ -64,6 +64,7 @@ const figmaMcp=surface==='desktop'?(options.figmaCodexMcp||createFigmaCodexMcp()
 if(figmaMcp)nativeFigmaAgent=createFigmaNativeAgent({workspaceService:figmaWorkspace,mcp:figmaMcp});
 const figmaHeatmap=createFigmaAuthorshipHeatmap({authorship:figmaAuthorship,workspaceService:figmaWorkspace,bridge:figmaBridge,
   nativeGeometry:figmaMcp&&createFigmaNativeAuthorshipGeometry({workspaceService:figmaWorkspace,nativeAgent:nativeFigmaAgent,mcp:figmaMcp})});
+const figmaViewport=createFigmaAuthorshipViewport({workspaceService:figmaWorkspace,bridge:figmaBridge,readHeatmap:figmaHeatmap});
 const figmaMotion=figmaMcp&&createFigmaMotion({workspaceService:figmaWorkspace,mcp:figmaMcp,dataDir});
 const figmaWebCapture=createFigmaWebCapture({workspaceService:figmaWorkspace,bridge:figmaBridge,nativeAgent:nativeFigmaAgent});
 let resolveFigmaCatalogFile=options.resolveFigmaCatalogFile;
@@ -191,18 +192,20 @@ async function handle(req,res) {
         return json(res,{error:'请指定当前 Astrix 项目和 Figma 文件'},400);
       return json(res,await figmaAuthorship.list(url.searchParams.get('projectId'),url.searchParams.get('fileKey'),figmaWorkspace.get));
     }
-    if(url.pathname==='/__local/figma/authorship/heatmap'){
+    if(['/__local/figma/authorship/heatmap','/__local/figma/authorship/viewport'].includes(url.pathname)){
+      const wantViewport=url.pathname.endsWith('/viewport');
       if(req.headers['sec-fetch-site']==='cross-site')return json(res,{error:'Cross-origin requests are disabled'},403);
+      if(wantViewport&&surface!=='desktop')return json(res,{error:'请在 Astrix 客户端显示画布热区'},403);
       if(req.method!=='POST')return json(res,{error:'Method not allowed'},405);
       if(!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type']||''))return json(res,{error:'热区需要 JSON 请求'},415);
       const projectId=url.searchParams.get('projectId');
       if(url.searchParams.size!==1||!projectId)return json(res,{error:'请先选择 Astrix 项目'},400);
       const controller=new AbortController(),onClose=()=>{if(!res.writableEnded)controller.abort();};
       const timeoutError=Object.assign(new Error('读取 Figma 热区超时，请稍后重试'),{status:504});
-      const timeout=setTimeout(()=>controller.abort(timeoutError),18_000);
+      const timeout=setTimeout(()=>controller.abort(timeoutError),wantViewport?(body?.includeGeometry?6_000:3_000):18_000);
       res.once('close',onClose);
       try{
-        const result=await figmaHeatmap(projectId,body,controller.signal);
+        const result=await (wantViewport?figmaViewport:figmaHeatmap)(projectId,body,controller.signal);
         if(!res.destroyed)return json(res,result);
       }catch(error){
         if(!res.destroyed)throw controller.signal.reason===timeoutError?timeoutError:error;

@@ -40,6 +40,14 @@ contextBridge.exposeInMainWorld('m0LocalDesktop', Object.freeze({
     getStatus: () => ipcRenderer.invoke('m0-local:figma-host','getStatus'),
     openExternal: url => ipcRenderer.invoke('m0-local:figma-host','openExternal',url),
     revealBridgePlugin: value => ipcRenderer.invoke('m0-local:figma-host','revealBridgePlugin',value),
+    setHeatmap: value => ipcRenderer.invoke('m0-local:figma-host','setHeatmap',value),
+    clearHeatmap: () => ipcRenderer.invoke('m0-local:figma-host','clearHeatmap'),
+    onHeatmapStatus: callback => {
+      if(typeof callback!=='function')return()=>{};
+      const listener=(_event,status)=>callback(status);
+      ipcRenderer.on('m0-local:figma-heatmap-status',listener);
+      return()=>ipcRenderer.removeListener('m0-local:figma-heatmap-status',listener);
+    },
     onStatus: callback => {
       if(typeof callback!=='function')return()=>{};
       const listener=(_event,status)=>callback(status);

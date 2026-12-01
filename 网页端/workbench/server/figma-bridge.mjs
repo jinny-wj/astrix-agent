@@ -13,16 +13,21 @@ const bytes=value=>Buffer.byteLength(JSON.stringify(value));
 const maxPullBytes=4*1024*1024;
 const maxQueuedImageBytes=8*1024*1024;
 const authorshipGeometryType='get-authorship-geometry';
+const authorshipViewportType='get-authorship-viewport';
 const maxAuthorshipNodes=120;
 const maxAuthorshipAnchors=80;
 const geometryLimit=1e9;
+const maxViewportZoom=1000;
+const viewportCommandTimeoutMs=2500;
+const viewportTrackingLeaseMs=3000;
+const viewportPollAfterMs=150;
 const binding=(value,field)=>{if(typeof value!=='string'||!/^[-A-Za-z0-9_:]{1,256}$/.test(value))throw fail(field+' 无效');return value;};
 const string=(value,field,max=500)=>{if(typeof value!=='string'||!value.trim()||value.length>max||value.includes('\0'))throw fail(field+' 无效');return value;};
 const number=(value,name,min,max)=>{if(typeof value!=='number'||!Number.isFinite(value)||value<min||value>max)throw fail(name+' 数值超出范围');return value;};
 const isObject=value=>value&&typeof value==='object'&&!Array.isArray(value);
 const sourceDir=path.join(layoutConfig.getLayout().webRoot,'figma-plugin-bridge');
 const writeTypes=new Set(['create-frame','create-text','create-layout','patch-nodes','set-prototype-link','append-annotation']);
-const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema','get-prototype-links','get-annotations',authorshipGeometryType]);
+const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema','get-prototype-links','get-annotations',authorshipGeometryType,authorshipViewportType]);
 const safeEqual=(left,right)=>typeof left==='string'&&left.length===right.length&&timingSafeEqual(Buffer.from(left),Buffer.from(right));
 
 export function isFigmaLayerId(value,maxLength=256){
@@ -98,6 +103,40 @@ function assertAuthorshipGeometryReceipt(command,result){
   const left=Math.min(...rows.map(row=>row.x)),top=Math.min(...rows.map(row=>row.y));
   const right=Math.max(...rows.map(row=>row.x+row.width)),bottom=Math.max(...rows.map(row=>row.y+row.height));
   if(!isObject(bounds)||bounds.x!==left||bounds.y!==top||bounds.width!==right-left||bounds.height!==bottom-top)throw invalid();
+}
+
+function viewportContextMatches(command,selection){
+  return selection?.supportsAuthorshipViewport===true&&selection.pageId===command.pageId;
+}
+
+function normalizeAuthorshipViewport(input,session,command){
+  if(session.selection.supportsAuthorshipViewport!==true)
+    throw fail('请在当前 Figma 稿件重新运行支持视口定位的 Astrix Bridge',409);
+  if(input.sessionId!==session.sessionId)throw fail('视口定位需要明确的 Figma 插件会话',409);
+  command.pageId=layerId(input.pageId,'页面');
+  if(!viewportContextMatches(command,session.selection))throw fail('Figma 当前页面已变化，请重新读取视口',409);
+}
+
+function assertAuthorshipViewportReceipt(record,result){
+  const {command,createdAt}=record;
+  const invalid=()=>fail('Figma 视口回执无效或与当前页面不符',409);
+  if(result.changedNodeIds.length)throw invalid();
+  if(!result.ok){
+    if(result.data!==undefined)throw invalid();
+    return;
+  }
+  const {data}=result,content=data?.content;
+  const validPoint=point=>isObject(point)&&Object.keys(point).length===2&&
+    [point.x,point.y].every(value=>Number.isFinite(value)&&Math.abs(value)<=geometryLimit);
+  const hasSampleTime=isObject(content)&&Object.hasOwn(content,'sampledAt');
+  if(data?.format!=='AUTHORSHIP_VIEWPORT'||data.mimeType!=='application/json'||data.encoding!=='json'||
+    !isObject(content)||Object.keys(content).length!==(hasSampleTime?6:5)||content.pageId!==command.pageId||
+    (hasSampleTime&&(!Number.isSafeInteger(content.sampledAt)||content.sampledAt<=0||
+      content.sampledAt<createdAt-1000||content.sampledAt>Date.now()+1000))||
+    !Number.isFinite(content.zoom)||content.zoom<=0||content.zoom>maxViewportZoom||
+    !validGeometryBox(content.bounds)||Object.keys(content.bounds).length!==4||
+    content.bounds.width<=0||content.bounds.height<=0||
+    !validPoint(content.windowSpace)||!validPoint(content.canvasSpace))throw invalid();
 }
 
 function assertPatchReceipt(command,result){
@@ -502,6 +541,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(type==='get-prototype-links'||type==='set-prototype-link')normalizePrototypeCommand(input,session.selection,command);
     if(type==='get-annotations'||type==='append-annotation')normalizeAnnotationCommand(input,session.selection,command);
     if(type===authorshipGeometryType)normalizeAuthorshipGeometry(input,session,command);
+    if(type===authorshipViewportType)normalizeAuthorshipViewport(input,session,command);
     if(type==='patch-nodes'){
       if(!Array.isArray(input.targets)||!input.targets.length||input.targets.length>100)throw fail('必须明确提供 1–100 个目标图层');
       command.lock=input.lock==='nodes'?'nodes':'selection';command.executionMode=input.executionMode==='best-effort'?'best-effort':'atomic';
@@ -543,9 +583,16 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const commandBytes=bytes(command);
     if(commandBytes+bytes({commands:[]})>maxPullBytes)throw fail('Figma 命令超过桥接传输限制',413);
     if(closed)throw fail('Figma 桥接已关闭',503);if(input.signal?.aborted)throw fail('Figma 任务已取消',499);
-    const record={id:command.id,projectId:project.projectId,projectKey:project.projectKey,pairingId:session.pairingId,command,commandBytes,layoutImages,status:'pending',createdAt:Date.now(),leasedUntil:0};
+    const createdAt=Date.now();
+    const record={id:command.id,projectId:project.projectId,projectKey:project.projectKey,pairingId:session.pairingId,command,commandBytes,layoutImages,status:'pending',createdAt,leasedUntil:0};
     if(layoutImages)queuedImageBytes+=layoutImages.imageBytes;
-    record.timer=setTimeout(()=>complete(record,'timeout'),commandTimeoutMs);record.timer.unref();commands.set(record.id,record);
+    const timeout=type===authorshipViewportType?Math.min(commandTimeoutMs,viewportCommandTimeoutMs):commandTimeoutMs;
+    record.timer=setTimeout(()=>complete(record,'timeout'),timeout);record.timer.unref();commands.set(record.id,record);
+    if(type===authorshipViewportType){
+      const previous=session.viewportTracking;
+      const repeat=previous&&createdAt-previous.requestedAt<=viewportTrackingLeaseMs;
+      session.viewportTracking={requestedAt:createdAt,until:repeat?createdAt+viewportTrackingLeaseMs:0};
+    }
     // Expired results contain no credentials and are bounded in memory.
     while(commands.size>500){const oldest=[...commands.values()].find(value=>value.status!=='pending');if(!oldest)break;commands.delete(oldest.id);}
     return record;
@@ -590,10 +637,12 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const selection=clone(snapshot);
     if(selection.supportsLayoutImages!==true)delete selection.supportsLayoutImages;
     if(selection.supportsAuthorshipGeometry!==true)delete selection.supportsAuthorshipGeometry;
+    if(selection.supportsAuthorshipViewport!==true)delete selection.supportsAuthorshipViewport;
     for(const {supports} of selection.nodes){
       if(isObject(supports)&&(supports.prototype!==true||supports.prototypeActions!==true))delete supports.prototypeActions;
     }
-    sessions.set(key,{pairingId:pairing.id,projectId:pairing.projectId,projectKey:pairing.projectKey,fileKey:pairing.fileKey,sessionId:pairing.sessionId,selection,seen:Date.now()});return {ok:true};
+    const viewportTracking=selection.supportsAuthorshipViewport&&previous?.selection.pageId===selection.pageId?previous?.viewportTracking:undefined;
+    sessions.set(key,{pairingId:pairing.id,projectId:pairing.projectId,projectKey:pairing.projectKey,fileKey:pairing.fileKey,sessionId:pairing.sessionId,selection,seen:Date.now(),viewportTracking});return {ok:true};
   }
   async function pull(body,token){
     const pairing=await authenticate(body,token),session=sessions.get(sessionKey(pairing.fileKey,pairing.sessionId));
@@ -610,7 +659,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       value.leasedUntil=now+leaseMs;
       batch.push(clone(value.command));
     }
-    return {commands:batch};
+    return {commands:batch,...(session.viewportTracking?.until>now&&{pollAfterMs:viewportPollAfterMs})};
   }
   async function ack(body,token){
     const pairing=await authenticate(body,token);if(!Array.isArray(body.results)||body.results.length>10||bytes(body)>4.5*1024*1024)throw fail('执行回执无效或过大');const accepted=[];
@@ -628,17 +677,20 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(result.ok&&['get-annotations','append-annotation'].includes(record.command.type))
         assertAnnotationReceipt(record.command,result);
       if(record.command.type===authorshipGeometryType)assertAuthorshipGeometryReceipt(record.command,result);
+      if(record.command.type===authorshipViewportType)assertAuthorshipViewportReceipt(record,result);
       if(record.command.type==='create-layout'&&result.ok)assertLayoutReceipt(record,result);
     }
     for(const result of body.results){
       const record=commands.get(result.id);
       const {command}=record;
       let receipt=record.layoutImages?imageLayoutReceipt(result,command):result;
-      if(command.type===authorshipGeometryType&&result.ok){
+      if((command.type===authorshipGeometryType||command.type===authorshipViewportType)&&result.ok){
         const current=sessions.get(sessionKey(command.fileKey,command.sessionId));
-        if(current?.pairingId!==record.pairingId||!authorshipContextMatches(command,current.selection)){
+        const viewport=command.type===authorshipViewportType;
+        const matches=viewport?viewportContextMatches:authorshipContextMatches;
+        if(current?.pairingId!==record.pairingId||!matches(command,current.selection)){
           receipt={id:result.id,ok:false,fileKey:command.fileKey,sessionId:command.sessionId,changedNodeIds:[],
-            message:'Figma 页面或选区已变化，请重新读取 AI 热区'};
+            message:viewport?'Figma 当前页面已变化，请重新读取视口':'Figma 页面或选区已变化，请重新读取 AI 热区'};
         }
       }
       complete(record,'completed',receipt);
@@ -678,6 +730,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(route==='selection'&&req.method==='GET'&&owner){const context=await getContext(input);return send({...context,selection:context.selection});}
       if(route==='commands'&&req.method==='POST'&&owner){
         if(input.type===authorshipGeometryType)throw fail('AI 热区只读取本机服务已确认的图层记录',403);
+        if(input.type===authorshipViewportType)throw fail('Figma 视口定位仅可通过本机工作区启动',403);
         const record=await enqueue(input);return send({id:record.id,commandId:record.id,status:'pending',pending:true},202);
       }
       if(route.startsWith('results/')&&req.method==='GET'&&owner)return send(await result(input,route.slice(8)));

@@ -14,7 +14,7 @@ const checkWebCaptureImages=checkWebCaptureBackground||process.argv.includes('--
 const checkPublicWebCapture=checkWebCaptureRegion||checkWebCaptureImages||process.argv.includes('--web-capture');
 process.env.M0_LOCAL_PROFILE='real-figma-integration';process.env.M0_LOCAL_PORT=String(port);
 process.env.M0_LOCAL_DATA_DIR=path.join(root,'.local-data/real-figma-integration');process.env.M0_LOCAL_WORKSPACE=path.join(process.env.M0_LOCAL_DATA_DIR,'workspace');delete process.env.M0_LOCAL_URL;
-const report={mode:'real-website-desktop-and-plugin-api-fixture',assertions:{},steps:[]};let win,finishing=false,pump,ui,plugin;
+const report={mode:'real-website-desktop-and-plugin-api-fixture',assertions:{},steps:[]};let win,finishing=false,pump,ui,plugin,fixtureGuestPull;
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn,label,ms=30000){const end=Date.now()+ms;while(Date.now()<end){const v=await fn();if(v)return v;await delay(150);}throw Error(label+' timed out');}
 const watchdog=setTimeout(()=>finish(false,Error('Real Figma integration exceeded 180 seconds')),180000);
@@ -394,6 +394,96 @@ async function checkAuthorshipHeatmap(generated,title,authorshipQuery){
     await frame("!document.getElementById('figma-heatmap-dialog').open");
   console.log('Step: AI heatmap drew and located the layer from the confirmed chat write');
 }
+async function useFixtureGuestPull(contents){
+  // Only the synthetic guest is made a transport. The real Figma account
+  // and app page have no script injected into them by the feature or test.
+  const isolatedFrame=`<script>addEventListener('message',async e=>{
+    const port=e.ports[0],{url,authorization}=e.data;
+    try{
+      const r=await fetch(url,{headers:{authorization}});
+      port.postMessage({status:r.status,value:await r.json()});
+    }catch(error){port.postMessage({error:error.message});}
+  })<\/script>`;
+  await contents.executeJavaScript(`new Promise(resolve=>{
+    const frame=document.createElement('iframe');
+    frame.id='fixture-plugin-transport';
+    frame.setAttribute('sandbox','allow-scripts');
+    frame.onload=resolve;
+    frame.srcdoc=${JSON.stringify(isolatedFrame)};
+    document.body.append(frame);
+  })`);
+  return async (url,options)=>{
+    const input={url:String(url),authorization:options.headers.authorization};
+    const result=await contents.executeJavaScript(`new Promise((resolve,reject)=>{
+      const channel=new MessageChannel();
+      const timer=setTimeout(()=>reject(Error('Fixture plugin transport timed out')),2500);
+      channel.port1.onmessage=event=>{clearTimeout(timer);channel.port1.close();resolve(event.data);};
+      document.getElementById('fixture-plugin-transport').contentWindow.postMessage(${JSON.stringify(input)},'*',[channel.port2]);
+    })`);
+    if(result.error)throw Error(result.error);
+    return Response.json(result.value,{status:result.status});
+  };
+}
+async function checkNativeAuthorshipHeatmap(generated){
+  const host=win.figmaHost,contents=host.view.webContents;
+  await until(()=>host.heatmapHost()?.visible,'The paired fixture is visible before opening the native heatmap');
+  const show=()=>frame("document.getElementById('figma-heatmap-show-on-canvas').click()");
+  await until(()=>frame(`(()=>{
+    const dialog=document.getElementById('figma-heatmap-dialog');
+    if(!dialog.open){document.getElementById('open-figma-heatmap').click();return false;}
+    const show=document.getElementById('figma-heatmap-show-on-canvas');
+    return !document.getElementById('figma-heatmap-result').hidden&&!show.disabled&&!show.hidden;
+  })()`),'The confirmed fixture layers can be requested on the embedded canvas',10000).catch(async error=>{
+    throw Error(error.message+' '+await frame("document.getElementById('figma-heatmap-feedback').textContent"));
+  });
+  await show();
+  await until(()=>host.heatmap.request?.status?.pending===true,'An external fixture session is awaiting embedded ownership',5000)
+    .catch(async error=>{
+      const feedback=await frame("document.getElementById('figma-canvas-heatmap-status').textContent");
+      throw Error(error.message+' '+feedback+' '+JSON.stringify({host:host.heatmapHost(),overlay:host.heatmap.overlay.status()}));
+    });
+  report.assertions.nativeHeatmapRejectsUnobservedSession=host.heatmap.pulls.size===0&&host.heatmap.overlay.status().visible===false;
+  await until(()=>host.heatmapHost()?.visible,'The fixture canvas resumes after opening the native heatmap');
+  fixtureGuestPull=await useFixtureGuestPull(contents);
+  try{
+    await until(()=>host.heatmap.overlay.status().visible,'The exact embedded plugin pull enables the transparent heatmap',12000)
+      .catch(error=>{throw Error(error.message+' '+JSON.stringify(host.heatmap.request?.status)+' '+(ui.log||''));});
+    const banner=()=>frame("document.getElementById('figma-canvas-heatmap-status').dataset.state");
+    await until(async()=>(await banner())==='active','An active native heatmap is shown in the workbench');
+    const alphaAt=(x,y)=>{
+      const overlay=win.getChildWindows().find(child=>child.webContents.getTitle()==='Astrix Heatmap');
+      return overlay?.webContents.executeJavaScriptInIsolatedWorld(1126,[{code:`(()=>{
+        const canvas=document.querySelector('canvas'),box=canvas.getBoundingClientRect();
+        return canvas.getContext('2d').getImageData(
+          Math.floor(${x}*canvas.width/box.width),Math.floor(${y}*canvas.height/box.height),1,1).data[3];
+      })()`}],false)??0;
+    };
+    const created=host.heatmap.request.viewport;
+    const beforeWrites=plugin.undos;
+    const sampleX=(generated.x-30)*2+8,sampleY=(generated.y-40)*2+8;
+    const beforeAlpha=await alphaAt(sampleX,sampleY);
+    plugin.figma.viewport.zoom=2;
+    plugin.figma.viewport.bounds={x:30,y:40,width:440,height:310};
+    plugin.figma.ui.getPosition=()=>({windowSpace:{x:20,y:30},canvasSpace:{x:30,y:40}});
+    await until(()=>host.heatmap.request?.viewport?.zoom===2&&host.heatmap.overlay.status().visible,
+      'The native overlay receives same-page zoom and pan updates');
+    await until(async()=>(await alphaAt(sampleX,sampleY))>0,'The overlay paints at the projected native canvas coordinate');
+    report.assertions.nativeHeatmapPaintsProjectedPosition=beforeAlpha===0;
+    report.assertions.nativeHeatmapFollowsViewport=created.zoom!==2&&host.heatmap.request.viewport.bounds.x===30&&plugin.undos===beforeWrites;
+    await frame(`(()=>{
+      const filter=document.getElementById('figma-canvas-heatmap-filter');
+      filter.value='edit';filter.dispatchEvent(new Event('change',{bubbles:true}));
+    })()`);
+    await until(()=>host.heatmap.request?.filter==='edit'&&host.heatmap.overlay.status().visible===false,
+      'Switching to edits hides layers recorded only as AI creation');
+    await frame("document.getElementById('figma-canvas-heatmap-clear').click()");
+    await until(()=>!host.heatmap.request&&host.heatmap.overlay.status().visible===false,'Clearing the heatmap releases native overlay tracking');
+    report.assertions.nativeHeatmapClearsWithoutDocumentWrite=plugin.undos===beforeWrites;
+    console.log('Step: native click-through overlay tracked the paired guest and released its read loop');
+  }finally{
+    fixtureGuestPull=null;
+  }
+}
 async function checkChatWrite(sessionId) {
   const {createServer} = require('node:http');
   const frameName = plugin.frame.name;
@@ -532,6 +622,7 @@ async function checkChatWrite(sessionId) {
     report.assertions.authorshipPanelShowsSelectedLayer=await frame("document.getElementById('figma-authorship-scope').value==='selection'&&document.querySelectorAll('#figma-authorship-list li').length===1");
     await frame("document.getElementById('figma-authorship-dialog').close()");
     await checkAuthorshipHeatmap(generated,generatedTitle,authorshipQuery);
+    await checkNativeAuthorshipHeatmap(generated);
     await until(async()=>{
       const history=await request('/api/session/history_message?sessionId='+encodeURIComponent(sessionId));
       return history.some(message=>message.messageRole==='assistant'&&message.messageEvents?.some(event=>
@@ -626,7 +717,15 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   const metadata=await request('/__local/figma/metadata?projectId='+project.id);
   const access=JSON.parse(await fs.readFile(metadata.manifestPath,'utf8')).networkAccess;
   report.assertions.materializedPlugin=access.allowedDomains?.length===1&&access.allowedDomains[0]==='none'&&access.devAllowedDomains?.includes('http://localhost:'+port);
-  const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly,annotations:checkDesignPanelsOnly,images:checkWebCaptureImages,geometry:checkDesignPanelsOnly});ui=await harness.createPluginUiHarness({plugin,baseUrl:origin});await ui.pair(code);let busy=false;pump=setInterval(async()=>{if(busy)return;busy=true;try{await ui.tick()}catch(error){report.pumpError=error.message}finally{busy=false}},80);
+  const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));
+  plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly,annotations:checkDesignPanelsOnly,
+    images:checkWebCaptureImages,geometry:checkDesignPanelsOnly,viewport:checkDesignPanelsOnly});
+  const fixtureFetch=(url,options)=>fixtureGuestPull&&new URL(url).pathname.endsWith('/bridge/pull')
+    ?fixtureGuestPull(url,options):fetch(url,options);
+  ui=await harness.createPluginUiHarness({plugin,baseUrl:origin,fetchImpl:fixtureFetch});
+  await ui.pair(code);
+  let busy=false;
+  pump=setInterval(async()=>{if(busy)return;busy=true;try{await ui.tick()}catch(error){report.pumpError=error.message}finally{busy=false}},80);
   await frame(`document.getElementById('pair-dialog').close()`);
   await until(()=>host.visible,'Login page resumes after pairing dialog');report.assertions.loginResumesAfterModal=true;
   // The official sign-in page above is real. This disposable draft is paired

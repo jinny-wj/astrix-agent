@@ -223,6 +223,22 @@
 .heatmap-legend li { display: flex; align-items: center; gap: 4px; color: #55647a; }
 .heatmap-legend li::before { content: ''; width: 10px; height: 10px; background: var(--heatmap-fill); border: 1px solid var(--heatmap-stroke); border-radius: 2px; }
 .heatmap-legend [data-action='anchor']::before { background: transparent; border: 1px dashed #65748a; }
+.canvas-heatmap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid #d8e6f7;
+  background: #f1f6fc;
+  color: #3e526d;
+}
+.canvas-heatmap[hidden] { display: none; }
+.canvas-heatmap > div { display: flex; flex: 1 1 auto; flex-wrap: wrap; align-items: baseline; column-gap: 8px; min-width: 0; }
+.canvas-heatmap strong { color: #214e80; white-space: nowrap; }
+#figma-canvas-heatmap-status { overflow-wrap: anywhere; }
+#figma-canvas-heatmap-status[data-state='failed'] { color: #9d342d; }
+.canvas-heatmap select, .canvas-heatmap button { padding: 3px 7px; }
 
 #figma-web-capture-dialog { width: 780px; }
 #figma-web-capture-description, #figma-web-capture-feedback { color: #55647a; }

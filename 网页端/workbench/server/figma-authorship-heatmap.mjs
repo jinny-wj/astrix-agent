@@ -81,3 +81,38 @@ export function createFigmaAuthorshipHeatmap({authorship,workspaceService,bridge
       bounds:boundsOf([...anchors,...nodes]),anchors,nodes,truncated:geometry.truncated||confirmed.length>maxNodes};
   };
 }
+
+export function createFigmaAuthorshipViewport({workspaceService,bridge,readHeatmap}){
+  return async function read(projectId,body,signal){
+    const {target,scope,includeGeometry}=body||{};
+    if(!projectId||!target||String(target.projectId)!==projectId||target.source!=='bridge'||
+      typeof target.sessionId!=='string'||!pagePattern.test(target.pageId||'')||
+      !['page','selection'].includes(scope)||typeof includeGeometry!=='boolean'){
+      throw fail('请指定当前 Figma 插件会话、页面和热区范围',400);
+    }
+    const context=async()=>{
+      signal?.throwIfAborted();
+      const binding=await workspaceService.get(projectId);
+      if(String(binding.projectId)!==projectId||!binding.fileKey||binding.fileKey!==target.fileKey)throw changed();
+      const live=await bridge.getContext({projectId,fileKey:target.fileKey,sessionId:target.sessionId});
+      if(live.fileKey!==target.fileKey||live.sessionId!==target.sessionId||live.pageId!==target.pageId)throw changed();
+      const ids=live.nodes.map(node=>node.id);
+      if(scope==='selection'&&(target.selectionRevision!==live.selectionRevision||!ids.length||
+        live.selection?.selectionTruncated||!Array.isArray(target.targetNodeIds)||target.targetNodeIds.length!==ids.length||
+        new Set(target.targetNodeIds).size!==ids.length||ids.some(id=>!target.targetNodeIds.includes(id))))throw changed();
+      return {...live,source:'bridge',targetKind:ids.length?'selection':'page',targetNodeIds:ids};
+    };
+    const captured=await context();
+    if(captured.selection?.supportsAuthorshipViewport!==true)throw fail('请在内嵌 Figma 画布中运行新版 Astrix 写入插件');
+    const heatmap=includeGeometry?await readHeatmap(projectId,{target:captured,scope},signal):undefined;
+    const {fileKey,sessionId,pageId}=captured;
+    const reply=await bridge.execute({projectId,fileKey,sessionId,pageId,type:'get-authorship-viewport',signal});
+    const result=reply?.result;
+    if(!reply?.ok)throw fail(typeof reply?.error==='string'?reply.error:'无法读取当前 Figma 视口');
+    if(result?.fileKey!==fileKey||result.sessionId!==sessionId||result.data?.format!=='AUTHORSHIP_VIEWPORT'||
+      result.data.content?.pageId!==pageId)throw invalidGeometry();
+    await context();
+    signal?.throwIfAborted();
+    return {projectId,fileKey,sessionId,pageId,viewport:result.data.content,...(heatmap&&{heatmap})};
+  };
+}

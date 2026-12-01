@@ -213,6 +213,7 @@ function selectionSnapshot({documentChanged = false} = {}) {
     supportsLayoutClipping: true,
     supportsLayoutImages: layoutImagesAvailable(),
     supportsAuthorshipGeometry: typeof figma.getNodeByIdAsync === 'function',
+    supportsAuthorshipViewport: typeof figma.ui.getPosition === 'function',
   }
   // Figma can emit a native selection event after a command has already
   // published its new selection. Only actual context changes and writes
@@ -1782,6 +1783,30 @@ async function readAuthorshipGeometry(command) {
   }})
 }
 
+function readAuthorshipViewport(command) {
+  if (figma.currentPage.id !== command.pageId) throw new Error('Figma 当前页面已变化，请重新读取视口')
+  if (typeof figma.ui.getPosition !== 'function') throw new Error('当前 Figma 插件未提供视口定位')
+  const position = figma.ui.getPosition()
+  const zoom = figma.viewport.zoom
+  const box = figma.viewport.bounds
+  const point = value => value && [value.x, value.y].every(number => Number.isFinite(number) && Math.abs(number) <= 1e9)
+  if (!Number.isFinite(zoom) || zoom <= 0 || zoom > 1000 || !point(box) ||
+    !Number.isFinite(box.width) || !Number.isFinite(box.height) || box.width <= 0 || box.height <= 0 ||
+    box.x + box.width > 1e9 || box.y + box.height > 1e9 || !point(position?.windowSpace) || !point(position?.canvasSpace)) {
+    throw new Error('Figma 当前没有可用的视口坐标')
+  }
+  assertBridgeBinding(command)
+  if (figma.currentPage.id !== command.pageId) throw new Error('Figma 当前页面已变化，请重新读取视口')
+  return resultFor(command, {ok: true, data: {format: 'AUTHORSHIP_VIEWPORT', mimeType: 'application/json', encoding: 'json', content: {
+    pageId: command.pageId,
+    zoom,
+    bounds: {x: box.x, y: box.y, width: box.width, height: box.height},
+    windowSpace: {x: position.windowSpace.x, y: position.windowSpace.y},
+    canvasSpace: {x: position.canvasSpace.x, y: position.canvasSpace.y},
+    sampledAt: Date.now(),
+  }}})
+}
+
 function utf8Length(text) {
   let length=0
   for(let index=0;index<text.length;index++){const code=text.charCodeAt(index);if(code<0x80)length++;else if(code<0x800)length+=2;else if(code>=0xd800&&code<=0xdbff&&index+1<text.length){length+=4;index++}else length+=3}
@@ -1865,6 +1890,7 @@ async function applyCommand(command) {
   if(command.type==='get-annotations')return readAnnotations(command)
   if(command.type==='append-annotation')return appendAnnotation(command)
   if(command.type==='get-authorship-geometry')return readAuthorshipGeometry(command)
+  if(command.type==='get-authorship-viewport')return readAuthorshipViewport(command)
   if(!['create-frame','create-text'].includes(command.type))throw new Error('不支持的桥接命令')
   assertWriteRevision(command)
   const parent=command.parentId?await figma.getNodeByIdAsync(command.parentId):figma.currentPage

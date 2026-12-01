@@ -830,7 +830,7 @@ test('preload exposes narrow account, draft and host operations with a removable
   assert.deepEqual([...exposed.keys()].sort(),['m0LocalDesktop','m0LocalFigma']);
   const account=exposed.get('m0LocalFigma'),{figmaHost}=exposed.get('m0LocalDesktop');
   assert.deepEqual(Object.keys(account).sort(),['createDraft','getPendingDraft','getStatus','login']);
-  assert.deepEqual(Object.keys(figmaHost).sort(),['available','getStatus','hide','onStatus','openExternal','revealBridgePlugin','show','updateBounds'].sort());
+  assert.deepEqual(Object.keys(figmaHost).sort(),['available','clearHeatmap','getStatus','hide','onHeatmapStatus','onStatus','openExternal','revealBridgePlugin','setHeatmap','show','updateBounds'].sort());
   await account.getStatus();
   await account.login();
   await account.createDraft();
@@ -844,6 +844,38 @@ test('preload exposes narrow account, draft and host operations with a removable
   assert.equal(seen.url,'https://figma.new/');
   unsubscribe();
   assert.equal(ipc.listenerCount('m0-local:figma-status'),0);
+  await figmaHost.setHeatmap({scope:'page',filter:'all'});
+  await figmaHost.clearHeatmap();
+  assert.deepEqual(calls.slice(-2),[['m0-local:figma-host','setHeatmap',{scope:'page',filter:'all'}],['m0-local:figma-host','clearHeatmap']]);
+  const stopHeatmap=figmaHost.onHeatmapStatus(status=>seen=status);
+  ipc.emit('m0-local:figma-heatmap-status',{}, {active:true});
+  assert.deepEqual(seen,{active:true});
+  stopHeatmap();
+  assert.equal(ipc.listenerCount('m0-local:figma-heatmap-status'),0);
+});
+
+test('records viewport proof only from an accepted pull by the exact committed opaque Figma guest',()=>{
+  const f=fixture();
+  const url='https://www.figma.com/design/A/name';
+  f.manager.show({url,bounds,projectId:'1'});
+  const contents=f.manager.view.webContents;
+  contents.emit('did-navigate',{},url,200);
+  contents.emit('did-finish-load');
+  const frame={url:'about:srcdoc',origin:'null',top:contents.mainFrame,detached:false};
+  const pull={url:'http://localhost:4317/__local/figma/bridge/pull?fileKey=A&sessionId=TestSession',
+    method:'GET',statusCode:200,resourceType:'xhr',frame,webContentsId:contents.id};
+  for(const details of [
+    {...pull,statusCode:403}, {...pull,method:'OPTIONS'}, {...pull,webContentsId:123456}, {...pull,frame:contents.mainFrame},
+    {...pull,url:pull.url+'&fileKey=A'}, {...pull,url:pull.url.replace('fileKey=A','fileKey=B')},
+  ])f.manager.observeHeatmapPull(details);
+  assert.equal(f.manager.heatmap.pulls.size,0);
+  f.manager.observeHeatmapPull(pull);
+  assert.equal(f.manager.heatmap.pulls.size,1);
+  f.manager.show({url:'https://www.figma.com/design/B/name',bounds,projectId:'1'});
+  assert.equal(f.manager.heatmap.pulls.size,0);
+  f.manager.observeHeatmapPull(pull);
+  assert.equal(f.manager.heatmap.pulls.size,0);
+  f.manager.dispose();
 });
 
 function bridgeFixture(){

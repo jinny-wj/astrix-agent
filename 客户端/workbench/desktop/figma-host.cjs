@@ -5,6 +5,8 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const net = require('node:net');
+const { FigmaNativeHeatmap } = require('./figma-native-heatmap.cjs');
+const { createFigmaHeatmapOverlay } = require('./figma-heatmap-overlay.cjs');
 const PARTITION = 'persist:m0-figma';
 const DEFAULT_URL = 'https://www.figma.com/files';
 const FILES_URL = 'https://www.figma.com/files/recent';
@@ -225,7 +227,7 @@ function ownerAllowsFigma(value, baseURL, projectId) {
 }
 
 class FigmaHostManager {
-  constructor({window,root,baseURL,onStatus=()=>{},electron,fetch:fetcher=globalThis.fetch,navigationTimeoutMs=NAVIGATION_TIMEOUT_MS}){
+  constructor({window,root,baseURL,onStatus=()=>{},onHeatmapStatus=()=>{},electron,fetch:fetcher=globalThis.fetch,navigationTimeoutMs=NAVIGATION_TIMEOUT_MS}){
     this.electron=electron||require('electron');this.window=window;this.ownerContents=window.webContents;this.root=root;this.baseURL=new URL(baseURL);this.fetch=fetcher;this.onStatus=onStatus;this.view=null;this.visible=false;this.loading=false;this.url=null;this.projectId=null;this.bounds=null;this.title='Figma';this.error=null;this.disposed=false;this.authWindows=new Set();this.gestures=new WeakMap();this.initialized=false;this.navigationGeneration=0;
     this.draftSignInUntil = 0;
     this.draftAuthRevision = 0;
@@ -236,6 +238,12 @@ class FigmaHostManager {
     this.recovering = false;
     this.canceledNavigation = false;
     this.lastRendererRecovery = -Infinity;
+    this.heatmap=new FigmaNativeHeatmap({
+      getHost:()=>this.heatmapHost(),
+      overlay:createFigmaHeatmapOverlay({electron:this.electron,window,onStatus:status=>this.heatmap?.overlayChanged(status)}),
+      read:(target,options)=>this.readHeatmapViewport(target,options),
+      onStatus:onHeatmapStatus,
+    });
     this.resize = () => this.applyBounds();
     this.navigation = (details,url,inPlace,mainFrame) => {
       if (!(details?.isMainFrame ?? mainFrame) || (details?.isSameDocument ?? inPlace)) return;
@@ -267,6 +275,39 @@ class FigmaHostManager {
   }
   status(){return{available:!this.disposed,mode:'remote-figma-web',visible:this.viewAttached,loading:this.loading,recovering:this.recovering,canceledNavigation:this.canceledNavigation,url:this.url,...contextFromURL(this.url),title:this.title,error:this.error,projectId:this.projectId,bounds:(this.hasLivePage()?this.view.getBounds():null)||this.bounds};}
   emit(){if(!this.disposed)this.onStatus(this.status());}
+  heatmapHost(){
+    const contents=this.view?.webContents;
+    if(this.disposed||this.loading||this.error||this.ownerNavigationURL||!this.hasLivePage()||
+      this.committedNavigation!==this.navigationGeneration||this.projectId!==this.committedProject||
+      !ownerAllowsFigma(this.ownerContents.getURL(),this.baseURL,this.projectId))return null;
+    const {fileKey}=contextFromURL(contents.getURL());
+    if(!fileKey||fileKey!==contextFromURL(this.committedURL).fileKey)return null;
+    return {ready:true,fileKey,projectId:this.projectId,guestId:contents.id,generation:this.navigationGeneration,
+      visible:this.viewAttached&&this.window.isVisible?.()!==false&&!this.window.isMinimized?.(),
+      bounds:this.view.getBounds(),zoomFactor:contents.getZoomFactor?.()??1};
+  }
+  async readHeatmapViewport(target,{scope,includeGeometry,signal}){
+    const url=new URL('/__local/figma/authorship/viewport',this.baseURL);
+    url.searchParams.set('projectId',target.projectId);
+    const response=await this.fetch(url,{
+      method:'POST',headers:{'Content-Type':'application/json',Origin:this.baseURL.origin},
+      body:JSON.stringify({target,scope,includeGeometry}),redirect:'error',
+      signal:AbortSignal.any([signal,AbortSignal.timeout(includeGeometry?6500:3500)]),
+    });
+    const value=await response.json();
+    if(!response.ok)throw new Error(value.error||'无法读取 Figma 画布热区');
+    return value;
+  }
+  observeHeatmapPull(details){
+    const contents=this.view?.webContents;
+    if(!details.statusCode||details.statusCode<200||details.statusCode>=300||details.method!=='GET'||
+      !allowsBridgeRequest(details,this.baseURL,contents))return;
+    const url=new URL(details.url);
+    if(!url.pathname.endsWith('/pull')||url.searchParams.size!==2||
+      url.searchParams.getAll('fileKey').length!==1||url.searchParams.getAll('sessionId').length!==1)return;
+    this.heatmap.observePull({fileKey:url.searchParams.get('fileKey'),sessionId:url.searchParams.get('sessionId'),
+      guestId:contents.id,generation:this.navigationGeneration});
+  }
   async getStatus() {
     if (this.disposed) return { state: 'unknown' };
     this.initializeSession();
@@ -414,6 +455,7 @@ class FigmaHostManager {
     // leave Chromium; no Origin or Authorization header is synthesized here.
     this.session.webRequest.onBeforeRequest((details,callback)=>callback({cancel:!allowsRemoteRequest(details.url)&&!allowsBridgeRequest(details,this.baseURL,this.view?.webContents)}));
     this.session.webRequest.onBeforeSendHeaders((details,callback)=>{const local=!allowsRemoteRequest(details.url);callback({cancel:local&&!allowsBridgeHeaders(details,this.baseURL,this.view?.webContents),requestHeaders:details.requestHeaders});});
+    this.session.webRequest.onCompleted?.({urls:['http://localhost/*','http://127.0.0.1/*']},details=>this.observeHeatmapPull(details));
     const permission=(contents,name,url,details)=>permitsGesturePermission(name,{trusted:contents===this.view?.webContents&&isFigmaNavigation(contents?.getURL())&&isFigmaNavigation(url||''),visible:this.visible,recentGesture:this.recent(contents),isMainFrame:details?.isMainFrame===true});
     this.session.setPermissionRequestHandler((contents,name,callback,details)=>callback(this.bridgeNetworkPermission(contents,name,null,details)||permission(contents,name,details?.requestingUrl||contents?.getURL(),details)));
     this.session.setPermissionCheckHandler((contents,name,origin,details)=>this.bridgeNetworkPermission(contents,name,origin,details)||permission(contents,name,details?.requestingUrl||origin,details));
@@ -526,6 +568,7 @@ class FigmaHostManager {
     this.finishNavigation();
   }
   recoverRenderer(view,contents,reason) {
+    this.heatmap.reset();
     const error=`Figma 网页进程已退出：${reason}。请重新打开稿件。`;
     if(this.closeAttempt){this.finishNavigation(error);return;}
     const url=this.url,fileKey=contextFromURL(url).fileKey;
@@ -611,6 +654,7 @@ class FigmaHostManager {
     void popup.loadURL(url).catch(()=>{});
   }
   beginNavigation(url,{recovering=false}={}) {
+    this.heatmap.reset();
     const generation=++this.navigationGeneration;
     this.previousURL=this.committedURL;
     this.requestedURL=url;
@@ -673,6 +717,7 @@ class FigmaHostManager {
       return ownerAllowsFigma(ownerURL,this.baseURL,this.projectId) ? this.status() : this.hide();
     }
     const sameProject = nextProject === this.projectId;
+    if(!sameProject)this.heatmap.reset();
     const resumeCurrent = sameProject && url === this.url && isFigmaNavigation(url);
     const nextURL = url ? (resumeCurrent ? url : normalizeFigmaURL(url)) : (sameProject && this.workspaceTarget || DEFAULT_URL);
     const nextBounds = normalizeBounds(bounds || this.bounds);
@@ -694,9 +739,10 @@ class FigmaHostManager {
     this.emit();
     return this.status();
   }
-  hide(){this.visible=false;this.detachView();this.emit();return this.status();}
+  hide(){this.visible=false;this.heatmap.clear();this.detachView();this.emit();return this.status();}
   updateBounds(bounds){this.bounds=normalizeBounds(bounds);this.applyBounds();this.emit();return this.status();}
   detachView(){
+    this.heatmap.overlay.hide();
     if(!this.viewAttached||!this.view)return;
     this.viewAttached=false;
     if(this.window.isDestroyed())return;
@@ -720,7 +766,10 @@ class FigmaHostManager {
       this.detachView();
       return;
     }
-    this.view.setBounds({x,y,width:Math.min(width-x,this.bounds.width),height:Math.min(height-y,this.bounds.height)});
+    const nextBounds={x,y,width:Math.min(width-x,this.bounds.width),height:Math.min(height-y,this.bounds.height)};
+    const previousBounds=this.viewAttached?this.view.getBounds():null;
+    if(previousBounds&&Object.keys(nextBounds).some(key=>nextBounds[key]!==previousBounds[key]))this.heatmap.overlay.hide();
+    this.view.setBounds(nextBounds);
     if(!this.viewAttached){
       this.window.contentView.addChildView(this.view);
       this.viewAttached=true;
@@ -754,6 +803,7 @@ class FigmaHostManager {
   dispose(){if(this.disposed)return;this.disposed=true;this.visible=false;clearTimeout(this.navigationTimer);if(this.draftWindow&&!this.draftWindow.isDestroyed())this.draftWindow.destroy();for(const popup of this.authWindows){try{popup.destroy();}catch{}}this.authWindows.clear();if(this.download)this.session?.removeListener('will-download',this.download);
     const contents=this.view?.webContents;
     this.detachView();
+    this.heatmap.dispose();
     this.view=null;
     if(contents&&!contents.isDestroyed())contents.close({waitForBeforeUnload:false});
     this.window.removeListener('resize',this.resize);this.ownerContents.removeListener('did-start-navigation',this.navigation);this.ownerContents.removeListener('did-navigate',this.navigated);this.ownerContents.removeListener('did-navigate-in-page',this.ownerInPage);this.ownerContents.removeListener('did-fail-load',this.ownerLoadFailed);}

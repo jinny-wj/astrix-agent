@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {createFigmaAuthorship} from '../../../网页端/workbench/server/figma-authorship.mjs';
-import {createFigmaAuthorshipHeatmap} from '../../../网页端/workbench/server/figma-authorship-heatmap.mjs';
+import {createFigmaAuthorshipHeatmap,createFigmaAuthorshipViewport} from '../../../网页端/workbench/server/figma-authorship-heatmap.mjs';
 
 const projectId='1',fileKey='HeatmapFixture';
 const target={projectId,fileKey,pageId:'0:1',source:'bridge',sessionId:'paired',selectionRevision:3,targetNodeIds:['1:1']};
@@ -83,4 +83,41 @@ test('native heatmap bounds the history query and keeps the geometry of an empty
   assert.equal(result.truncated,true);
   assert.equal(f.state.commands[0].nodeIds.length,120);
   assert.equal(f.state.commands[0].nodeIds[0],'2:120');
+});
+
+test('canvas viewport generates only verified geometry, with an independent page-scope sample',async()=>{
+  const commands=[],geometryReads=[];
+  const viewport={pageId:target.pageId,zoom:1.5,bounds:{x:0,y:0,width:400,height:200},
+    windowSpace:{x:100,y:50},canvasSpace:{x:40,y:20}};
+  const context={...target,nodes:[{id:'1:1'}],selection:{supportsAuthorshipViewport:true}};
+  const workspaceService={get:async()=>({projectId,fileKey})};
+  const bridge={getContext:async()=>context,execute:async command=>{
+    commands.push(command);
+    return {ok:true,result:{fileKey,sessionId:target.sessionId,data:{format:'AUTHORSHIP_VIEWPORT',content:viewport}}};
+  }};
+  const lookup=createFigmaAuthorshipViewport({workspaceService,bridge,readHeatmap:async(id,body)=>{
+    geometryReads.push([id,body]);
+    return {nodes:[title],fileKey,pageId:target.pageId,scope:body.scope};
+  }});
+  const sample=await lookup(projectId,{target,scope:'page',includeGeometry:true});
+  assert.deepEqual(sample.viewport,viewport);
+  assert.deepEqual(sample.heatmap.nodes,[title]);
+  assert.equal(geometryReads[0][1].target.targetKind,'selection');
+  assert.deepEqual(commands[0],{projectId,fileKey,sessionId:target.sessionId,pageId:target.pageId,
+    type:'get-authorship-viewport',signal:undefined});
+  context.selectionRevision=4;
+  const update=await lookup(projectId,{target,scope:'page',includeGeometry:false});
+  assert.equal(update.heatmap,undefined);
+  await assert.rejects(lookup(projectId,{target,scope:'selection',includeGeometry:false}),{status:409});
+  assert.equal(commands.length,2);
+});
+
+test('canvas viewport suppresses a sample if the linked file or page changes during the read',async()=>{
+  const context={...target,nodes:[{id:'1:1'}],selection:{supportsAuthorshipViewport:true}};
+  const bridge={getContext:async()=>context,execute:async()=>{
+    context.pageId='0:2';
+    return {ok:true,result:{fileKey,sessionId:target.sessionId,data:{format:'AUTHORSHIP_VIEWPORT',content:{pageId:target.pageId}}}};
+  }};
+  const lookup=createFigmaAuthorshipViewport({workspaceService:{get:async()=>({projectId,fileKey})},bridge});
+  await assert.rejects(lookup(projectId,{target,scope:'page',includeGeometry:false}),{status:409});
 });

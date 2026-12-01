@@ -40,6 +40,11 @@ function geometryInput(snapshot,options={}){
     pageId:snapshot.pageId,selectionRevision:snapshot.revision,scope:'page',nodeIds:[],...options};
 }
 
+function viewportInput(snapshot,options={}){
+  return {projectId:1,type:'get-authorship-viewport',fileKey:snapshot.fileKey,sessionId:snapshot.sessionId,
+    pageId:snapshot.pageId,...options};
+}
+
 function submitAck(f,pair,result){
   return f.request('ack',{fileKey:pair.fileKey,sessionId:pair.sessionId,results:[result]},{plugin:true,token:pair.token});
 }
@@ -203,6 +208,124 @@ test('authorship anchors cap at 80 while bounds include requested layers, and em
   assert.equal(capped.data.content.truncated,true);
   assert.deepEqual(capped.data.content.nodes.map(node=>node.id),[last.id]);
   assert.deepEqual(capped.data.content.bounds,{x:5,y:20,width:9680,height:20});
+});
+
+test('the paired viewport API returns independent screen and canvas coordinates without editing or publishing selection',async t=>{
+  const f=await fixture(t),p=plugin(FILE,{viewport:true}),state=p.snapshot();
+  const pair=await f.pair({sessionId:p.id,selection:state});
+  assert.equal((await f.service.getContext(viewportInput(state))).selection.supportsAuthorshipViewport,true);
+  assert.equal((await f.request('commands',viewportInput(state))).status,403);
+  await assert.rejects(f.service.execute(viewportInput(state,{sessionId:undefined})),/明确的 Figma 插件会话/);
+  await assert.rejects(f.service.execute(viewportInput(state,{pageId:'0:2'})),/当前页面已变化/);
+
+  const before={...p.documentWrites},messageCount=p.messages.length;
+  p.figma.viewport.scrollAndZoomIntoView=()=>assert.fail('Sampling must never move the Figma viewport');
+  p.figma.viewport.bounds={x:-250,y:82,width:500,height:400};
+  p.figma.viewport.zoom=1.75;
+  p.figma.ui.getPosition=()=>({windowSpace:{x:205,y:130},canvasSpace:{x:-285,y:35}});
+  const pending=f.service.execute(viewportInput(state));
+  const command=await pullCommand(f,pair);
+  const sampled=await p.execute(command);
+  assert.equal(sampled.selectionRevision,state.revision);
+  assert.deepEqual(sampled.changedNodeIds,[]);
+  const {sampledAt,...content}=sampled.data.content;
+  assert.ok(Number.isSafeInteger(sampledAt)&&sampledAt>0);
+  assert.deepEqual(content,{pageId:'0:1',zoom:1.75,bounds:{x:-250,y:82,width:500,height:400},
+    windowSpace:{x:205,y:130},canvasSpace:{x:-285,y:35}});
+  p.page.selection=[p.frame];
+  const changed=p.snapshot();
+  assert.ok(changed.revision>state.revision);
+  assert.equal((await f.request('selection',{fileKey:FILE,sessionId:p.id,snapshot:changed},{plugin:true,token:pair.token})).status,200);
+  assert.equal((await submitAck(f,pair,sampled)).status,200);
+  const ack=await pending;
+  assert.equal(ack.ok,true);
+  assert.equal(ack.result.data.format,'AUTHORSHIP_VIEWPORT');
+  assert.deepEqual(p.documentWrites,before);
+  assert.equal(p.messages.length,messageCount);
+  assert.equal(p.figma.currentPage,p.page);
+});
+
+test('viewport sampling rejects unsupported plugins, invalid vectors and stale page responses',async t=>{
+  const f=await fixture(t),old=await f.pair();
+  await assert.rejects(f.service.execute(viewportInput(snapshot())),/支持视口定位/);
+  assert.equal((await f.pull(old)).data.commands.length,0);
+  const p=plugin(FILE,{viewport:true}),state=p.snapshot(),pair=await f.pair({sessionId:p.id,selection:state});
+  const pending=f.service.execute(viewportInput(state));
+  const command=await pullCommand(f,pair),sampled=await p.execute(command);
+  const content=sampled.data.content;
+  for(const invalid of [
+    {...sampled,changedNodeIds:[p.text.id]},
+    {...sampled,ok:false},
+    {...sampled,data:{...sampled.data,format:'AUTHORSHIP_GEOMETRY'}},
+    ...[{pageId:'0:2'},{zoom:0},{zoom:Infinity},{windowSpace:{x:0,y:'1'}},{canvasSpace:{x:1e10,y:1}},
+      {bounds:{...content.bounds,width:0}},{sampledAt:Date.now()+10000},{sampledAt:1}].map(change=>
+      ({...sampled,data:{...sampled.data,content:{...content,...change}}})),
+  ])assert.equal((await submitAck(f,pair,invalid)).status,409);
+
+  const {sampledAt,...compatible}=content;
+  assert.equal((await submitAck(f,pair,{...sampled,data:{...sampled.data,content:compatible}})).status,200);
+  assert.equal((await pending).ok,true);
+  const another=f.service.execute(viewportInput(state));
+  const next=await pullCommand(f,pair),beforeSwitch=await p.execute(next);
+  p.figma.currentPage={...p.page,id:'0:2',selection:[]};
+  const changed=p.snapshot();
+  assert.equal((await f.request('selection',{fileKey:FILE,sessionId:p.id,snapshot:changed},{plugin:true,token:pair.token})).status,200);
+  assert.equal((await submitAck(f,pair,beforeSwitch)).status,200);
+  const stale=await another;
+  assert.equal(stale.ok,false);
+  assert.equal(stale.result.data,undefined);
+  assert.match(stale.result.message,/当前页面已变化/);
+  const tooLate=await p.execute({...command,id:'now-on-another-page'});
+  assert.equal(tooLate.ok,false);
+  assert.equal(tooLate.data,undefined);
+});
+
+test('repeated internal viewport requests accelerate only their live session and release when idle',async t=>{
+  const f=await fixture(t),p=plugin(FILE,{viewport:true}),state=p.snapshot();
+  const pair=await f.pair({sessionId:p.id,selection:state});
+  const other=await f.pair({fileKey:OTHER,sessionId:'other-session',projectId:2});
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  async function command(){
+    const pending=f.service.execute(viewportInput(state));
+    const pulled=await f.pull(pair);
+    const result=pulled.data.commands[0]??await pullCommand(f,pair);
+    const ack=await p.execute(result);
+    assert.equal((await submitAck(f,pair,ack)).status,200);
+    await pending;
+    return (await f.pull(pair)).data;
+  }
+  assert.equal((await command()).pollAfterMs,undefined);
+  now+=1000;
+  assert.equal((await command()).pollAfterMs,150);
+  assert.equal((await f.pull(other)).data.pollAfterMs,undefined);
+  // Refreshing the selection heartbeat on the same page retains the lease.
+  assert.equal((await f.request('selection',{fileKey:FILE,sessionId:p.id,snapshot:state},{plugin:true,token:pair.token})).status,200);
+  assert.equal((await f.pull(pair)).data.pollAfterMs,150);
+  now+=3001;
+  assert.equal((await f.pull(pair)).data.pollAfterMs,undefined);
+});
+
+test('the plugin iframe consumes an authenticated viewport lease and keeps its normal log quiet',async t=>{
+  const f=await fixture(t),p=plugin(FILE,{viewport:true}),state=p.snapshot();
+  const ui=await createPluginUiHarness({plugin:p,baseUrl:f.origin});
+  const created=(await f.request('pair',{action:'create',projectId:1})).data;
+  await ui.pair(created.code);
+  t.after(()=>ui.disconnect());
+  const initialLog=ui.log;
+  async function withRegularPoll(){
+    const pending=f.service.execute(viewportInput(state,{signal:AbortSignal.timeout(1500)}));
+    await new Promise(resolve=>setTimeout(resolve,10));
+    await ui.tick();
+    return pending;
+  }
+  assert.equal((await withRegularPoll()).ok,true);
+  assert.equal((await withRegularPoll()).ok,true);
+  // Once tracking starts, this response arrives without another 1 s tick.
+  const next=await f.service.execute(viewportInput(state,{signal:AbortSignal.timeout(950)}));
+  assert.equal(next.ok,true);
+  assert.equal(ui.log,initialLog);
+  assert.deepEqual(ui.errors,[]);
 });
 
 test('opaque plugin pairs once with a local owner code, persisted tokens are hashes and owner status contains no secrets',async t=>{

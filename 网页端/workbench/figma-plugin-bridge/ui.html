@@ -10,13 +10,14 @@ function loopback(value){const u=new URL(value);if(u.protocol!=='http:'||!['127.
 const allowed=new Set(configured.map(loopback));
 function endpoint(value){const origin=loopback(String(value).trim());if(!allowed.has(origin))throw Error('此服务不在插件本机白名单中，请使用对应工作台生成的插件');return origin;}
 let snapshot=null,restored=false,sequence=0;const saved={},pending=new Map(),logs=[];
-const connections=['','-web'].filter((suffix,index)=>$('base'+suffix)&&($('base'+suffix).value||configured[index])).map((suffix,index)=>({suffix,label:index?'网页端':'客户端',origin:'',credentials:null,authorized:false,generation:0,controllers:new Set(),upload:Promise.resolve(),lastUpload:0,busy:false,resuming:null,pairing:false}));
+const connections=['','-web'].filter((suffix,index)=>$('base'+suffix)&&($('base'+suffix).value||configured[index])).map((suffix,index)=>({suffix,label:index?'网页端':'客户端',origin:'',credentials:null,authorized:false,generation:0,controllers:new Set(),upload:Promise.resolve(),lastUpload:0,busy:false,resuming:null,pairing:false,viewportPollTimer:null}));
 function status(connection,text){$('status'+connection.suffix).textContent=text;}
 function log(connection,text){logs.unshift(new Date().toLocaleTimeString()+' '+(connection?connection.label+'：':'')+String(text));$('log').textContent=logs.slice(0,30).join('\n');}
 function scope(value=snapshot){return{fileKey:value.fileKey,sessionId:value.sessionId};}
 function ticket(connection){return{connection,origin:connection.origin,generation:connection.generation,credentials:connection.credentials,...scope()};}
 function current(value,authorized=false){const c=value.connection;return c.generation===value.generation&&c.origin===value.origin&&c.credentials===value.credentials&&snapshot?.fileKey===value.fileKey&&snapshot?.sessionId===value.sessionId&&(!authorized||c.authorized);}
-function cancel(connection){const previous=connection.origin;connection.generation++;for(const controller of connection.controllers)controller.abort();connection.controllers.clear();connection.authorized=false;connection.credentials=null;connection.upload=Promise.resolve();connection.lastUpload=0;connection.busy=false;connection.resuming=null;connection.pairing=false;$('pair'+connection.suffix).disabled=false;for(const [id,value]of pending)if(value.ticket.connection===connection)pending.delete(id);if(previous)parent.postMessage({pluginMessage:{type:'cancel-connection',connectionId:previous}},'*');}
+function clearViewportPoll(connection){clearTimeout(connection.viewportPollTimer);connection.viewportPollTimer=null;}
+function cancel(connection){const previous=connection.origin;connection.generation++;clearViewportPoll(connection);for(const controller of connection.controllers)controller.abort();connection.controllers.clear();connection.authorized=false;connection.credentials=null;connection.upload=Promise.resolve();connection.lastUpload=0;connection.busy=false;connection.resuming=null;connection.pairing=false;$('pair'+connection.suffix).disabled=false;for(const [id,value]of pending)if(value.ticket.connection===connection)pending.delete(id);if(previous)parent.postMessage({pluginMessage:{type:'cancel-connection',connectionId:previous}},'*');}
 function selectedEndpoint(connection){const origin=endpoint($('base'+connection.suffix).value);if(connections.some(other=>other!==connection&&other.origin===origin&&(other.authorized||other.credentials||other.pairing)))throw Error('此本机服务已在另一连接中使用');return origin;}
 async function request(value,route,body,{auth=true,duringPairing=false}={}){
   const requiresActiveConnection=auth&&!duringPairing;
@@ -122,9 +123,20 @@ async function poll(connection){
       if(!await publish(connection))return;
       result=await request(value,route);
     }
-    if(!current(value,true)||!result.commands?.length)return;
+    if(!current(value,true))return;
+    if(result.pollAfterMs===150&&snapshot.supportsAuthorshipViewport===true){
+      clearViewportPoll(connection);
+      connection.viewportPollTimer=setTimeout(()=>{
+        connection.viewportPollTimer=null;
+        if(current(value,true))void poll(connection);
+      },150);
+    }
+    if(!result.commands?.length)return;
     const commands=result.commands;if(commands.some(command=>command.fileKey!==value.fileKey||command.sessionId!==value.sessionId||typeof command.id!=='string'))throw Error('服务返回了不属于当前文件会话的命令');
-    const dispatchId=connection.generation+'-'+Date.now().toString(36)+'-'+(++sequence);pending.set(dispatchId,{ticket:value,ids:new Set(commands.map(command=>command.id))});while(pending.size>100)pending.delete(pending.keys().next().value);
+    const dispatchId=connection.generation+'-'+Date.now().toString(36)+'-'+(++sequence);
+    const viewportIds=new Set(commands.filter(command=>command.type==='get-authorship-viewport').map(command=>command.id));
+    pending.set(dispatchId,{ticket:value,ids:new Set(commands.map(command=>command.id)),viewportIds});
+    while(pending.size>100)pending.delete(pending.keys().next().value);
     parent.postMessage({pluginMessage:{type:'apply-commands',connectionId:value.origin,dispatchId,commands}},'*');
   }catch(error){failed(connection,value,error);}finally{if(connection.generation===value.generation)connection.busy=false;}
 }
@@ -142,7 +154,9 @@ async function acknowledge(message){
       // mutation, and the service keeps the original result for this ID.
       await request(value,'ack',body);
     }
-    if(current(value,true))log(connection,'收到真实执行回执：'+message.results.map(result=>result.ok?'成功':'失败 '+(result.message||'')).join('；'));
+    const visibleResults=message.results.filter(result=>!dispatch.viewportIds.has(result.id));
+    if(current(value,true)&&visibleResults.length)
+      log(connection,'收到真实执行回执：'+visibleResults.map(result=>result.ok?'成功':'失败 '+(result.message||'')).join('；'));
   }
   catch(error){if(current(value,true))log(connection,'回执提交失败，将由原服务按相同命令 ID 重试');}
 }
@@ -179,6 +193,6 @@ window.onmessage=event=>{
   if(message.type==='ack-results')void acknowledge(message);
   if(message.type==='pairing-storage-error')log(connections.find(connection=>connection.origin===message.endpoint),'本机配对未能保存，重新打开插件后需再次连接');
 };
-setInterval(()=>Promise.all(connections.map(connection=>poll(connection))),1000);
+setInterval(()=>Promise.all(connections.filter(connection=>connection.viewportPollTimer===null).map(connection=>poll(connection))),1000);
 parent.postMessage({pluginMessage:{type:'ui-ready'}},'*');
 </script></html>

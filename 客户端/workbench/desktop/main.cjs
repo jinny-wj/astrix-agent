@@ -69,6 +69,7 @@ function navigationTrace(step, extra={}) { diagnostics.navigation ||= [];if(diag
 
 function reportLocalService(status,error) {
   serviceStatus=status;
+  if(status.state!=='ready')figmaHost?.heatmap.clear('Astrix 正在恢复本地服务');
   diagnostics.localService ||= [];
   diagnostics.localService.push({...status,time:Date.now(),...(error&&{error:error.message})});
   if(diagnostics.localService.length>30)diagnostics.localService.shift();
@@ -341,6 +342,12 @@ function installBridge() {
     }
     if(method==='hide'){if(activeSurface==='figma'){activeSurface='none';surfaceRequest++;}return figmaHost.hide();}
     if(method==='updateBounds')return figmaHost.updateBounds(value);
+    if(method==='setHeatmap'){
+      if(!canShowSurface(event)||serviceStatus.state!=='ready')
+        return {active:false,pending:false,reason:'请先打开 Figma 设计工作区'};
+      return figmaHost.heatmap.set(value);
+    }
+    if(method==='clearHeatmap')return figmaHost.heatmap.clear();
     if(method==='getStatus')return figmaHost.status();
     if(method==='getAccountStatus')return figmaHost.getStatus();
     if(method==='login')return figmaHost.login();
@@ -465,6 +472,9 @@ async function createWindow() {
   figmaHost = new FigmaHostManager({window:mainWindow,root:projectRoot,baseURL:baseURL.href,onStatus:status=>{
     if(!window.isDestroyed()&&!contents.isDestroyed()&&!contents.isCrashed()&&isLocalURL(contents.getURL()))
       contents.send('m0-local:figma-status',status);
+  },onHeatmapStatus:status=>{
+    if(!window.isDestroyed()&&!contents.isDestroyed()&&!contents.isCrashed()&&isLocalURL(contents.getURL()))
+      contents.send('m0-local:figma-heatmap-status',status);
   }});
   // A Node-only reference for the desktop integration test; never exposed to
   // the browser page or to its context bridge.
