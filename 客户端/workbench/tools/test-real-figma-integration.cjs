@@ -10,8 +10,9 @@ const checkDesignPanelsOnly=process.argv.includes('--design-panels');
 const captureScreenshots=!process.argv.includes('--skip-screenshots');
 const checkWebCaptureRegion=process.argv.includes('--web-capture-region');
 const checkWebCaptureBackground=process.argv.includes('--web-capture-background');
+const checkWebCaptureVectors=process.argv.includes('--web-capture-vectors');
 const checkWebCaptureImages=checkWebCaptureBackground||process.argv.includes('--web-capture-images');
-const checkPublicWebCapture=checkWebCaptureRegion||checkWebCaptureImages||process.argv.includes('--web-capture');
+const checkPublicWebCapture=checkWebCaptureRegion||checkWebCaptureImages||checkWebCaptureVectors||process.argv.includes('--web-capture');
 process.env.M0_LOCAL_PROFILE='real-figma-integration';process.env.M0_LOCAL_PORT=String(port);
 process.env.M0_LOCAL_DATA_DIR=path.join(root,'.local-data/real-figma-integration');process.env.M0_LOCAL_WORKSPACE=path.join(process.env.M0_LOCAL_DATA_DIR,'workspace');delete process.env.M0_LOCAL_URL;
 const report={mode:'real-website-desktop-and-plugin-api-fixture',assertions:{},steps:[]};let win,finishing=false,pump,ui,plugin,fixtureGuestPull;
@@ -195,6 +196,88 @@ async function checkEditableWebCapture(fixture) {
   await until(()=>plugin.page.selection[0]?.id===root?.id,'Correct imported Figma frame is selected');
   report.assertions.publicCaptureLocateMatchesReceipt=Boolean(root)&&plugin.page.selection[0].id===root.id;
   console.log('Step: public page capture imported '+imported.length+' editable child layers through the paired fixture');
+}
+
+async function checkEditableSvgCapture(){
+  const url='https://example.com/astrix-svg-fixture/';
+  const cdn='https://cdn.simpleicons.org/git/ee5522';
+  const html=`<!doctype html><title>Astrix SVG fixture</title><style>
+    body{margin:0} main{width:420px;height:225px;position:relative;background:#edeff8}
+    h1{margin:0;padding:14px 48px;font-size:18px}
+    .icon{position:absolute;top:62px;display:block;object-fit:contain}
+  </style><main><h1>Editable SVG beside text</h1>
+    <svg class="icon" style="left:20px;color:#42269b" aria-label="Inline mark" width="96" height="72" viewBox="0 0 24 24"><g>
+      <path fill="currentColor" d="M 1 18 L 12 2 L 23 18 Z"/><circle fill="#ffd92f" cx="12" cy="16" r="3"/>
+    </g></svg>
+    <img class="icon" style="left:160px" src="${cdn}" alt="CDN mark" width="110" height="72">
+  </main>`;
+  const upstream=global.fetch,calls=[];
+  global.fetch=(input,options)=>{
+    const route=new URL(input instanceof Request?input.url:input);
+    if(route.origin!==origin||typeof options?.body!=='string')return upstream(input,options);
+    const part=route.pathname.match(/^\/__local\/figma\/web-capture\/(document|images)$/)?.[1];
+    if(!part)return upstream(input,options);
+    const body=JSON.parse(options.body);
+    if(body.url!==url)return upstream(input,options);
+    calls.push({part,...body});
+    return part==='document'?Promise.resolve(Response.json({url,html})):upstream(input,options);
+  };
+  const start=new Set(plugin.page.children.map(node=>node.id));
+  try{
+    await frame("document.getElementById('open-web-capture').click()");
+    await until(()=>frame("document.getElementById('figma-web-capture-dialog').open&&document.getElementById('figma-web-capture-images').checked"),
+      'SVG capability enables the existing media control');
+    await frame(`(()=>{
+      const field=document.getElementById('figma-web-capture-url');
+      field.value=${JSON.stringify(url)};field.dispatchEvent(new Event('input',{bubbles:true}));
+      document.getElementById('figma-web-capture-form').requestSubmit();
+    })()`);
+    const svgReady=await until(()=>frame(`(()=>{
+      if(document.getElementById('figma-web-capture-import').disabled)return false;
+      const preview=document.getElementById('figma-web-capture-viewport');
+      const images=[...preview.querySelectorAll('img')].filter(el=>el.naturalWidth>0);
+      return images.length===2&&images.every(image=>image.src.startsWith('data:image/svg+xml'))&&
+        [...preview.querySelectorAll('[data-text]')].some(node=>node.textContent.includes('Editable SVG beside text'));
+    })()`),'Inline and real CDN SVG previews appear without contacting original URLs from Chromium',35000).catch(async error=>{
+      throw Error(error.message+' '+await frame("document.getElementById('figma-web-capture-feedback').textContent"));
+    });
+    report.assertions.svgPreviewUsesSafeOfflineVectors=svgReady&&plugin.page.children.length===start.size&&
+      calls[1]?.part==='images'&&calls[1].includeVectors===true&&calls[1].urls.join()===cdn;
+
+    const bounds={x:44,y:10,width:240,height:150};
+    await frame(`(()=>{
+      document.getElementById('figma-web-capture-region-mode').click();
+      for(const [key,value] of Object.entries(${JSON.stringify(bounds)})){
+        const input=document.getElementById('figma-web-capture-region-'+key);
+        input.value=String(value);input.dispatchEvent(new Event('input',{bubbles:true}));
+      }
+      document.getElementById('figma-web-capture-region-preview').click();
+    })()`);
+    await until(()=>frame("!document.getElementById('figma-web-capture-region-output').hidden&&!document.getElementById('figma-web-capture-import').disabled"),
+      'A clipped SVG preview is available');
+    await frame("document.getElementById('figma-web-capture-import').click()");
+    await until(()=>frame("!document.getElementById('figma-web-capture-locate').hidden"),
+      'Figma confirms the editable SVG receipt',15000).catch(async error=>{
+      throw Error(error.message+' '+await frame("document.getElementById('figma-web-capture-feedback').textContent"));
+    });
+    const imported=plugin.page.children.find(node=>!start.has(node.id));
+    const walk=node=>[node,...(node.children||[]).flatMap(walk)];
+    const children=imported?walk(imported):[];
+    const inline=children.find(node=>node.name==='Inline mark'),external=children.find(node=>node.name==='CDN mark');
+    const vectors=node=>node?walk(node).filter(item=>item.type==='VECTOR'):[];
+    let inlineX=0;
+    for(let node=inline;node&&node!==imported;node=node.parent)inlineX+=node.x;
+    report.assertions.svgImportKeepsEditableChildren=vectors(inline).length>0&&vectors(external).length>0&&
+      children.some(node=>node.type==='TEXT'&&node.characters.includes('Editable SVG beside text'));
+    report.assertions.svgRegionRetainsClippingAndRelativePosition=imported?.clipsContent===true&&imported.width===bounds.width&&
+      imported.height===bounds.height&&inlineX<0&&plugin.page.children.length===start.size+1;
+    await frame("document.getElementById('figma-web-capture-locate').click()");
+    await until(()=>plugin.page.selection[0]?.id===imported?.id,'SVG import result locates its exact Figma frame');
+    report.assertions.svgImportLocatorVerified=Boolean(imported);
+    console.log('Step: inline and public CDN SVG imported as clipped editable Figma vectors');
+  }finally{
+    global.fetch=upstream;
+  }
 }
 async function checkChatSelection() {
   const chips = () => main(`[...document.querySelectorAll('.astrix-figma-chip')].map(chip => chip.textContent)`);
@@ -780,7 +863,8 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   report.assertions.materializedPlugin=access.allowedDomains?.length===1&&access.allowedDomains[0]==='none'&&access.devAllowedDomains?.includes('http://localhost:'+port);
   const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));
   plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly,annotations:checkDesignPanelsOnly,
-    images:checkWebCaptureImages,geometry:checkDesignPanelsOnly,viewport:checkDesignPanelsOnly,activity:checkDesignPanelsOnly});
+    images:checkWebCaptureImages||checkWebCaptureVectors,vectors:checkWebCaptureVectors,
+    geometry:checkDesignPanelsOnly,viewport:checkDesignPanelsOnly,activity:checkDesignPanelsOnly});
   const fixtureFetch=(url,options)=>fixtureGuestPull&&new URL(url).pathname.endsWith('/bridge/pull')
     ?fixtureGuestPull(url,options):fetch(url,options);
   ui=await harness.createPluginUiHarness({plugin,baseUrl:origin,fetchImpl:fixtureFetch});
@@ -805,6 +889,11 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   await checkChatSelection();
   await checkDesignPanelSwitch(host,remote);
   if(checkPublicWebCapture){
+    if(checkWebCaptureVectors){
+      await checkEditableSvgCapture();
+      if(!Object.values(report.assertions).every(Boolean))throw Error('An editable SVG capture assertion failed');
+      return await finish(true);
+    }
     const fixture=checkWebCaptureBackground?useStyledWebCaptureFixture():null;
     try{await checkEditableWebCapture(fixture);}finally{fixture?.restore();}
     if(!Object.values(report.assertions).every(Boolean))throw Error('A public page capture assertion failed');

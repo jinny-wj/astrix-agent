@@ -4,6 +4,7 @@ import path from 'node:path';
 import layoutConfig from '../../../packages/astrix-workbench/layout.cjs';
 import {createHash,randomBytes,randomUUID,timingSafeEqual} from 'node:crypto';
 import {maxCaptureImageCount,maxCaptureImageTotalBytes,maxCaptureImagePixels,normalizeCaptureImageAsset} from './web-capture-images.mjs';
+import {maxCaptureVectors,maxCaptureVectorBytes,maxCaptureVectorTotalBytes,serializeCaptureVector} from '../frontend-tools/web-capture-vector.mjs';
 
 const fail=(message,status=400,extra={})=>Object.assign(new Error(message),{status,...extra});
 const PREFIX='/__local/figma/bridge/';
@@ -12,6 +13,8 @@ const clone=value=>JSON.parse(JSON.stringify(value));
 const bytes=value=>Buffer.byteLength(JSON.stringify(value));
 const maxPullBytes=4*1024*1024;
 const maxQueuedImageBytes=8*1024*1024;
+const maxQueuedVectorBytes=4*maxCaptureVectorTotalBytes;
+const maxVectorEditableLeaves=512;
 const authorshipGeometryType='get-authorship-geometry';
 const authorshipViewportType='get-authorship-viewport';
 const maxAuthorshipNodes=120;
@@ -360,14 +363,18 @@ function patch(value){
   }
 }
 
-export function normalizeLayoutNodes(values){
+export function normalizeLayoutNodes(values,{allowVectors=false}={}){
   if(!Array.isArray(values)||values.length<1||values.length>80)throw fail('设计布局需要 1–80 个图层');
   const depths=[];
+  let vectorCount=0,vectorBytes=0;
   return values.map((value,index)=>{
     if(!isObject(value)||!['FRAME','RECTANGLE','TEXT'].includes(value.type))throw fail('布局仅支持画框、矩形和文字');
+    if(Object.hasOwn(value,'vectorSvg')||Object.hasOwn(value,'vectorId')||!allowVectors&&Object.hasOwn(value,'vector'))
+      throw fail('只有已核对的网页捕获可以导入矢量图层',403);
     const {type,parentIndex}=value;
     if(index===0&&(type!=='FRAME'||parentIndex!==undefined))throw fail('布局的第一项必须是根画框');
     if(index>0&&(!Number.isInteger(parentIndex)||parentIndex<0||parentIndex>=index||values[parentIndex].type!=='FRAME'))throw fail('子图层需要指向前面的画框');
+    if(index>0&&values[parentIndex].vector!==undefined)throw fail('SVG 图层不能作为网页布局的父容器');
     depths[index]=index===0?1:depths[parentIndex]+1;
     if(depths[index]>8)throw fail('布局画框嵌套过深');
     const node={type,name:string(value.name,'图层名称',200),x:number(value.x??0,'X',-100000,100000),y:number(value.y??0,'Y',-100000,100000)};
@@ -406,6 +413,21 @@ export function normalizeLayoutNodes(values){
       node.gap=number(value.gap??0,'间距',0,10000);
       node.padding=number(value.padding??0,'内边距',0,10000);
     }
+    if(Object.hasOwn(value,'vector')){
+      if(type!=='FRAME'||node.layout!==undefined||value.imageId!==undefined||value.characters!==undefined)
+        throw fail('网页 SVG 必须为独立的矢量画框');
+      if(++vectorCount>maxCaptureVectors)throw fail('每次最多导入 12 个网页 SVG',413);
+      let markup;
+      try{markup=serializeCaptureVector(value.vector,{width:node.width,height:node.height});}
+      catch{throw fail('网页 SVG 包含不支持的矢量数据');}
+      const size=Buffer.byteLength(markup);
+      vectorBytes+=size;
+      if(size>maxCaptureVectorBytes||vectorBytes>maxCaptureVectorTotalBytes)throw fail('网页 SVG 超出大小限制',413);
+      delete node.fill;
+      delete node.cornerRadius;
+      node.vectorSvg=markup;
+      node.vectorId=sha(markup);
+    }
     return node;
   });
 }
@@ -430,7 +452,7 @@ function normalizeLayoutImages(values,nodes){
 }
 
 function assertLayoutReceipt(record,result){
-  const {command,layoutImages}=record;
+  const {command,layoutAssets}=record;
   const nodes=result.data?.content?.nodes;
   if(!Array.isArray(nodes)||nodes.length!==command.nodes.length||result.changedNodeIds.length!==nodes.length||
     result.nodeId!==nodes[0]?.id||new Set(result.changedNodeIds).size!==nodes.length)throw fail('布局回执缺少已创建的真实图层',409);
@@ -441,10 +463,16 @@ function assertLayoutReceipt(record,result){
       (expected.clipsContent!==undefined&&node.clipsContent!==expected.clipsContent)||
       (expected.clipsContent===true&&!['width','height'].every(field=>Number.isFinite(node[field])&&Math.abs(node[field]-expected[field])<=0.02)))
       throw fail('布局回执缺少已创建的真实图层',409);
-    if(!layoutImages)continue;
+    if(!expected.vectorId&&(node.vectorId!==undefined||node.vectorNodeCount!==undefined))
+      throw fail('布局回执包含未请求的网页 SVG',409);
+    if(!layoutAssets)continue;
     const parentId=index===0?(command.parentId||command.pageId):nodes[expected.parentIndex].id;
-    if(node.name!==expected.name||node.parentId!==parentId||node.id===command.pageId||node.id===command.parentId||layoutImages.previousIds.has(node.id))
-      throw fail('网页图片布局回执中的图层或父级不匹配',409);
+    if(node.name!==expected.name||node.parentId!==parentId||node.id===command.pageId||node.id===command.parentId||layoutAssets.previousIds.has(node.id))
+      throw fail('网页素材布局回执中的图层或父级不匹配',409);
+    if(expected.vectorId&&(node.vectorId!==expected.vectorId||!Number.isSafeInteger(node.vectorNodeCount)||
+      node.vectorNodeCount<1||node.vectorNodeCount>maxVectorEditableLeaves||
+      !['width','height'].every(field=>Number.isFinite(node[field])&&Math.abs(node[field]-expected[field])<=0.02)))
+      throw fail('Figma 未确认网页 SVG 的可编辑形状或画框尺寸',409);
     if(!expected.imageId){
       if(node.imageId!==undefined||node.imageHash!==undefined||node.imageScaleMode!==undefined)
         throw fail('网页图片布局回执包含未请求的图片填充',409);
@@ -458,15 +486,16 @@ function assertLayoutReceipt(record,result){
   }
 }
 
-function imageLayoutReceipt(result,command){
+function assetLayoutReceipt(result,command){
   const {id,ok,fileKey,sessionId,selectionRevision,completedAt}=result;
   const value={id,ok,fileKey,sessionId,selectionRevision:Number.isSafeInteger(selectionRevision)?selectionRevision:undefined,
     completedAt:Number.isFinite(completedAt)?completedAt:undefined,changedNodeIds:[],
     ...(typeof result.summary==='string'&&{summary:result.summary.slice(0,500)}),
     ...(typeof result.message==='string'&&{message:result.message.slice(0,500)})};
   if(!ok)return value;
-  const nodes=result.data.content.nodes.map(({id,name,type,parentId,imageId,imageHash,imageScaleMode,clipsContent,width,height},index)=>({
+  const nodes=result.data.content.nodes.map(({id,name,type,parentId,imageId,imageHash,imageScaleMode,vectorId,vectorNodeCount,clipsContent,width,height},index)=>({
     id,name,type,parentId,...(imageId&&{imageId,imageHash,imageScaleMode}),
+    ...(vectorId&&{vectorId,vectorNodeCount,width,height}),
     ...(command.nodes[index].clipsContent!==undefined&&{clipsContent,
       ...(Number.isFinite(width)&&{width}),...(Number.isFinite(height)&&{height})}),
   }));
@@ -482,7 +511,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
   const bridgePorts=[...new Set([4317,5273,port])],endpoints=bridgePorts.map(value=>`http://127.0.0.1:${value}`);
   const pluginDirectory=path.resolve(dataDir,'figma-plugin'),storeDir=path.resolve(dataDir,'figma-bridge');
   const codes=new Map(),sessions=new Map(),commands=new Map(),waiters=new Map(),attempts=new Map();
-  let storePromise,storeQueue=Promise.resolve(),pluginPreparation,closed=false,queuedImageBytes=0;
+  let storePromise,storeQueue=Promise.resolve(),pluginPreparation,closed=false,queuedImageBytes=0,queuedVectorBytes=0;
   async function directory(full){await fs.mkdir(full,{recursive:true,mode:0o700});const stat=await fs.lstat(full);if(!stat.isDirectory()||stat.isSymbolicLink())throw fail('桥接目录不允许符号链接',403);return full;}
   async function regular(file){try{const stat=await fs.lstat(file);if(!stat.isFile()||stat.isSymbolicLink())throw fail('桥接文件不允许符号链接',403);}catch(error){if(error.code!=='ENOENT')throw error;}}
   async function storage(){
@@ -544,9 +573,11 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(result&&record.status!=='completed')record.lateResult??=clone(result);
       return;
     }
-    if(record.layoutImages){
-      queuedImageBytes-=record.layoutImages.imageBytes;
+    if(record.layoutAssets){
+      queuedImageBytes-=record.layoutAssets.imageBytes;
+      queuedVectorBytes-=record.layoutAssets.vectorBytes;
       delete record.command.imageAssets;
+      if(record.layoutAssets.vectorBytes)for(const node of record.command.nodes)delete node.vectorSvg;
     }
     record.status=status;record.completedAt=Date.now();if(result)record.result=clone(result);clearTimeout(record.timer);
     const waiter=waiters.get(record.id);if(waiter){waiters.delete(record.id);waiter.cleanup();if(status==='completed')waiter.resolve({id:record.id,ok:result.ok,result:clone(result)});else waiter.reject(fail(status==='cancelled'?'Figma 任务已取消':'Figma 插件执行超时，未确认成功',status==='cancelled'?499:504,{commandId:record.id}));}
@@ -562,7 +593,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const {project,session}=await findSession(input),selection=clone(session.selection);
     return {projectId:project.projectId,fileKey:session.fileKey,sessionId:session.sessionId,selectionRevision:selection.revision,nodes:selection.nodes,documentName:selection.documentName,pageId:selection.pageId,pageName:selection.pageName,online:true,selection};
   }
-  async function enqueue(input={}, {manual=false}={}){
+  async function enqueue(input={}, {manual=false,allowVectors=false}={}){
     if(closed)throw fail('Figma 桥接已关闭',503);if(input.signal?.aborted)throw input.signal.reason||fail('Figma 任务已取消',499);
     const {project,session}=await findSession(input),type=input.type;if(!readTypes.has(type)&&!writeTypes.has(type))throw fail('不支持的桥接命令');
     const command={id:randomUUID(),type,fileKey:session.fileKey,sessionId:session.sessionId};
@@ -576,7 +607,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(type==='set-prototype-link'&&!Object.hasOwn(input,'expectedClickAction')&&!Object.hasOwn(input,'expectedClickDestinationId'))
         throw fail('请先读取并确认当前点击动作');
     }
-    let layoutImages;
+    let layoutAssets;
     if(writeTypes.has(type)){
       if(!Number.isSafeInteger(input.selectionRevision)||input.selectionRevision!==session.selection.revision)throw fail('选区版本已改变，请刷新上下文后重试',409);
       command.selectionRevision=input.selectionRevision;
@@ -603,16 +634,19 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
         command.parentId=parentId;
       }
       if(input.placement==='after-content'&&!command.parentId)command.placement=input.placement;
-      command.nodes=normalizeLayoutNodes(input.nodes);
+      command.nodes=normalizeLayoutNodes(input.nodes,{allowVectors});
       if(command.nodes.some(node=>node.clipsContent!==undefined)&&session.selection.supportsLayoutClipping!==true){
         throw fail('请在当前 Figma 稿件重新运行最新版 Astrix Bridge，再导入网页选区',409);
       }
       if(command.nodes.some(node=>node.imageId)&&session.selection.supportsLayoutImages!==true)
         throw fail('请在当前 Figma 稿件重新运行最新版 Astrix Bridge，再导入网页图片',409);
+      const vectorBytes=command.nodes.reduce((sum,node)=>sum+(node.vectorSvg?Buffer.byteLength(node.vectorSvg):0),0);
+      if(vectorBytes&&session.selection.supportsLayoutVectors!==true)
+        throw fail('请在当前 Figma 稿件重新运行支持网页 SVG 的 Astrix Bridge',409);
       const {assets,imageBytes}=normalizeLayoutImages(input.imageAssets,command.nodes);
-      if(assets.length){
-        command.imageAssets=assets;
-        layoutImages={imageBytes,previousIds:new Set(session.selection.nodes.map(node=>node.id))};
+      if(assets.length)command.imageAssets=assets;
+      if(imageBytes||vectorBytes){
+        layoutAssets={imageBytes,vectorBytes,previousIds:new Set(session.selection.nodes.map(node=>node.id))};
       }
     }
     if(type==='create-frame'||type==='create-text'){
@@ -624,13 +658,17 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       else {if(typeof input.characters!=='string'||input.characters.length>20000)throw fail('文字无效或过长');command.characters=input.characters;command.fontSize=input.fontSize===undefined?16:number(input.fontSize,'fontSize',1,1000);}
     }
     if([...commands.values()].filter(value=>value.status==='pending'&&value.projectKey===project.projectKey).length>=100)throw fail('Figma 待执行队列已满',429);
-    if(layoutImages&&queuedImageBytes+layoutImages.imageBytes>maxQueuedImageBytes)throw fail('待写入网页图片过多，请等待当前导入完成',429);
+    if(layoutAssets&&queuedImageBytes+layoutAssets.imageBytes>maxQueuedImageBytes)throw fail('待写入网页图片过多，请等待当前导入完成',429);
+    if(layoutAssets&&queuedVectorBytes+layoutAssets.vectorBytes>maxQueuedVectorBytes)throw fail('待写入网页 SVG 过多，请等待当前导入完成',429);
     const commandBytes=bytes(command);
     if(commandBytes+bytes({commands:[]})>maxPullBytes)throw fail('Figma 命令超过桥接传输限制',413);
     if(closed)throw fail('Figma 桥接已关闭',503);if(input.signal?.aborted)throw fail('Figma 任务已取消',499);
     const createdAt=Date.now();
-    const record={id:command.id,projectId:project.projectId,projectKey:project.projectKey,pairingId:session.pairingId,command,commandBytes,layoutImages,manual,status:'pending',createdAt,leasedUntil:0};
-    if(layoutImages)queuedImageBytes+=layoutImages.imageBytes;
+    const record={id:command.id,projectId:project.projectId,projectKey:project.projectKey,pairingId:session.pairingId,command,commandBytes,layoutAssets,manual,status:'pending',createdAt,leasedUntil:0};
+    if(layoutAssets){
+      queuedImageBytes+=layoutAssets.imageBytes;
+      queuedVectorBytes+=layoutAssets.vectorBytes;
+    }
     const timeout=type===authorshipViewportType?Math.min(commandTimeoutMs,viewportCommandTimeoutMs):commandTimeoutMs;
     record.timer=setTimeout(()=>complete(record,'timeout'),timeout);record.timer.unref();commands.set(record.id,record);
     if(type===authorshipViewportType){
@@ -642,8 +680,8 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     while(commands.size>500){const oldest=[...commands.values()].find(value=>value.status!=='pending');if(!oldest)break;commands.delete(oldest.id);}
     return record;
   }
-  async function execute(input={}){
-    const record=await enqueue(input);return new Promise((resolve,reject)=>{
+  async function execute(input={}, {allowVectors=false}={}){
+    const record=await enqueue(input,{allowVectors});return new Promise((resolve,reject)=>{
       const abort=()=>complete(record,'cancelled');const cleanup=()=>input.signal?.removeEventListener('abort',abort);
       waiters.set(record.id,{resolve,reject,cleanup});input.signal?.addEventListener('abort',abort,{once:true});if(input.signal?.aborted)abort();
     });
@@ -681,6 +719,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const key=sessionKey(pairing.fileKey,pairing.sessionId),previous=sessions.get(key);if(previous&&previous.pairingId!==pairing.id)throw fail('该插件会话已绑定其他项目',409);if(previous&&snapshot.revision<previous.selection.revision)throw fail('选区版本已过期',409);
     const selection=clone(snapshot);
     if(selection.supportsLayoutImages!==true)delete selection.supportsLayoutImages;
+    if(selection.supportsLayoutVectors!==true)delete selection.supportsLayoutVectors;
     if(selection.supportsAuthorshipGeometry!==true)delete selection.supportsAuthorshipGeometry;
     if(selection.supportsAuthorshipActivity!==true)delete selection.supportsAuthorshipActivity;
     if(selection.supportsAuthorshipViewport!==true)delete selection.supportsAuthorshipViewport;
@@ -729,7 +768,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     for(const result of body.results){
       const record=commands.get(result.id);
       const {command}=record;
-      let receipt=record.layoutImages?imageLayoutReceipt(result,command):result;
+      let receipt=record.layoutAssets?assetLayoutReceipt(result,command):result;
       if((command.type===authorshipGeometryType||command.type===authorshipViewportType)&&result.ok){
         const current=sessions.get(sessionKey(command.fileKey,command.sessionId));
         const viewport=command.type===authorshipViewportType;

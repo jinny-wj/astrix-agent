@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import {parseFigmaFilePath} from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
+import * as captureVector from '../../../网页端/workbench/frontend-tools/web-capture-vector.mjs';
 
 const projectId='12',fileKey='CaptureFixture123',sessionId='live-capture',pageId='1:1';
 const title='Demo <script>window.executed=true</script>';
@@ -18,7 +19,8 @@ const receipt={acknowledged:true,source:'bridge',projectId,fileKey,pageId,rootId
   nodes:[{id:rootId,name:'网页 · Demo',type:'FRAME'},{id:'9:2',name:'Section',type:'FRAME'},{id:'9:3',name:'Headline',type:'TEXT'}]};
 const preview=(details={})=>({...capture,id:'approved-preview',pageName:'验收页面',totalLayers:3,expiresAt:Date.now()+10000,...details});
 const source=readFileSync(new URL('../../../网页端/workbench/frontend-tools/figma-workspace.js',import.meta.url),'utf8')
-  .replace(/^import \{parseFigmaFilePath\} from .*;\n/m,'');
+  .replace(/^import \{parseFigmaFilePath\} from .*;\n/m,'')
+  .replace("import('./web-capture-vector.mjs')",'Promise.resolve(captureVector)');
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
 function fixture({embedded=false,holdCancel=false}={}){
@@ -54,7 +56,7 @@ function fixture({embedded=false,holdCancel=false}={}){
   }}:window;
   function send(type,payload){return listeners.get('message')({origin:location.origin,source:parent,
     data:{source:'m0-local-figma-parent',type,payload}});}
-  const scope={window,parent,location,URL,URLSearchParams,AbortController,AbortSignal,parseFigmaFilePath,
+  const scope={window,parent,location,URL,URLSearchParams,AbortController,AbortSignal,parseFigmaFilePath,captureVector,
     crypto:{randomUUID},Option:class {},CustomEvent:class {},addEventListener(type,fn){listeners.set(type,fn);},dispatchEvent(){},
     setTimeout:()=>0,clearTimeout(){},
     document:{getElementById:get,createElement,querySelectorAll:()=>[],querySelector:()=>[...elements.values()].find(element=>element.open)},
@@ -83,11 +85,11 @@ function fixture({embedded=false,holdCancel=false}={}){
 state.ready=true;
 globalThis.openFile=key=>setTargetURL('https://www.figma.com/design/'+key);
 openFile('${fileKey}');
-globalThis.bridgePage=(pageId,ids=[],supportsLayoutImages=false)=>{
+globalThis.bridgePage=(pageId,ids=[],supportsLayoutImages=false,supportsLayoutVectors=false)=>{
   state.online=true;
   state.sessionId='${sessionId}';
   state.sessions=[{sessionId:state.sessionId,fileKey:state.fileKey,online:true}];
-  state.selection={pageId,pageName:'验收页面',revision:(state.selection?.revision||0)+1,supportsLayoutImages,
+  state.selection={pageId,pageName:'验收页面',revision:(state.selection?.revision||0)+1,supportsLayoutImages,supportsLayoutVectors,
     nodes:ids.map(id=>({id,name:'现有图层',type:'FRAME'}))};
   renderSelection();
 };
@@ -197,6 +199,108 @@ test('a capable Bridge previews image bytes locally and requires the Figma image
   f.reads[1].reply(preview());
   await retry;
   assert.equal(f.get('figma-web-capture-import').disabled,false);
+});
+
+function captureIcon(){
+  const node={type:'FRAME',name:'SVG Icon',x:10,y:40,width:24,height:24,vector:{viewBox:[0,0,24,24],
+    children:[{tag:'path',attrs:{d:'M 2 2 L 22 22',stroke:'#0044aa'}}]}};
+  const svg=captureVector.serializeCaptureVector(node.vector,node);
+  return {...node,vectorId:createHash('sha256').update(svg).digest('hex')};
+}
+
+test('SVG preview uses an inert image and requires a vector ID at the exact layer with an editable child',async()=>{
+  const f=fixture();
+  f.bridgePage(pageId,[],true,true);
+  await f.open();
+  const option=f.get('figma-web-capture-images');
+  assert.equal(option.disabled,false);
+  assert.equal(option.checked,true);
+  assert.match(f.get('figma-web-capture-image-note').textContent,/PNG、JPEG.*SVG.*可编辑/);
+  const icon=captureIcon();
+  const screenshot={...capture,nodes:[capture.nodes[0],icon]};
+  const iconReceipt={id:'9:4',type:'FRAME',name:icon.name,vectorId:icon.vectorId,vectorNodeCount:1};
+  const cases=[
+    {...receipt,nodes:[...receipt.nodes,{...iconReceipt,vectorId:'0'.repeat(64)}]},
+    {...receipt,nodes:[...receipt.nodes,{...iconReceipt,vectorNodeCount:0}]},
+    {...receipt,nodes:[receipt.nodes[0],iconReceipt,receipt.nodes[1],receipt.nodes[2]]},
+    {...receipt,nodes:[...receipt.nodes,iconReceipt]},
+  ];
+  for(const [index,result] of cases.entries()){
+    const loading=f.submit();
+    assert.equal(f.measures[index].includeImages,true);
+    assert.equal(f.measures[index].includeVectors,true);
+    f.measures[index].reply(screenshot);
+    await tick();
+    f.reads[index].reply(preview({...screenshot,totalLayers:4}));
+    await loading;
+    const viewport=f.get('figma-web-capture-viewport'),zoom=f.get('figma-web-capture-zoom');
+    const layer=viewport.children[0].children[1],image=layer.children[0];
+    assert.equal(image.tag,'img');
+    assert.equal(image.draggable,false);
+    assert.equal(decodeURIComponent(image.src.split(',')[1]),captureVector.serializeCaptureVector(icon.vector,icon));
+    assert.equal(layer.style.width,'12px');
+    zoom.value='2';
+    zoom.onchange();
+    assert.equal(viewport.children[0].children[1].children[0].src,image.src);
+    assert.equal(viewport.children[0].children[1].style.width,'48px');
+
+    const writing=f.import();
+    f.writes[index].reply(result);
+    await writing;
+    const feedback=f.get('figma-web-capture-feedback').textContent;
+    if(index<cases.length-1){
+      assert.match(feedback,/未收到与当前导入目标匹配的图层回执/);
+      assert.equal(f.get('figma-web-capture-locate').hidden,true);
+    }else{
+      assert.match(feedback,/Figma 已确认.*1 个可编辑 SVG/);
+      assert.equal(f.get('figma-web-capture-locate').hidden,false);
+    }
+  }
+
+  option.checked=false;
+  option.oninput();
+  const optOut=f.submit();
+  assert.equal(f.measures.at(-1).includeImages,undefined);
+  assert.equal(f.measures.at(-1).includeVectors,undefined);
+  f.measures.at(-1).reply(capture);
+  await tick();
+  f.reads.at(-1).reply(preview());
+  await optOut;
+});
+
+test('a vector-only Bridge prepares a new inert SVG preview when cropping, keeping its original dimensions',async()=>{
+  const f=fixture();
+  f.bridgePage(pageId,[],false,true);
+  await f.open();
+  const icon=captureIcon();
+  const loading=f.submit();
+  const measure=f.measures[0];
+  assert.equal(measure.includeImages,undefined);
+  assert.equal(measure.includeVectors,true);
+  measure.reply({...capture,nodes:[icon]});
+  await tick();
+  f.reads[0].reply(preview({nodes:[icon],totalLayers:2}));
+  await loading;
+  const form=f.get('figma-web-capture-region-form');
+  const region={x:12,y:42,width:8,height:8};
+  f.get('figma-web-capture-region-mode').onclick();
+  for(const [field,value] of Object.entries(region))f.get('figma-web-capture-region-'+field).value=String(value);
+  form.oninput();
+  const pending=form.onsubmit({preventDefault(){}});
+  assert.deepEqual(f.regions[0].body,{previewId:'approved-preview',region});
+  f.regions[0].reply(regionPreview(region,{nodes:[{...icon,x:-2,y:-2}]}));
+  await pending;
+  const layer=f.get('figma-web-capture-region-viewport').children[0].children[0];
+  assert.equal(layer.style.left,'-2px');
+  assert.equal(layer.style.width,'24px');
+  assert.equal(layer.children[0].tag,'img');
+  assert.equal(f.get('figma-web-capture-import').disabled,false);
+  const writing=f.import();
+  assert.deepEqual(f.writes[0].body,{previewId:'region-approved'});
+  f.writes[0].reply({...receipt,nodes:[receipt.nodes[0],{id:'9:2',type:'FRAME',name:icon.name,
+    vectorId:icon.vectorId,vectorNodeCount:1}]});
+  await writing;
+  assert.match(f.get('figma-web-capture-feedback').textContent,/Figma 已确认.*1 个可编辑 SVG/);
 });
 
 test('a new preview cancels desktop measurement and changing page or closing aborts live preview reads',async()=>{

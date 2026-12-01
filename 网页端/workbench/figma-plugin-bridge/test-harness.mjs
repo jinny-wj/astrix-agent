@@ -3,8 +3,8 @@ import vm from 'node:vm';
 import {createHash} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 const source=await fs.readFile(new URL('./code.js',import.meta.url),'utf8');
-export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false,annotations=false,images=false,geometry=false,viewport=false,activity=false,editorType='figma'}={}){
-  const nodes=new Map(),messages=[],loadedFonts=[],imageCreations=[],documentWrites={relaunchData:0,createFrame:0,createText:0,commitUndo:0};let counter=0,undos=0;
+export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false,annotations=false,images=false,vectors=false,geometry=false,viewport=false,activity=false,editorType='figma'}={}){
+  const nodes=new Map(),messages=[],loadedFonts=[],imageCreations=[],vectorCreations=[],documentWrites={relaunchData:0,createFrame:0,createText:0,commitUndo:0};let counter=0,undos=0;
   const globalEvents=new EventEmitter(),pageEvents=new Map();
   function createPage(id,name='Figma page'){
     const events=new EventEmitter();
@@ -71,10 +71,23 @@ export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),p
       return image?{hash,async getBytesAsync(){return Uint8Array.from(image.bytes);}}:null;
     };
   }
+  if(vectors)figma.createNodeFromSvg=markup=>{
+    const dimensions=/^<svg [^>]*\bwidth="([^"]+)" height="([^"]+)"/.exec(markup);
+    if(!dimensions)throw Error('Fixture expects a generated SVG viewport');
+    const root=create('FRAME','createNodeFromSvg');
+    root.resize(Number(dimensions[1]),Number(dimensions[2]));
+    for(const shape of markup.matchAll(/<(?:path|rect|circle|ellipse|line|polyline|polygon)\b[^>]*\/>/g)){
+      const child=create('VECTOR','createVector');
+      child.vectorPaths=[{data:/\bd="([^"]+)"/.exec(shape[0])?.[1]||'M 0 0 L 1 1',windingRule:'NONZERO'}];
+      root.appendChild(child);
+    }
+    vectorCreations.push({markup,root});
+    return root;
+  };
   const context=vm.createContext({figma,__html__:'',setTimeout(){},console,Date});new vm.Script(source+'\nglobalThis.testBridge={executeCommand,selectionSnapshot,publishSelection,id:BRIDGE_SESSION_ID};').runInContext(context);
   const bridge=context.testBridge;const snapshot=()=>JSON.parse(JSON.stringify(bridge.selectionSnapshot()));
   const execute=async command=>JSON.parse(JSON.stringify(await bridge.executeCommand(command)));
-  return {figma,nodes,text,frame,page,messages,loadedFonts,imageCreations,storage,documentWrites,snapshot,execute,publish:()=>bridge.publishSelection(),id:bridge.id,
+  return {figma,nodes,text,frame,page,messages,loadedFonts,imageCreations,vectorCreations,storage,documentWrites,snapshot,execute,publish:()=>bridge.publishSelection(),id:bridge.id,
     emitNodeChanges,createPage,changePage,closePlugin:()=>globalEvents.emit('close'),activityListenerCount:owner=>pageEvents.get(owner.id)?.events.listenerCount('nodechange')??0,
     get undos(){return undos;}};
 }

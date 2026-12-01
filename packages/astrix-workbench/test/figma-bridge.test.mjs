@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
 import * as zlib from 'node:zlib';
 import {createPluginHarness as plugin,createPluginUiHarness} from '../../../网页端/workbench/figma-plugin-bridge/test-harness.mjs';
-import {createFigmaBridge} from '../../../网页端/workbench/server/figma-bridge.mjs';
+import {createFigmaBridge,normalizeLayoutNodes} from '../../../网页端/workbench/server/figma-bridge.mjs';
 import {captureImageAssetFromBytes} from '../../../网页端/workbench/server/web-capture-images.mjs';
+import {serializeCaptureVector} from '../../../网页端/workbench/frontend-tools/web-capture-vector.mjs';
 
 const FILE='FigmaFile_123',OTHER='OtherFile_456',SESSION='figma-session-one';
 const selected={id:'1:1',name:'Text',type:'TEXT',supports:{text:true,fill:true,resize:true},characters:'Initial'};
@@ -79,6 +81,113 @@ function imageLayout(assets,rectangles=assets.map(asset=>asset.id)){
       cornerRadius:3,imageId,imageScaleMode:index%2?'FIT':'FILL'})),
   ]};
 }
+
+const captureVector={viewBox:[-1,0,20,16],children:[
+  {tag:'g',attrs:{transform:'translate(1 2)'},children:[
+    {tag:'path',attrs:{d:'M0 0L5 0L5 4Z',fill:'#3467ab'}},
+  ]},
+  {tag:'circle',attrs:{cx:8,cy:7,r:3,fill:'none',stroke:'#0055aa','stroke-width':0.5}},
+]};
+
+function vectorLayout(vector=captureVector){
+  return [{type:'FRAME',name:'网页布局',width:220,height:140},
+    {type:'FRAME',parentIndex:0,name:'网页 SVG',x:25.25,y:11.5,width:42.125,height:24,
+      fill:{r:1,g:1,b:1},cornerRadius:9,vector}];
+}
+
+test('webpage SVG requires internal authorization, rejects raw input, and enforces capture limits',async t=>{
+  const f=await fixture(t),legacy=await f.pair();
+  const input={projectId:1,fileKey:FILE,sessionId:legacy.sessionId,selectionRevision:1,pageId:'0:1',
+    type:'create-layout',nodes:vectorLayout()};
+  await assert.rejects(f.service.execute(input,{allowVectors:true}),/支持网页 SVG/);
+  await assert.rejects(f.service.execute(input),error=>error.status===403);
+  assert.equal((await f.command({...input,allowVectors:true})).status,403);
+  const badVector={...captureVector,children:[{tag:'path',attrs:{d:'M0 0L1 1',href:'https://outside.invalid/logo'}}]};
+  assert.throws(()=>normalizeLayoutNodes(vectorLayout(badVector),{allowVectors:true}),/不支持的矢量数据/);
+  const raw=vectorLayout();
+  const {vector,...safe}=raw[1];
+  raw[1]={...safe,vectorSvg:'<svg/>',vectorId:'f'.repeat(64)};
+  assert.throws(()=>normalizeLayoutNodes(raw,{allowVectors:true}),error=>error.status===403);
+  const container=vectorLayout();
+  container.push({type:'RECTANGLE',name:'Not part of SVG',parentIndex:1,width:10,height:10});
+  assert.throws(()=>normalizeLayoutNodes(container,{allowVectors:true}),/父容器/);
+  const [page,icon]=vectorLayout();
+  assert.throws(()=>normalizeLayoutNodes([page,...Array.from({length:13},()=>icon)],{allowVectors:true}),error=>error.status===413);
+  const path={tag:'path',attrs:{d:'M 0 0 '+ 'L 9 9 '.repeat(1250),fill:'#3467ab'}};
+  const big={...icon,vector:{viewBox:[0,0,20,16],children:Array.from({length:8},()=>path)}};
+  assert.throws(()=>normalizeLayoutNodes([page,...Array.from({length:7},()=>big)],{allowVectors:true}),error=>error.status===413);
+  assert.deepEqual((await f.pull(legacy)).data.commands,[]);
+});
+
+test('approved webpage SVG writes editable leaves and requires a scoped geometry and hash receipt',async t=>{
+  const f=await fixture(t),p=plugin(FILE,{vectors:true}),state=p.snapshot();
+  assert.equal(state.supportsLayoutVectors,true);
+  const pair=await f.pair({sessionId:p.id,selection:state});
+  const input={projectId:1,fileKey:FILE,sessionId:p.id,selectionRevision:state.revision,pageId:p.page.id,
+    type:'create-layout',nodes:vectorLayout()};
+  const pending=f.service.execute(input,{allowVectors:true});
+  const command=await pullCommand(f,pair),spec=command.nodes[1];
+  assert.equal(spec.vectorSvg,serializeCaptureVector(captureVector,{width:spec.width,height:spec.height}));
+  assert.equal(spec.vectorId,createHash('sha256').update(spec.vectorSvg).digest('hex'));
+  assert.equal(spec.vector,undefined);
+  assert.equal(spec.fill,undefined);
+  assert.equal(spec.cornerRadius,undefined);
+
+  const output=await p.execute(command);
+  assert.equal(output.ok,true,output.message);
+  assert.equal(p.vectorCreations.length,1);
+  const [layout,svg]=output.data.content.nodes;
+  assert.deepEqual(svg,{id:p.vectorCreations[0].root.id,name:spec.name,type:'FRAME',parentId:layout.id,
+    vectorId:spec.vectorId,vectorNodeCount:2,width:42.125,height:24});
+  const frame=p.nodes.get(svg.id);
+  assert.deepEqual([frame.x,frame.y,frame.width,frame.height,frame.cornerRadius],[25.25,11.5,42.125,24,0]);
+  assert.equal(frame.fills.length,0);
+  assert.deepEqual(frame.children.map(child=>child.type),['VECTOR','VECTOR']);
+  assert.equal(p.undos,1);
+  for(const override of [{vectorId:'0'.repeat(64)},{vectorNodeCount:0},{vectorNodeCount:1.2},
+    {width:50},{parentId:p.page.id},{type:'RECTANGLE'}]){
+    const faulty={...output,data:{...output.data,content:{nodes:[layout,{...svg,...override}]}}};
+    assert.equal((await submitAck(f,pair,faulty)).status,409);
+  }
+  const ignoredRaw={...output,data:{...output.data,content:{nodes:[layout,{...svg,vectorSvg:spec.vectorSvg}]}}};
+  assert.equal((await submitAck(f,pair,ignoredRaw)).status,200);
+  const receipt=await pending;
+  assert.equal(receipt.ok,true);
+  assert.deepEqual(receipt.result.data.content.nodes,[layout,svg]);
+});
+
+test('the Figma plug-in refuses active SVG markup and rolls back noneditable or mis-sized imports',async()=>{
+  const p=plugin(FILE,{vectors:true}),state=p.snapshot();
+  const original=p.page.children.map(node=>node.id),originalSelection=p.page.selection.map(node=>node.id);
+  const nodes=normalizeLayoutNodes(vectorLayout(),{allowVectors:true});
+  const command={fileKey:FILE,sessionId:p.id,pageId:p.page.id,selectionRevision:state.revision,type:'create-layout',nodes};
+  const unsafe={...nodes[1],vectorSvg:nodes[1].vectorSvg.replace('</svg>','<image href="https://outside.invalid/image"/></svg>')};
+  const rejected=await p.execute({...command,id:'svg-unsafe',nodes:[nodes[0],unsafe]});
+  assert.equal(rejected.ok,false);
+  assert.equal(p.vectorCreations.length,0);
+
+  const importSvg=p.figma.createNodeFromSvg;
+  p.figma.createNodeFromSvg=markup=>{
+    const frame=importSvg(markup);
+    frame.children[0].fills=[{type:'IMAGE',imageHash:'fixture'}];
+    return frame;
+  };
+  const flattened=await p.execute({...command,id:'svg-flattened'});
+  assert.equal(flattened.ok,false);
+  assert.match(flattened.message,/栅格化/);
+  p.figma.createNodeFromSvg=markup=>{
+    const frame=importSvg(markup);
+    frame.resize(frame.width+10,frame.height);
+    return frame;
+  };
+  const misSized=await p.execute({...command,id:'svg-dimensions'});
+  assert.equal(misSized.ok,false);
+  assert.match(misSized.message,/尺寸/);
+  assert.deepEqual(p.page.children.map(node=>node.id),original);
+  assert.deepEqual(p.page.selection.map(node=>node.id),originalSelection);
+  assert.equal(p.undos,0);
+  assert.ok(p.vectorCreations.every(({root})=>root.removed));
+});
 
 test('authorship geometry reads translated boxes from one page and filters the selection and visible ancestors',async t=>{
   const f=await fixture(t),p=plugin(FILE,{geometry:true});

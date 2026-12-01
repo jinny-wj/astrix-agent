@@ -337,6 +337,7 @@ function selectionSnapshot({documentChanged = false} = {}) {
     selectionTruncated: selected.length>100,
     supportsLayoutClipping: true,
     supportsLayoutImages: layoutImagesAvailable(),
+    supportsLayoutVectors: layoutVectorsAvailable(),
     supportsAuthorshipGeometry: typeof figma.getNodeByIdAsync === 'function',
     supportsAuthorshipViewport: typeof figma.ui.getPosition === 'function',
     supportsAuthorshipActivity: activityObservation?.page === page && typeof figma.getNodeByIdAsync === 'function',
@@ -1460,6 +1461,12 @@ const LAYOUT_IMAGE_COUNT = 4
 const LAYOUT_IMAGE_BYTES = 512 * 1024
 const LAYOUT_IMAGE_TOTAL_BYTES = 2 * 1024 * 1024
 const LAYOUT_IMAGE_PIXELS = 16 * 1024 * 1024
+const LAYOUT_VECTOR_COUNT = 12
+const LAYOUT_VECTOR_BYTES = 64 * 1024
+const LAYOUT_VECTOR_TOTAL_BYTES = 384 * 1024
+const LAYOUT_VECTOR_NATIVE_NODES = 512
+const LAYOUT_VECTOR_ATTRIBUTES = new Set(('d x y width height rx ry cx cy r x1 y1 x2 y2 points transform fill stroke opacity ' +
+  'fill-opacity stroke-opacity stroke-width stroke-linecap stroke-linejoin fill-rule stroke-miterlimit stroke-dasharray stroke-dashoffset').split(' '))
 const LAYOUT_FONT_STYLES = {
   regular: ['Regular'],
   medium: ['Medium'],
@@ -1471,9 +1478,39 @@ function requireLayoutNumber(value, min, max) {
   if (!Number.isFinite(value) || value < min || value > max) throw new Error('布局数值超出范围')
 }
 
+function layoutVectorsAvailable() {
+  return figma.editorType === 'figma' && typeof figma.createNodeFromSvg === 'function'
+}
+
+function validLayoutSvg(markup, width, height) {
+  // This is the bounded grammar emitted by the server serializer. The plug-in
+  // never imports arbitrary XML or follows links/resources in a markup string.
+  if (typeof markup !== 'string' || markup.length > LAYOUT_VECTOR_BYTES) return false
+  const root = /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" width="([\d.eE+-]+)" height="([\d.eE+-]+)" viewBox="[\d.eE+ -]+" preserveAspectRatio="(?:none|xMidYMid (?:meet|slice))">(.+)<\/svg>$/.exec(markup)
+  if (!root || Number(root[1]) !== width || Number(root[2]) !== height) return false
+  const tags = root[3].match(/<[^>]+>/g)
+  if (!tags?.length || tags.length > 128 || tags.join('') !== root[3]) return false
+  let groups = 0
+  for (const tag of tags) {
+    if (tag === '</g>') {
+      if (--groups < 0) return false
+      continue
+    }
+    const element = /^<(g|path|rect|circle|ellipse|line|polyline|polygon)((?: [a-z][a-z0-9-]*="[\w ,.#+()\-]*")*)(\/?)>$/.exec(tag)
+    if (!element || (element[1] === 'g') !== (element[3] === '')) return false
+    if (element[1] === 'g' && ++groups > 8) return false
+    for (const [, key, value] of element[2].matchAll(/ ([a-z][a-z0-9-]*)="([^"]*)"/g)) {
+      if (!LAYOUT_VECTOR_ATTRIBUTES.has(key) ||
+        ((key === 'fill' || key === 'stroke') && !/^(?:none|#(?:[a-f0-9]{3,4}|[a-f0-9]{6}|[a-f0-9]{8}))$/.test(value))) return false
+    }
+  }
+  return groups === 0
+}
+
 function validateLayoutNodes(nodes) {
   if (!Array.isArray(nodes) || nodes.length < 1 || nodes.length > 80) throw new Error('布局需要 1 至 80 个图层')
   const depths = []
+  let vectors = 0, vectorBytes = 0
   for (let index = 0; index < nodes.length; index++) {
     const node = nodes[index]
     if (!node || !LAYOUT_NODE_TYPES.includes(node.type) || typeof node.name !== 'string' ||
@@ -1486,6 +1523,7 @@ function validateLayoutNodes(nodes) {
       if (!Number.isInteger(parent) || parent < 0 || parent >= index || nodes[parent].type !== 'FRAME') {
         throw new Error('布局图层必须归属于前面的画板')
       }
+      if (nodes[parent].vectorId !== undefined) throw new Error('网页 SVG 不能作为外部图层的父容器')
       const depth = depths[parent] + 1
       if (depth > 8) throw new Error('布局最多嵌套 8 层')
       depths.push(depth)
@@ -1507,6 +1545,16 @@ function validateLayoutNodes(nodes) {
           !LAYOUT_IMAGE_ID.test(node.imageId) || !['FIT', 'FILL'].includes(node.imageScaleMode)) {
         throw new Error('网页图片只能作为矩形的图片填充')
       }
+    }
+    if (node.vectorId !== undefined || node.vectorSvg !== undefined) {
+      if (!layoutVectorsAvailable() || node.type !== 'FRAME' || node.imageId !== undefined || node.fill !== undefined ||
+        node.cornerRadius !== undefined || node.layout !== undefined || node.gap !== undefined || node.padding !== undefined ||
+        typeof node.vectorId !== 'string' || !LAYOUT_IMAGE_ID.test(node.vectorId) || !validLayoutSvg(node.vectorSvg, node.width, node.height)) {
+        throw new Error('网页 SVG 数据无效或当前插件不支持导入矢量')
+      }
+      vectors++
+      vectorBytes += node.vectorSvg.length
+      if (vectors > LAYOUT_VECTOR_COUNT || vectorBytes > LAYOUT_VECTOR_TOTAL_BYTES) throw new Error('网页 SVG 超出总大小限制')
     }
     if (node.cornerRadius !== undefined) {
       if (node.type === 'TEXT') throw new Error('文本图层不支持圆角')
@@ -1598,6 +1646,12 @@ function layoutParent(command, page) {
 }
 
 function configureLayoutNode(node, spec, font, imageHash) {
+  if (spec.vectorId) {
+    if (node.type !== 'FRAME' || !layoutMeasurementMatches(node, spec, ['width', 'height'])) {
+      throw new Error('Figma 未按网页尺寸创建 SVG 画框')
+    }
+    node.fills = []
+  }
   if (font) {
     node.fontName = font
     node.fontSize = spec.fontSize ?? 16
@@ -1611,7 +1665,7 @@ function configureLayoutNode(node, spec, font, imageHash) {
     node.itemSpacing = spec.gap ?? 0
     node.paddingLeft = node.paddingRight = node.paddingTop = node.paddingBottom = spec.padding ?? 0
   }
-  if (spec.width !== undefined) node.resize(spec.width, spec.height)
+  if (spec.width !== undefined && !spec.vectorId) node.resize(spec.width, spec.height)
   node.name = spec.name
   if (spec.fill) node.fills = [solidPaint(spec.fill)]
   if (spec.imageId) node.fills = [{ type: 'IMAGE', imageHash, scaleMode: spec.imageScaleMode }]
@@ -1627,23 +1681,54 @@ function placeLayoutNode(node, parent, spec, absolute = false) {
   if (parent.layoutMode && parent.layoutMode !== 'NONE') {
     if (!absolute) return
     node.layoutPositioning = 'ABSOLUTE'
-    if (node.width !== spec.width || node.height !== spec.height) node.resize(spec.width, spec.height)
+    if (!spec.vectorId && (node.width !== spec.width || node.height !== spec.height)) node.resize(spec.width, spec.height)
   }
   node.x = spec.x ?? 0
   node.y = spec.y ?? 0
 }
 
-function readLayoutReceipt(nodes, specs, parent, imageHashes) {
+function layoutMeasurementMatches(node, spec, fields) {
+  return fields.every(key => Number.isFinite(node[key]) && Math.abs(node[key] - spec[key]) <= 0.02)
+}
+
+function vectorEditableCount(root, {recordCreation = false} = {}) {
+  const editable = ['VECTOR', 'RECTANGLE', 'ELLIPSE', 'LINE', 'POLYGON', 'STAR', 'BOOLEAN_OPERATION']
+  const pending = [root]
+  let visited = 0, count = 0
+  while (pending.length) {
+    const node = pending.pop()
+    if (node.removed || ++visited > LAYOUT_VECTOR_NATIVE_NODES ||
+      Array.isArray(node.fills) && node.fills.some(paint => paint.type === 'IMAGE')) {
+      throw new Error('Figma 返回了无效或已栅格化的 SVG 图层')
+    }
+    if (recordCreation) recordBridgeActivity(node, {created: true})
+    if (node.children?.length) {
+      if (!['FRAME', 'GROUP', 'BOOLEAN_OPERATION'].includes(node.type)) throw new Error('Figma 返回了无效的 SVG 结构')
+      if (pending.length + node.children.length + visited > LAYOUT_VECTOR_NATIVE_NODES) throw new Error('SVG 图层过于复杂')
+      pending.push(...node.children)
+      continue
+    }
+    if (!editable.includes(node.type) || ![node.width, node.height].every(Number.isFinite) ||
+      node.width < 0 || node.height < 0 || node.width + node.height === 0 ||
+      (node.type === 'VECTOR' && !node.vectorPaths?.some(path => typeof path.data === 'string' && path.data.trim()) &&
+        !(node.vectorNetwork?.vertices?.length >= 2))) throw new Error('Figma 未返回可编辑的 SVG 形状')
+    count++
+  }
+  return count
+}
+
+function readLayoutReceipt(nodes, specs, parent, imageHashes, rootSpec) {
   const ids = new Set()
+  const verifyAssets = imageHashes.size > 0 || specs.some(spec => spec.vectorId)
   return nodes.map((node, index) => {
     const { id, name, type, clipsContent, width, height } = node
     const spec = specs[index]
     const receipt = { id, name, type, ...(spec.clipsContent !== undefined && { clipsContent, width, height }) }
-    if (!imageHashes.size) return receipt
+    if (!verifyAssets) return receipt
     const actualParent = node.parent
     const expectedParent = index === 0 ? parent : nodes[spec.parentIndex]
     if (!id || ids.has(id) || node.removed || actualParent?.id !== expectedParent.id || name !== spec.name || type !== spec.type) {
-      throw new Error('Figma 图层或父级回读与网页图片布局不匹配')
+      throw new Error('Figma 图层或父级回读与网页素材布局不匹配')
     }
     ids.add(id)
     receipt.parentId = actualParent.id
@@ -1653,6 +1738,13 @@ function readLayoutReceipt(nodes, specs, parent, imageHashes) {
       if (!paint || paint.type !== 'IMAGE' || !paint.imageHash || paint.imageHash !== imageHashes.get(spec.imageId) ||
           paint.scaleMode !== spec.imageScaleMode) throw new Error('Figma 未应用网页图片填充')
       Object.assign(receipt, { imageId: spec.imageId, imageHash: paint.imageHash, imageScaleMode: paint.scaleMode })
+    }
+    if (spec.vectorId) {
+      if (!Array.isArray(node.fills) || node.fills.length ||
+        !layoutMeasurementMatches(node, index === 0 ? rootSpec : spec, ['x', 'y', 'width', 'height'])) {
+        throw new Error('Figma 未确认网页 SVG 的几何或透明画框')
+      }
+      Object.assign(receipt, {vectorId: spec.vectorId, vectorNodeCount: vectorEditableCount(node), width, height})
     }
     return receipt
   })
@@ -1692,17 +1784,20 @@ async function applyCreateLayout(command) {
     }
     for (const spec of specs) {
       let node
-      if (spec.type === 'FRAME') node = figma.createFrame()
+      if (spec.vectorId) node = figma.createNodeFromSvg(spec.vectorSvg)
+      else if (spec.type === 'FRAME') node = figma.createFrame()
       else if (spec.type === 'RECTANGLE') node = figma.createRectangle()
       else node = figma.createText()
-      recordBridgeActivity(node, {created: true})
+      if (!node) throw new Error('Figma 未返回新图层')
       nodes.push(node)
+      if (spec.vectorId) vectorEditableCount(node, {recordCreation: true})
+      else recordBridgeActivity(node, {created: true})
       configureLayoutNode(node, spec, spec.type === 'TEXT' ? fonts.get(spec.fontWeight ?? 'regular') : undefined,
         imageHashes.get(spec.imageId))
-      placeLayoutNode(node, nodes[spec.parentIndex] || staging, spec)
+      placeLayoutNode(node, nodes[spec.parentIndex] || staging, spec, Boolean(spec.vectorId))
     }
     placeLayoutNode(nodes[0], parent, rootSpec, true)
-    receiptNodes = readLayoutReceipt(nodes, specs, parent, imageHashes)
+    receiptNodes = readLayoutReceipt(nodes, specs, parent, imageHashes, rootSpec)
     staging.remove()
     staging = undefined
     if (typeof figma.commitUndo === 'function') figma.commitUndo()

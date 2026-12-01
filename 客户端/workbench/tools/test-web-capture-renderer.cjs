@@ -209,6 +209,59 @@ async function test(){
       assert.ok(backgroundResult.warnings.includes(warning),warning);
     const narrow=await capture({...backgrounds,width:400});
     assert.deepEqual(narrow.imageUrls,[cdn.url,relocated.url,address+'/narrow.png',selectedPicture.url]);
+    const vectorURL=address+'/art.svg',badVectorURL=address+'/doctype.svg';
+    const vectorSource=`<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 24" width="36" height="24">
+      <path d="M0 0 L36 0 L36 24 Z" fill="#334455"/><rect x="1" y="2" width="9" height="6" stroke="#ff9900" stroke-width="2"/>
+      <circle cx="15" cy="10" r="3" fill="#fe01ab" visibility="hidden"/>
+      </svg>`;
+    const vectorPage={url:page.url,width:1000,html:`<!doctype html><style>
+      body{margin:0} .glyph { color:#123456;display:block }
+      #cover-vector { width:96px; height:60px; object-fit:cover;display:block }
+      #contain-vector { width:100px; height:60px; object-fit:contain;display:block }
+      </style><main>
+      <svg class="glyph" aria-label="Inline vector" width="120" height="80" viewBox="0 0 30 20" onload="fetch('${address}/svg-event')">
+        <defs><linearGradient id="unused"/></defs><script>fetch('${address}/svg-script')</script>
+        <g transform="translate(2 3)" fill="currentColor"><path d="M0 0 L10 0 L5 10 Z"/>
+          <circle cx="17" cy="8" r="4" style="fill:#77bbdd;opacity:.6"/>
+          <rect display="none" width="8" height="8" fill="#fe01ab"/></g></svg>
+      <svg aria-label="Invalid gradient" width="20" height="20" viewBox="0 0 20 20"><rect width="20" height="20" fill="url(#missing)"/></svg>
+      <svg aria-label="Invalid reference" width="20" height="20" viewBox="0 0 20 20"><use href="${address}/reference.svg#item"/></svg>
+      <svg aria-label="Invalid structure" width="20" height="20" viewBox="0 0 20 20"><foreignObject><img src="${address}/foreign"/></foreignObject></svg>
+      <svg aria-label="Invalid non-scaling stroke" width="20" height="20" viewBox="0 0 20 20"><path d="M0 0 L20 20" stroke="#112233" vector-effect="non-scaling-stroke"/></svg>
+      <img id="cover-vector" alt="External cover" src="/art.svg"><img id="contain-vector" alt="External contain" src="/art.svg">
+      <img alt="External natural" src="/art.svg"><img alt="External blocked" src="/doctype.svg">
+      </main>`};
+    const optOut=await capture(vectorPage);
+    assert.ok(!flatten(optOut.nodes).some(node=>node.vector));
+    await assert.rejects(capture({...vectorPage,images:[{url:vectorURL,vectorSource}]}),/未启用矢量捕获/);
+    const measuredVectors=await capture({...vectorPage,includeVectors:true,images:[{url:vectorURL,vectorSource},
+      {url:badVectorURL,vectorSource:'<!DOCTYPE svg>'+vectorSource.replace(/^<\?xml[^?]*\?>/,'')}]});
+    assert.deepEqual(measuredVectors.imageUrls,[vectorURL,badVectorURL]);
+    const vectors=flatten(measuredVectors.nodes).filter(node=>node.vector);
+    assert.deepEqual(vectors.map(node=>[node.name,node.type,node.width,node.height,node.vector.preserveAspectRatio]),[
+      ['Inline vector','FRAME',120,80,'xMidYMid meet'],['External cover','FRAME',96,60,'xMidYMid slice'],
+      ['External contain','FRAME',100,60,'xMidYMid meet'],['External natural','FRAME',36,24,'none'],
+    ]);
+    const inline=vectors[0];
+    const [vectorGroup]=inline.vector.children;
+    assert.equal(vectorGroup.tag,'g');
+    assert.equal(vectorGroup.attrs.transform,'matrix(1, 0, 0, 1, 2, 3)');
+    assert.equal(vectorGroup.children[0].attrs.fill,'#123456');
+    assert.equal(vectorGroup.children[1].attrs.opacity,'0.6');
+    assert.deepEqual(vectors[1].vector.viewBox,[0,0,36,24]);
+    assert.ok(measuredVectors.warnings.some(text=>text.includes('部分 SVG 包含无法还原')));
+    assert.ok(measuredVectors.warnings.includes('已忽略 SVG 中的脚本和事件'));
+    const {serializeCaptureVector}=await import('../../../网页端/workbench/frontend-tools/web-capture-vector.mjs');
+    for(const node of vectors){
+      const safe=serializeCaptureVector(node.vector,node);
+      assert.ok(safe.startsWith('<svg'));
+      assert.doesNotMatch(safe,/href|url\(|onload|<script|<image/i);
+      assert.doesNotMatch(safe,/#fe01ab/);
+    }
+    const vectorHeavy=await capture({...vectorPage,includeVectors:true,
+      html:'<svg width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>'.repeat(13)});
+    assert.equal(flatten(vectorHeavy.nodes).filter(node=>node.vector).length,12);
+    assert.ok(vectorHeavy.warnings.includes('最多捕获 12 个符合条件的可编辑 SVG'));
     assert.deepEqual(requests,[]);
 
     const controller=new AbortController();

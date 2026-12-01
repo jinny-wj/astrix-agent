@@ -5,6 +5,7 @@ const {createHash,randomUUID}=require('node:crypto');
 const maxHTMLBytes=2*1024*1024;
 const maxCSSBytes=512*1024;
 const maxImageBytes=512*1024;
+const maxVectorSourceBytes=128*1024;
 const maxImageBatchBytes=2*1024*1024;
 const maxImagePixels=16_777_216;
 const pngSignature=Buffer.from([137,80,78,71,13,10,26,10]);
@@ -49,7 +50,7 @@ function jpegSize(bytes){
   return null;
 }
 
-function normalizeImages(rows,page){
+function normalizeImages(rows,page,includeVectors){
   if(!Array.isArray(rows)||rows.length>4)throw fail('最多捕获 4 张网页图片');
   const seen=new Set();
   let totalBytes=0,totalPixels=0;
@@ -61,6 +62,14 @@ function normalizeImages(rows,page){
       (page.protocol==='https:'&&url.protocol!=='https:')||url.username||url.password||
       url.href.length>2048||seen.has(url.href))
       throw fail('网页图片地址与当前捕获不兼容');
+    seen.add(url.href);
+    if(row.vectorSource!==undefined){
+      if(!includeVectors||typeof row.vectorSource!=='string'||!row.vectorSource.trim())throw fail('网页 SVG 输入无效或未启用矢量捕获');
+      const size=Buffer.byteLength(row.vectorSource);
+      totalBytes+=size;
+      if(size>maxVectorSourceBytes||totalBytes>maxImageBatchBytes)throw fail('网页 SVG 超出可导入容量',413);
+      return {url:url.href,vectorSource:row.vectorSource};
+    }
     const {id,contentType,width,height,base64}=row;
     if(!/^[a-f0-9]{64}$/.test(id)||!['image/png','image/jpeg'].includes(contentType)||
       ![width,height].every(size=>Number.isInteger(size)&&size>=1&&size<=4096)||
@@ -75,7 +84,6 @@ function normalizeImages(rows,page){
     if(bytes.toString('base64')!==base64||createHash('sha256').update(bytes).digest('hex')!==id||
       size?.width!==width||size.height!==height)
       throw fail('网页图片校验失败或包含动画');
-    seen.add(url.href);
     return {url:url.href,id,width,height,dataURL:'data:'+contentType+';base64,'+base64};
   });
 }
@@ -105,8 +113,18 @@ function normalizeCaptureInput(input){
     return {url:stylesheet.href,baseUrl:base.href,css:row.css};
   });
   if(cssBytes>maxCSSBytes)throw fail('样式表合计超过 512 KB',413);
-  const images=normalizeImages(input.images??[],page);
-  return {html:input.html,url:page.href,width:input.width,stylesheets:safeStylesheets,images};
+  if(input.includeVectors!==undefined&&typeof input.includeVectors!=='boolean')throw fail('矢量捕获选项无效');
+  const includeVectors=input.includeVectors===true;
+  const images=normalizeImages(input.images??[],page,includeVectors);
+  return {html:input.html,url:page.href,width:input.width,stylesheets:safeStylesheets,images,includeVectors};
+}
+
+const vectorSizingPrefix='data:image/svg+xml;charset=utf-8,';
+function isVectorSizingPlaceholder(url){
+  if(!url.startsWith(vectorSizingPrefix)||url.length>512)return false;
+  let xml;
+  try{xml=decodeURIComponent(url.slice(vectorSizingPrefix.length));}catch{return false;}
+  return /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"(?: width="[\d.e+-]+")?(?: height="[\d.e+-]+")?(?: viewBox="[-\d.e+]+ [-\d.e+]+ [-\d.e+]+ [-\d.e+]+")?\/>$/.test(xml);
 }
 
 // Runs in a fresh sandboxed Chromium world. Untrusted markup is parsed only in
@@ -131,12 +149,18 @@ async function captureLayout(input){
   const markerOffset=Math.floor(Math.random()*100000)+1000;
   const decodedImages=new Map();
   const decodedBackgrounds=new Map();
+  const inlineVectors=new Map(),decodedVectors=new Map(),vectorAssets=new Map();
+  const vectorNamespace='http://www.w3.org/2000/svg';
+  const vectorWarning='部分 SVG 包含无法还原的结构、引用或效果，已跳过';
+  const vectorLimit='最多捕获 12 个符合条件的可编辑 SVG';
   const warnings=new Set();
   const page=new URL(input.url);
   const parsedOrigin=page.origin;
   const title=source.content.querySelector('title')?.textContent.trim().slice(0,160)||new URL(input.url).hostname;
   const htmlNamespace='http://www.w3.org/1999/xhtml';
   const resourcePattern=/(?:^|[^\w-])(?:url|(?:-webkit-)?image-set|image|src)\s*\(/i;
+  const vectorEffectNames=new Set(['fill','stroke','filter','mask','mask-image','clip-path','marker','marker-start','marker-mid','marker-end','vector-effect']);
+  const unsafeVectorStyle=`--astrix-unsafe-vector-${markerOffset}`;
   // img-src permits only data URLs at the document level. Remove CSS resource
   // values before any authored stylesheet or element enters the live document,
   // including escaped URL functions and substitutions through custom properties.
@@ -175,6 +199,7 @@ async function captureLayout(input){
     }
     for(const key of [...declarations]){
       if(containsResource(declarations.getPropertyValue(key))){
+        if(input.includeVectors&&vectorEffectNames.has(key))declarations.setProperty(unsafeVectorStyle,'1','important');
         declarations.removeProperty(key);
         warnings.add('渐变和背景图片未重建');
       }
@@ -233,6 +258,145 @@ async function captureLayout(input){
     if(approved)installStyle(approved.css,element.getAttribute('media'),approved.baseUrl);
     else warnings.add('部分样式表未加载');
   }
+  const vectorDimensions={g:[],path:[],rect:['x','y','width','height','rx','ry'],circle:['cx','cy','r'],
+    ellipse:['cx','cy','rx','ry'],line:['x1','y1','x2','y2'],polyline:[],polygon:[]};
+  const vectorNumber='[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?';
+  const vectorNumberPattern=new RegExp('^'+vectorNumber+'$');
+  const vectorListPattern=new RegExp(vectorNumber,'g');
+  const pathTokenPattern=new RegExp('[AaCcHhLlMmQqSsTtVvZz]|'+vectorNumber,'g');
+  const pathArity={a:7,c:6,h:1,l:2,m:2,q:4,s:4,t:2,v:1,z:0};
+  const transformArity={matrix:[6],translate:[1,2],scale:[1,2],rotate:[1,3],skewX:[1],skewY:[1]};
+  const vectorPaint=['fill','stroke','color','display','visibility','opacity','fill-opacity','stroke-opacity','stroke-width','fill-rule',
+    'stroke-linecap','stroke-linejoin','stroke-miterlimit','stroke-dasharray','stroke-dashoffset'];
+  const vectorMetadata=new Set(['title','desc','metadata','defs']);
+  const normalizedVectorNumber=value=>typeof value==='string'&&value.length<=32&&vectorNumberPattern.test(value)&&
+    Math.abs(Number(value))<=100000?String(Number(value)):null;
+  function numericVectorList(value){
+    if(typeof value!=='string'||value.length>8192)return null;
+    const values=value.match(vectorListPattern);
+    if(!values?.length||values.join('')!==value.replace(/[\s,]/g,'')||values.some(item=>normalizedVectorNumber(item)===null))return null;
+    return values.map(Number);
+  }
+  function validVectorPath(value){
+    if(typeof value!=='string'||!value.length||value.length>8192)return false;
+    const tokens=value.match(pathTokenPattern);
+    if(!tokens||!/^[Mm]$/.test(tokens[0])||tokens.join('')!==value.replace(/[\s,]/g,''))return false;
+    for(let index=0;index<tokens.length;){
+      const arity=pathArity[tokens[index++].toLowerCase()];
+      if(arity===undefined)return false;
+      const start=index;
+      while(index<tokens.length&&vectorNumberPattern.test(tokens[index])){
+        if(normalizedVectorNumber(tokens[index])===null)return false;
+        if(arity===7&&[3,4].includes((index-start)%7)&&!['0','1'].includes(tokens[index]))return false;
+        index++;
+      }
+      if(arity===0?index!==start:index===start||(index-start)%arity!==0)return false;
+    }
+    return true;
+  }
+  function validVectorTransform(value){
+    if(typeof value!=='string'||!value.length||value.length>1024)return false;
+    const parser=/\s*([a-zA-Z]+)\(([^()]*)\)\s*,?\s*/gy;
+    let offset=0;
+    while(offset<value.length){
+      parser.lastIndex=offset;
+      const match=parser.exec(value),params=match&&numericVectorList(match[2]);
+      if(!match||!params||!Object.hasOwn(transformArity,match[1])||!transformArity[match[1]].includes(params.length))return false;
+      offset=parser.lastIndex;
+    }
+    return true;
+  }
+  function copyVectorAttributes(original,clean){
+    if([...original.attributes].some(({name})=>/^on/i.test(name)))warnings.add('已忽略 SVG 中的脚本和事件');
+    if(original.hasAttribute('href')||original.hasAttribute('xlink:href'))return false;
+    for(const key of vectorEffectNames){
+      const value=original.getAttribute(key)?.trim();
+      if(value&&(['fill','stroke'].includes(key)?containsResource(value):value!=='none'))return false;
+    }
+    copyAttrs(original,clean);
+    for(const key of vectorPaint){
+      const value=original.getAttribute(key)?.trim();
+      if(value&&value.length<=512)clean.setAttribute(key,value);
+    }
+    const transform=original.getAttribute('transform')?.trim();
+    if(transform){
+      if(!validVectorTransform(transform))return false;
+      clean.setAttribute('transform',transform);
+    }
+    return true;
+  }
+  function safeVectorRoot(original){
+    if(original?.namespaceURI!==vectorNamespace||original.localName!=='svg')return null;
+    const rawViewBox=original.getAttribute('viewBox');
+    const viewBox=rawViewBox===null?null:numericVectorList(rawViewBox);
+    if(rawViewBox!==null&&(!viewBox||viewBox.length!==4||viewBox[2]<=0||viewBox[3]<=0))return null;
+    const aspect=original.getAttribute('preserveAspectRatio')?.trim().replace(/\s+/g,' ');
+    const preserveAspectRatio=aspect===undefined||aspect==='xMidYMid'?'xMidYMid meet':aspect;
+    if(!['none','xMidYMid meet','xMidYMid slice'].includes(preserveAspectRatio))return null;
+    const root=document.createElementNS(vectorNamespace,'svg');
+    if(!copyVectorAttributes(original,root))return null;
+    if(viewBox)root.setAttribute('viewBox',viewBox.join(' '));
+    root.setAttribute('preserveAspectRatio',preserveAspectRatio);
+    const size=key=>{
+      const value=normalizedVectorNumber(original.getAttribute(key)?.trim().replace(/px$/i,''));
+      return Number(value)>0?value:null;
+    };
+    let elements=0;
+    function reconstruct(node,parent,depth){
+      if(node.namespaceURI!==vectorNamespace)return false;
+      const tag=node.localName;
+      if(vectorMetadata.has(tag))return true;
+      if(tag==='script'){warnings.add('已忽略 SVG 中的脚本和事件');return true;}
+      if(depth>8||++elements>64||!Object.hasOwn(vectorDimensions,tag))return false;
+      const child=document.createElementNS(vectorNamespace,tag);
+      if(!copyVectorAttributes(node,child))return false;
+      for(const key of vectorDimensions[tag]){
+        if(!node.hasAttribute(key))continue;
+        const value=normalizedVectorNumber(node.getAttribute(key).trim());
+        if(value===null||['width','height','r','rx','ry'].includes(key)&&Number(value)<0)return false;
+        child.setAttribute(key,value);
+      }
+      if(tag==='path'){
+        const path=node.getAttribute('d')?.trim();
+        if(!validVectorPath(path))return false;
+        child.setAttribute('d',path);
+      }else if(tag==='polyline'||tag==='polygon'){
+        const points=numericVectorList(node.getAttribute('points'));
+        if(!points||points.length<4||points.length%2)return false;
+        child.setAttribute('points',points.join(' '));
+      }
+      if(tag==='g'){
+        for(const member of node.children)if(!reconstruct(member,child,depth+1))return false;
+      }else if(node.children.length&&[...node.children].some(member=>!vectorMetadata.has(member.localName)))return false;
+      parent.append(child);
+      return true;
+    }
+    for(const child of original.children)if(!reconstruct(child,root,1))return null;
+    if(!root.children.length)return null;
+    const label=(original.getAttribute('aria-label')||original.querySelector(':scope > title')?.textContent||original.id||'SVG 矢量').trim().slice(0,100);
+    return {root,viewBox,preserveAspectRatio,width:size('width'),height:size('height'),label:label||'SVG 矢量',elements};
+  }
+  function preparedExternalVector(asset){
+    if(vectorAssets.has(asset.url))return vectorAssets.get(asset.url);
+    const xml=asset.vectorSource.replace(/^\s*<\?xml\s[^?]*\?>/i,'');
+    const record=/<!\s*(?:doctype|entity)\b|<\?/i.test(xml)?null:safeVectorRoot(new DOMParser().parseFromString(xml,'image/svg+xml').documentElement);
+    vectorAssets.set(asset.url,record);
+    if(!record){warnings.add(vectorWarning);return null;}
+    // An isolated shadow tree resolves presentation attributes without the
+    // webpage's selectors or stylesheets changing an externally embedded SVG.
+    const shelf=document.createElement('div');
+    shelf.style.cssText='all:initial!important;position:fixed!important;inset:0 auto auto 0!important;'+
+      'width:0!important;height:0!important;overflow:hidden!important;opacity:0!important;pointer-events:none!important';
+    shelf.style.setProperty(unsafeVectorStyle,'0','important');
+    shelf.attachShadow({mode:'closed'}).append(record.root);
+    document.body.append(shelf);
+    return record;
+  }
+  function vectorSizingSource({viewBox,width,height}){
+    const xml=`<svg xmlns="${vectorNamespace}"${width?` width="${width}"`:''}${height?` height="${height}"`:''}`+
+      `${viewBox?` viewBox="${viewBox.join(' ')}"`:''}/>`;
+    return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(xml);
+  }
   function deterministicSrcset(value){
     return /^([^\s,]+)(?:\s+1(?:\.0+)?x)?$/.exec(value.trim())?.[1];
   }
@@ -247,7 +411,7 @@ async function captureLayout(input){
         const media=candidate.getAttribute('media');
         if(media&&!window.matchMedia(media).matches)continue;
         const type=candidate.getAttribute('type')?.trim().toLowerCase();
-        if(type&&!['image/png','image/jpeg'].includes(type)){responsiveWarning();return;}
+        if(type&&!['image/png','image/jpeg',...(input.includeVectors?['image/svg+xml']:[])].includes(type)){responsiveWarning();return;}
         src=deterministicSrcset(candidates);
         if(!src){responsiveWarning();return;}
         break;
@@ -282,6 +446,12 @@ async function captureLayout(input){
     const tag=node.localName;
     if(tag==='link'){addStylesheet(node);return;}
     if(tag==='style'&&node.namespaceURI===htmlNamespace){installStyle(node.textContent,node.getAttribute('media'));return;}
+    if(tag==='svg'&&node.namespaceURI===vectorNamespace&&input.includeVectors){
+      const record=inlineVectors.size<24?safeVectorRoot(node):null;
+      if(record){inlineVectors.set(record.root,record);parent.append(record.root);}
+      else warnings.add(inlineVectors.size>=24?vectorLimit:vectorWarning);
+      return;
+    }
     if(node.namespaceURI!==htmlNamespace||omitted.has(tag)){
       if(['svg','audio','video','canvas','iframe'].includes(tag))warnings.add('矢量、视频和嵌入内容未导入');
       return;
@@ -356,6 +526,14 @@ async function captureLayout(input){
     const asset=images.get(url);
     if(!asset){warnings.add('部分网页图片未加载');return;}
     if(activeImages.length>=59)return;
+    if(asset.vectorSource){
+      if(background){warnings.add('网页 SVG 背景未纳入矢量捕获');return;}
+      const vector=preparedExternalVector(asset);
+      if(!vector)return;
+      element.src=vectorSizingSource(vector);
+      activeImages.push({element,probe:element,vector});
+      return;
+    }
     const probe=background?new Image():element;
     probe.src=asset.dataURL;
     activeImages.push({element,probe,asset,background});
@@ -378,9 +556,20 @@ async function captureLayout(input){
     }
     if(picture)loadApprovedImage(element,picture);
   }
+  for(const record of [...inlineVectors.values(),...vectorAssets.values()]){
+    if(!record)continue;
+    record.animated=[record.root,...record.root.querySelectorAll('*')].some(element=>getComputedStyle(element)
+      .animationName.split(',').some(name=>name.trim()!=='none'));
+    if(inlineVectors.has(record.root)&&unsupportedImageMotion(record.root))record.animated=true;
+  }
   installStyle('*,*::before,*::after { animation: none !important; transition: none !important; }');
-  await Promise.all(activeImages.map(async({element,probe,asset,background})=>{
+  await Promise.all(activeImages.map(async({element,probe,asset,background,vector})=>{
     try{await probe.decode();}catch{warnings.add('部分网页图片无法解码');return;}
+    if(vector){
+      if(probe.naturalWidth>0&&probe.naturalHeight>0)decodedVectors.set(element,{vector,width:probe.naturalWidth,height:probe.naturalHeight});
+      else warnings.add(vectorWarning);
+      return;
+    }
     if(probe.naturalWidth!==asset.width||probe.naturalHeight!==asset.height){
       warnings.add('部分网页图片实际尺寸未通过核对');
       return;
@@ -394,7 +583,7 @@ async function captureLayout(input){
     warnings.add('已捕获页面前 12000 像素');
   const nodes=[];
   const range=document.createRange();
-  let count=0,textLength=0,layerLimit=false;
+  let count=0,textLength=0,layerLimit=false,vectorCount=0,vectorBytes=0;
   const round=value=>Math.round(value*100)/100;
   const limit=value=>Math.min(100000,Math.max(-100000,value));
   function box(rect){
@@ -489,6 +678,123 @@ async function captureLayout(input){
     const cornerRadius=round(Math.min(10000,parseFloat(radii[0]),rect.width/2,rect.height/2));
     return cornerRadius>0?{cornerRadius}:{};
   }
+  function vectorColor(value){
+    if(value==='none')return value;
+    if(!CSS.supports('color',value))return null;
+    colorContext??=document.createElement('canvas').getContext('2d',{willReadFrequently:true});
+    if(!colorContext)return null;
+    colorContext.clearRect(0,0,1,1);
+    colorContext.fillStyle=value;
+    colorContext.fillRect(0,0,1,1);
+    const [r,g,b,a]=colorContext.getImageData(0,0,1,1).data;
+    return '#'+(a===255?[r,g,b]:[r,g,b,a]).map(part=>part.toString(16).padStart(2,'0')).join('');
+  }
+  function unsupportedVectorStyle(style){
+    return style.getPropertyValue(unsafeVectorStyle).trim()==='1'||style.mixBlendMode!=='normal'||
+      style.animationName.split(',').some(name=>name.trim()!=='none')||
+      ['filter','clipPath','maskImage','markerStart','markerMid','markerEnd','vectorEffect']
+        .some(key=>style[key]&&style[key]!=='none');
+  }
+  function vectorNodeAttributes(element,style){
+    const tag=element.localName,attrs={};
+    for(const key of vectorDimensions[tag]){
+      const computed=style.getPropertyValue(key).trim(),source=element.getAttribute(key);
+      if(!source&&(!computed||['0px','auto'].includes(computed)))continue;
+      const value=normalizedVectorNumber((computed&&computed!=='auto'?computed:source)?.replace(/px$/i,''));
+      if(value===null)return null;
+      attrs[key]=value;
+    }
+    if(tag==='polyline'||tag==='polygon')attrs.points=element.getAttribute('points');
+    if(tag==='path'){
+      const computed=style.getPropertyValue('d');
+      const path=/^path\("([A-Za-z\d.e+,\-\s]+)"\)$/.exec(computed)?.[1]||element.getAttribute('d');
+      if(!validVectorPath(path))return null;
+      attrs.d=path;
+    }
+    if(style.transform!=='none'){
+      if(style.transformOrigin!=='0px 0px'||!validVectorTransform(style.transform))return null;
+      attrs.transform=style.transform;
+    }
+    if([style.translate,style.rotate,style.scale].some(value=>value&&value!=='none'))return null;
+    for(const key of ['fill','stroke']){
+      const color=vectorColor(style[key]);
+      if(color===null)return null;
+      attrs[key]=color;
+    }
+    for(const [key,defaultValue] of [['opacity','1'],['fill-opacity','1'],['stroke-opacity','1'],['stroke-width','1'],
+      ['stroke-miterlimit','4'],['stroke-dashoffset','0']]){
+      const value=normalizedVectorNumber(style.getPropertyValue(key).trim().replace(/px$/i,''));
+      if(value===null)return null;
+      if(value!==defaultValue)attrs[key]=value;
+    }
+    for(const [key,defaultValue,allowedValues] of [['fill-rule','nonzero',['evenodd','nonzero']],
+      ['stroke-linecap','butt',['round','square','butt']],['stroke-linejoin','miter',['round','bevel','miter']]]){
+      const value=style.getPropertyValue(key).trim();
+      if(!allowedValues.includes(value))return null;
+      if(value!==defaultValue)attrs[key]=value;
+    }
+    const dash=style.getPropertyValue('stroke-dasharray').trim();
+    if(dash!=='none'){
+      const entries=numericVectorList(dash.replace(/px\b/g,''));
+      if(!entries||entries.some(value=>value<0))return null;
+      attrs['stroke-dasharray']=entries.join(' ');
+    }
+    return attrs;
+  }
+  function vectorGeometry(record,viewBox,preserveAspectRatio){
+    const rootStyle=getComputedStyle(record.root);
+    if(record.animated||unsupportedVectorStyle(rootStyle)||rootStyle.transform!=='none')return null;
+    function read(element){
+      const style=getComputedStyle(element),tag=element.localName;
+      if(style.display==='none'||(tag!=='g'&&style.visibility!=='visible')||Number(style.opacity)===0)return null;
+      if(unsupportedVectorStyle(style))throw new Error('Unsupported SVG style');
+      const attrs=vectorNodeAttributes(element,style);
+      if(!attrs)throw new Error('Unsupported SVG attributes');
+      const children=tag==='g'?[...element.children].map(read).filter(Boolean):null;
+      if(children&&!children.length)return null;
+      return {tag,attrs,...(children&&{children})};
+    }
+    try{
+      let children=[...record.root.children].map(read).filter(Boolean);
+      const rootOpacity=normalizedVectorNumber(rootStyle.opacity);
+      if(!children.length||rootOpacity===null||rootOpacity==='0')return null;
+      if(rootOpacity!=='1'){
+        if(record.elements>=64||function deep(nodes,depth){return depth>=8||nodes.some(node=>node.children&&deep(node.children,depth+1));}(children,1))return null;
+        children=[{tag:'g',attrs:{opacity:rootOpacity},children}];
+      }
+      return {viewBox,preserveAspectRatio,children};
+    }catch{return null;}
+  }
+  function emitVector(record,viewBox,preserveAspectRatio,rect,name,anchor,output){
+    if(vectorCount>=12){warnings.add(vectorLimit);return;}
+    if(!rect||viewBox.some(value=>!Number.isFinite(value)||Math.abs(value)>100000)||viewBox[2]<=0||viewBox[3]<=0){warnings.add(vectorWarning);return;}
+    const vector=vectorGeometry(record,viewBox,preserveAspectRatio);
+    if(!vector){warnings.add(vectorWarning);return;}
+    const bytes=JSON.stringify(vector).length;
+    if(vectorBytes+bytes>384*1024){warnings.add('部分 SVG 超过矢量容量限制');return;}
+    if(push(output,{type:'FRAME',name,...geometry(rect,anchor),vector})){
+      vectorCount++;
+      vectorBytes+=bytes;
+    }
+  }
+  function externalVectorLayer(element,record,rect,style,anchor,output){
+    let imageBox=box(elementBox(rect,style,'content-box'));
+    if(!imageBox)return;
+    const {vector,width,height}=record;
+    const viewBox=vector.viewBox||[0,0,width,height];
+    if(style.objectPosition!=='50% 50%'||corner(imageBox,style).cornerRadius||
+      Math.abs(width*viewBox[3]/viewBox[2]-height)>1){warnings.add(vectorWarning);return;}
+    let aspect='xMidYMid meet';
+    if(style.objectFit==='fill')aspect='none';
+    else if(style.objectFit==='cover')aspect='xMidYMid slice';
+    else if(style.objectFit==='none'||style.objectFit==='scale-down'){
+      if(width<=imageBox.width&&height<=imageBox.height){
+        imageBox={left:imageBox.left+(imageBox.width-width)/2,top:imageBox.top+(imageBox.height-height)/2,width,height};
+      }else if(style.objectFit==='none'){warnings.add(vectorWarning);return;}
+    }
+    const name=(element.getAttribute('alt')||element.getAttribute('aria-label')||element.id||vector.label).trim().slice(0,100)||'SVG 矢量';
+    emitVector(vector,viewBox,aspect,imageBox,name,anchor,output);
+  }
   function imageLayer(element,asset,rect,style,anchor,transformed,output){
     if(transformed){
       warnings.add('包含动画或 CSS 变形的图片未纳入捕获');
@@ -535,8 +841,18 @@ async function captureLayout(input){
     if(style.display==='none'||Number(style.opacity)===0||style.contentVisibility==='hidden')return;
     const transformed=ancestorTransformed||[style.transform,style.translate,style.rotate,style.scale,style.perspective]
       .some(value=>value&&value!=='none')||(Number(style.zoom)>0&&Number(style.zoom)!==1);
-    const measuredRect=style.visibility==='visible'?element.getBoundingClientRect():null;
+    const inline=inlineVectors.get(element);
+    const measuredRect=style.visibility==='visible'||inline?element.getBoundingClientRect():null;
     const rect=box(measuredRect);
+    if(inline){
+      if(!rect)return;
+      if(transformed||motionCache.get(element))warnings.add(vectorWarning);
+      else{
+        const drawing=box(elementBox(rect,style,'content-box'));
+        if(drawing)emitVector(inline,inline.viewBox||[0,0,drawing.width,drawing.height],inline.preserveAspectRatio,drawing,inline.label,anchor,output);
+      }
+      return;
+    }
     const color=rect&&rgb(style.backgroundColor);
     const fill=element===document.body&&!htmlFill?undefined:color;
     const sourceBackground=backgroundMarkers.get(style.backgroundImage);
@@ -564,6 +880,11 @@ async function captureLayout(input){
     }
     const asset=decodedImages.get(element);
     if(asset&&rect)imageLayer(element,asset,rect,style,relativeTo,transformed,children);
+    const vector=decodedVectors.get(element);
+    if(vector&&rect){
+      if(transformed)warnings.add(vectorWarning);
+      else externalVectorLayer(element,vector,rect,style,relativeTo,children);
+    }
     for(let child=element.firstChild;child;child=child.nextSibling){
       if(count>=maxNodes){layerLimit=true;break;}
       if(child.nodeType===Node.TEXT_NODE)addText(child,style,relativeTo,children);
@@ -585,6 +906,7 @@ function createWebCaptureRenderer({BrowserWindow,session}){
   let busy=false;
   let partition;
   let allowedImages=new Set();
+  let allowVectorSizing=false;
   function getSession(){
     if(partition)return partition;
     partition=session.fromPartition('astrix-web-capture-'+randomUUID(),{cache:false});
@@ -593,7 +915,7 @@ function createWebCaptureRenderer({BrowserWindow,session}){
     partition.setDevicePermissionHandler(()=>false);
     partition.webRequest.onBeforeRequest((details,callback)=>{
       const mainPage=details.resourceType==='mainFrame'&&details.url===capturePage;
-      const asset=details.resourceType==='image'&&allowedImages.has(details.url);
+      const asset=details.resourceType==='image'&&(allowedImages.has(details.url)||allowVectorSizing&&isVectorSizingPlaceholder(details.url));
       callback({cancel:!mainPage&&!asset});
     });
     partition.on('will-download',event=>event.preventDefault());
@@ -604,7 +926,8 @@ function createWebCaptureRenderer({BrowserWindow,session}){
     if(busy)throw fail('正在捕获另一个网页，请稍后再试',409);
     const data=normalizeCaptureInput(input);
     busy=true;
-    allowedImages=new Set(data.images.map(image=>image.dataURL));
+    allowedImages=new Set(data.images.flatMap(image=>image.dataURL?[image.dataURL]:[]));
+    allowVectorSizing=data.includeVectors;
     let window,timer,abort;
     try{
       window=new BrowserWindow({width:data.width,height:viewportHeight,useContentSize:true,show:false,skipTaskbar:true,
@@ -635,6 +958,7 @@ function createWebCaptureRenderer({BrowserWindow,session}){
       if(abort)signal?.removeEventListener('abort',abort);
       if(window&&!window.isDestroyed())window.destroy();
       allowedImages.clear();
+      allowVectorSizing=false;
       busy=false;
     }
   };

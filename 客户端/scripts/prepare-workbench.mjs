@@ -25,14 +25,14 @@ export async function stageWorkbench({layout = getLayout(), outputDir = path.joi
   const workbenchRoot = path.join(stage, 'workbench');
   const nativeRoot = path.join(stage, 'recovered');
   await fs.mkdir(stage, {recursive: true});
-  async function copy(file, target) {
+  async function copy(file, target, omitEntries) {
     const relative = slash(path.relative(stage, target));
     assertRuntimePath(relative);
     const stat = await fs.lstat(file);
     if (stat.isSymbolicLink()) throw Error('Source resource symlinks are not allowed: ' + relative);
     if (stat.isDirectory()) {
       for (const entry of (await fs.readdir(file)).sort()) {
-        if (/\.test\.(?:mjs|js|cjs)$/.test(entry) || /^ui-.*\.cjs$/.test(entry) || ['.DS_Store', 'verification-output'].includes(entry)) continue;
+        if (omitEntries?.has(entry) || /\.test\.(?:mjs|js|cjs)$/.test(entry) || /^ui-.*\.cjs$/.test(entry) || ['.DS_Store', 'verification-output'].includes(entry)) continue;
         await copy(path.join(file, entry), path.join(target, entry));
       }
     } else if (stat.isFile()) {
@@ -44,11 +44,20 @@ export async function stageWorkbench({layout = getLayout(), outputDir = path.joi
   }
   try {
     const webDestination = path.join(workbenchRoot, '网页端/workbench');
-    for (const folder of ['server', 'public', 'plugins', 'canvas', 'figma-plugin-bridge']) {
+    for (const folder of ['server', 'plugins', 'canvas', 'figma-plugin-bridge']) {
       await copy(path.join(layout.webRoot, folder), path.join(webDestination, folder));
     }
-    const figmaFilePath = 'frontend-tools/figma-file-path.mjs';
-    await copy(path.join(layout.webRoot, figmaFilePath), path.join(webDestination, figmaFilePath));
+    const designAssets = new Set(['figma-workspace.html', 'figma-workspace.js', 'figma-workspace.css',
+      'figma-file-path.mjs', 'web-capture-vector.mjs']);
+    const publicDestination = path.join(webDestination, 'public');
+    await copy(path.join(layout.webRoot, 'public'), publicDestination, designAssets);
+    for (const name of designAssets) {
+      await copy(path.join(layout.webRoot, 'frontend-tools', name), path.join(publicDestination, name));
+    }
+    for (const name of ['figma-file-path.mjs', 'web-capture-vector.mjs']) {
+      const sharedModule = path.join('frontend-tools', name);
+      await copy(path.join(layout.webRoot, sharedModule), path.join(webDestination, sharedModule));
+    }
     const desktopDestination = path.join(workbenchRoot, '客户端/workbench');
     await copy(path.join(layout.desktopRoot, 'desktop'), path.join(desktopDestination, 'desktop'));
     for (const name of ['authentic-editor-guard.cjs', 'authentic-editor-preload.cjs', 'authentic-editor-child.cjs']) {

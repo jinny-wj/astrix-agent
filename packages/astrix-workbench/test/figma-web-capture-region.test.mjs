@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
@@ -6,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createWorkbenchApplication } from '../../../网页端/workbench/server/application.mjs';
 import { createFigmaWebCapture } from '../../../网页端/workbench/server/figma-web-capture.mjs';
+import { serializeCaptureVector } from '../../../网页端/workbench/frontend-tools/web-capture-vector.mjs';
 
 const page = { url: 'https://fixture.example/page', title: 'Region fixture', width: 640, height: 360, fill: '#e7ebf1', warnings: ['Fixture warning'], nodes: [
   { type: 'FRAME', name: 'Card', x: 100, y: 40, width: 120, height: 100, fill: '#ffffff', children: [
@@ -23,16 +25,22 @@ const bridgeTarget = {
   targetKind: 'selection', targetNodeIds: ['1:1'], sessionId: 'capture-session', selectionRevision: 4,
 };
 
-function fixture() {
+function fixture({capture=page,vectorReceiptCount=1}={}) {
   let live = { ...bridgeTarget };
   let captureGate;
-  const writes = [];
+  const writes = [], executionOptions = [];
   const bridge = {
-    async execute(command) {
+    async getContext() { return live; },
+    async execute(command,options) {
       writes.push(command);
+      executionOptions.push(options);
       return { ok: true, result: {
         fileKey: live.fileKey, sessionId: live.sessionId,
-        data: { content: { nodes: command.nodes.map(({ name, type }, index) => ({ id: `8:${index}`, name, type })) } },
+        data: { content: { nodes: command.nodes.map((node, index) => ({
+          id: `8:${index}`, name:node.name, type:node.type,
+          ...(node.vector&&{vectorId:createHash('sha256').update(serializeCaptureVector(node.vector,node)).digest('hex'),
+            vectorNodeCount:vectorReceiptCount}),
+        })) } },
       } };
     },
   };
@@ -53,8 +61,8 @@ function fixture() {
   };
   const service = createFigmaWebCapture({ workspaceService, bridge });
   return {
-    writes,
-    full: () => service.preview('1', { capture: page, target: bridgeTarget }),
+    writes,executionOptions,
+    full: () => service.preview('1', { capture, target: bridgeTarget }),
     crop: (id, region = bounds, { projectId = '1', signal } = {}) => service.region(projectId, { previewId: id, region }, signal),
     submit: (id, signal) => service.importPreview('1', { previewId: id }, signal),
     holdTargetCheck() {
@@ -65,6 +73,32 @@ function fixture() {
     setTarget: updated => { live = { ...bridgeTarget, ...updated }; },
   };
 }
+
+test('cropping retains SVG identity and requires an editable native vector receipt',async()=>{
+  const vector={viewBox:[0,0,10,10],children:[{tag:'path',attrs:{d:'M0 0L10 0L5 10Z',fill:'#334455'}}]};
+  const capture={...page,nodes:[{type:'FRAME',name:'Editable icon',x:120,y:70,width:80,height:65,vector}]};
+  const live={selection:{supportsLayoutVectors:true}};
+  const f=fixture({capture});
+  await assert.rejects(f.full(),/运行新版 Astrix Bridge 导入 SVG/);
+  f.setTarget(live);
+  const preview=await f.full();
+  const vectorId=preview.nodes[0].vectorId;
+  assert.match(vectorId,/^[a-f0-9]{64}$/);
+  const cropped=await f.crop(preview.id);
+  const node=cropped.nodes[0];
+  assert.deepEqual([node.x,node.y,node.width,node.height,node.vectorId],[-10,10,80,65,vectorId]);
+  assert.equal(f.writes.length,0);
+  const result=await f.submit(cropped.id);
+  assert.deepEqual(f.executionOptions,[{allowVectors:true}]);
+  assert.equal(f.writes[0].nodes[0].clipsContent,true);
+  assert.equal(f.writes[0].nodes[1].fill,undefined);
+  assert.deepEqual(result.nodes[1],{id:'8:1',name:'Editable icon',type:'FRAME',vectorId,vectorNodeCount:1});
+
+  const unproven=fixture({capture,vectorReceiptCount:0});
+  unproven.setTarget(live);
+  const original=await unproven.full();
+  await assert.rejects(unproven.submit(original.id),{status:502});
+});
 
 test('cropping rebases only the first level and leaves partial layers editable', async () => {
   const f = fixture();

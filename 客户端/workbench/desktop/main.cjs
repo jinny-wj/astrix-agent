@@ -8,6 +8,7 @@ const { randomUUID } = require('node:crypto');
 const net = require('node:net');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { OriginalEditorManager, registerOriginalEditorSchemes } = require('./original-editor.cjs');
 const { navigateAndWait, createLocalNavigationQueue } = require('./local-navigation.cjs');
 const { createLocalServiceSupervisor } = require('./local-service-supervisor.cjs');
@@ -279,9 +280,9 @@ function installBridge() {
     }
     const senderURL=new URL(event.senderFrame.url);
     if(method!=='measure'||!canShowSurface(event)||!['/aicode-v2','/figma-workspace.html'].includes(senderURL.pathname))throw new Error('请从设计工作区打开网页捕获。');
-    const {url,width,includeImages=false}=input;
+    const {url,width,includeImages=false,includeVectors=false}=input;
     if(typeof url!=='string'||url.length>2048||!Number.isInteger(width)||width<320||width>1920)throw new Error('请填写有效的公开网页链接和预览宽度。');
-    if(typeof includeImages!=='boolean')throw new Error('网页图片选项无效。');
+    if(typeof includeImages!=='boolean'||typeof includeVectors!=='boolean')throw new Error('网页图片选项无效。');
     requireLocalService();
     if(webCaptureRequest)throw new Error('另一次网页预览仍在读取，请稍候。');
     let release;
@@ -290,22 +291,43 @@ function installBridge() {
     webCaptureRequest=request;
     try{
       const document=await fetchWebCapturePart('document',{url},signal);
-      const captured=await renderWebCapture({...document,width},{signal});
+      const captured=await renderWebCapture({...document,width,includeVectors},{signal});
       const stylesheetUrls=captured.stylesheetUrls||[];
       const css=stylesheetUrls.length
         ? await fetchWebCapturePart('stylesheets',{url:document.url,urls:stylesheetUrls},signal)
         : {stylesheets:[],skipped:0};
-      const styledDocument={...document,stylesheets:css.stylesheets,width};
+      const styledDocument={...document,stylesheets:css.stylesheets,width,includeVectors};
       // External styles can hide earlier image candidates or reveal new ones.
       const styled=css.stylesheets.length?await renderWebCapture(styledDocument,{signal}):captured;
       signal.throwIfAborted();
-      const imageUrls=includeImages?styled.imageUrls||[]:[];
+      const imageUrls=includeImages||includeVectors?styled.imageUrls||[]:[];
       const pictures=imageUrls.length
-        ? await fetchWebCapturePart('images',{url:document.url,urls:imageUrls},signal)
+        ? await fetchWebCapturePart('images',{url:document.url,urls:imageUrls,...(includeVectors&&{includeVectors:true})},signal)
         : {images:[],skipped:0};
-      const measured=pictures.images.length?await renderWebCapture({...styledDocument,images:pictures.images},{signal}):styled;
+      const allowedPictures=pictures.images.filter(image=>image.vectorSource!==undefined?includeVectors:includeImages);
+      const measured=allowedPictures.length?await renderWebCapture({...styledDocument,images:allowedPictures},{signal}):styled;
       signal.throwIfAborted();
       const {stylesheetUrls:_styles,imageUrls:_images,warnings=[],...result}=measured;
+      if(includeVectors){
+        const vectors=await import(pathToFileURL(path.join(layout.webRoot,'frontend-tools','web-capture-vector.mjs')).href);
+        let totalBytes=0,skipped=false;
+        const verifyNodes=nodes=>nodes.filter(node=>{
+          if(node.vector){
+            try{
+              const vector=vectors.normalizeCaptureVector(node.vector);
+              const bytes=Buffer.byteLength(vectors.serializeCaptureVector(vector,node));
+              if(totalBytes+bytes>vectors.maxCaptureVectorTotalBytes)throw new Error('Vector budget reached');
+              totalBytes+=bytes;
+              node.vector=vector;
+            }catch{skipped=true;return false;}
+          }
+          if(node.children)node.children=verifyNodes(node.children);
+          return true;
+        });
+        result.nodes=verifyNodes(result.nodes);
+        if(skipped)warnings.push('部分 SVG 因复杂路径或容量限制未纳入捕获。');
+        signal.throwIfAborted();
+      }
       const usedImages=new Set();
       function collect(nodes){
         for(const node of nodes){
@@ -314,7 +336,7 @@ function installBridge() {
         }
       }
       collect(result.nodes);
-      const assets=new Map(pictures.images.filter(image=>usedImages.has(image.id)).map(({url:_source,...image})=>[image.id,image]));
+      const assets=new Map(allowedPictures.filter(image=>usedImages.has(image.id)).map(({url:_source,...image})=>[image.id,image]));
       return {...result,url:document.url,
         ...(assets.size&&{images:[...assets.values()]}),
         warnings:[...warnings,...(css.skipped?['部分网页样式未能读取，预览采用可用样式。']:[]),

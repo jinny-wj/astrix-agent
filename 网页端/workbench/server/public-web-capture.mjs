@@ -14,12 +14,15 @@ const MAX_HTML_BYTES=800*1024;
 const MAX_CSS_FILES=4;
 const MAX_CSS_BYTES=128*1024;
 const MAX_ALL_CSS_BYTES=384*1024;
+const MAX_SVG_SOURCE_BYTES=128*1024;
 const REQUEST_TIMEOUT_MS=8000;
 const REDIRECT_STATUSES=new Set([301,302,303,307,308]);
 const RESERVED_SUFFIXES=new Set(['localhost','local','internal','lan','corp','home','onion','test','invalid','example']);
 const LEGACY_PRIVATE_HOST_PREFIX=/^(?:10\.|127\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[0-1])\.)/;
-const contentTypes={html:['text/html','application/xhtml+xml'],css:['text/css'],image:['image/png','image/jpeg']};
-const mimeErrors={html:'该链接未返回 HTML 网页。',css:'该链接未返回 CSS 样式表。',image:'该链接未返回 PNG 或 JPEG 图片。'};
+const contentTypes={html:['text/html','application/xhtml+xml'],css:['text/css'],image:['image/png','image/jpeg'],
+  vectorImage:['image/png','image/jpeg','image/svg+xml']};
+const mimeErrors={html:'该链接未返回 HTML 网页。',css:'该链接未返回 CSS 样式表。',image:'该链接未返回 PNG 或 JPEG 图片。',
+  vectorImage:'该链接未返回 PNG、JPEG 或 SVG 图像。'};
 
 const restricted=new BlockList();
 for(const [address,prefix] of [
@@ -116,6 +119,7 @@ async function readBody(response,kind,maxBytes,signal,budget) {
     response.destroy();
     throw captureError(415,mimeErrors[kind]);
   }
+  if(mime==='image/svg+xml')maxBytes=Math.min(maxBytes,MAX_SVG_SOURCE_BYTES);
   const encoding=String(response.headers['content-encoding']??'identity').trim().toLowerCase();
   if(encoding!=='identity'&&!decompressors.has(encoding)){
     response.destroy();
@@ -127,7 +131,7 @@ async function readBody(response,kind,maxBytes,signal,budget) {
   const readers=decode?[limitBytes(maxBytes),decode(),limitBytes(maxBytes,budget)]:[limitBytes(maxBytes,budget)];
   await pipeline(response,...readers,sink,{signal});
   const body=Buffer.concat(chunks);
-  if(kind==='image')return {bytes:body,contentType:mime};
+  if(kind==='image'||kind==='vectorImage')return {bytes:body,contentType:mime};
   const charset=type.match(/;\s*charset\s*=\s*["']?([a-z\d._:-]+)/i)?.[1];
   let decoder;
   try{decoder=new TextDecoder(charset);}catch{decoder=new TextDecoder();}
@@ -189,22 +193,29 @@ export function createPublicWebCapture({lookup=dnsLookup,request=optionsRequest,
       signal?.throwIfAborted();
       return {stylesheets,skipped:urls.length-stylesheets.length};
     },
-    async fetchCaptureImages(pageUrl,urls,{signal}={}){
+    async fetchCaptureImages(pageUrl,urls,{signal,includeVectors=false}={}){
       signal?.throwIfAborted();
       const page=parseURL(pageUrl);
       if(!Array.isArray(urls))throw captureError(400,'图片链接格式无效。');
+      if(typeof includeVectors!=='boolean')throw captureError(400,'网页矢量选项无效。');
       const deadline=AbortSignal.timeout(timeoutMs),scope=signal?AbortSignal.any([signal,deadline]):deadline;
       const images=[],seen=new Set(),budget={remaining:maxCaptureImageTotalBytes};
       let pixels=0;
       for(const value of urls.slice(0,maxCaptureImageCount)){
-        if(!budget.remaining||pixels>=maxCaptureImagePixels||scope.aborted)break;
+        if(!budget.remaining||!includeVectors&&pixels>=maxCaptureImagePixels||scope.aborted)break;
         try{
           const url=parseURL(value,page);
           if((page.protocol==='https:'&&url.protocol!=='https:')||seen.has(url.href))continue;
           seen.add(url.href);
           // A public CDN can serve an image declared by the page. Each hop
           // still uses the anonymous, DNS-checked numeric connection.
-          const {bytes,contentType}=await download(url,{kind:'image',maxBytes:maxCaptureImageBytes,signal:scope,budget});
+          const {bytes,contentType}=await download(url,{kind:includeVectors?'vectorImage':'image',maxBytes:maxCaptureImageBytes,signal:scope,budget});
+          if(contentType==='image/svg+xml'){
+            const vectorSource=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+            if(!vectorSource.trim()||/<!(?:DOCTYPE|ENTITY)\b/i.test(vectorSource)||vectorSource.includes('\0'))continue;
+            images.push({url:url.href,vectorSource});
+            continue;
+          }
           const asset=captureImageAssetFromBytes(bytes,contentType);
           const size=asset.width*asset.height;
           if(size>maxCaptureImagePixels-pixels)continue;

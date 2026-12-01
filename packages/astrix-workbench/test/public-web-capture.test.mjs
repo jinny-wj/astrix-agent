@@ -234,6 +234,23 @@ test('CDN images reject insecure, local and private destinations including redir
   assert.equal(f.requests.at(-1).port,80);
 });
 
+test('explicit SVG retrieval preserves public URL and bytes without parsing externally linked content',async()=>{
+  const safe='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 5 5"><path d="M0 0L1 1"/></svg>';
+  const svg=value=>response(value,{'content-type':'image/svg+xml; charset=utf-8'});
+  const f=fixture({routes:{
+    'cdn.example.net/icon.svg':()=>svg(safe),
+    'cdn.example.net/dtd.svg':()=>svg('<!DOCTYPE svg>'+safe),
+    'cdn.example.net/large.svg':()=>svg(' '.repeat(129*1024)+safe),
+    'cdn.example.net/private.svg':()=>redirect('https://127.0.0.1/image.svg'),
+  }});
+  const base='https://cdn.example.net/';
+  assert.deepEqual(await f.fetchCaptureImages(PAGE_URL,[base+'icon.svg']),{images:[],skipped:1});
+  const result=await f.fetchCaptureImages(PAGE_URL,['icon.svg','dtd.svg','large.svg','private.svg'].map(name=>base+name),{includeVectors:true});
+  assert.deepEqual(result,{images:[{url:base+'icon.svg',vectorSource:safe}],skipped:3});
+  assert.equal(f.requests.at(-1).headers.Accept,'image/png, image/jpeg, image/svg+xml');
+  assert.ok(f.requests.every(request=>request.headers.Host==='cdn.example.net'&&request.hostname===PUBLIC_IPV4.address));
+});
+
 test('CDN image redirects recheck DNS and enforce the shared capture deadline',async()=>{
   let lookups=0;
   const f=fixture({lookup:async()=>++lookups===1?[PUBLIC_IPV4]:[PRIVATE_IPV4],routes:{
