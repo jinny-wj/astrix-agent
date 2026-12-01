@@ -21,6 +21,13 @@ contextBridge.exposeInMainWorld('m0LocalDesktop', Object.freeze({
   close: () => windowCall('close'),
   getInfo: () => windowCall('getInfo'),
   getBaseURL: () => windowCall('getBaseURL'),
+  getServiceStatus: () => windowCall('getServiceStatus'),
+  onServiceStatus: callback => {
+    if(typeof callback!=='function')return()=>{};
+    const listener=(_event,status)=>callback(status);
+    ipcRenderer.on('m0-local:service-status',listener);
+    return()=>ipcRenderer.removeListener('m0-local:service-status',listener);
+  },
   figmaHost: Object.freeze({
     available: () => ipcRenderer.invoke('m0-local:figma-host','available'),
     show: value => ipcRenderer.invoke('m0-local:figma-host','show',value),

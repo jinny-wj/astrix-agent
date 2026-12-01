@@ -11,8 +11,10 @@ let disposed=false,directNative=window.m0LocalDesktop?.figmaHost||null,hostShown
 let nativeProbe=null;
 let pendingOpen=null,openSequence=0;
 let selectionExport=null,assetDialogTarget=null,exportStatusTimer;
-let inspectedPrototype=null;
+let inspectedPrototype=null,inspectedAnnotations=null;
+let serviceAvailable=true,serviceRevision=0;
 const assetFormats=Object.freeze({PNG:'image/png',SVG:'image/svg+xml'});
+const prototypeLabels=Object.freeze({NAVIGATE:'点击跳转',OVERLAY:'打开浮层',BACK:'返回上一屏'});
 let nextBridgePoll=0;
 const nativeProbeTimeout=20000;
 const hostAcks=new Map();
@@ -55,7 +57,7 @@ function renderFileAuthorization() {
   verify.disabled=!state.fileKey;
 }
 async function pollOAuth(){
-  if(disposed||oauthFlight)return oauthFlight;
+  if(disposed||!serviceAvailable||oauthFlight)return oauthFlight;
   oauthFlight=(async()=>{try{
     oauthSession=await api('/api/auth/figma/session');
     renderFileAuthorization();
@@ -114,7 +116,7 @@ function canonicalWorkspaceURL(value,selection){
 }
 function nativeLinkTarget(){
   const host=state.host;
-  if(disposed||pendingOpen||!state.native||state.online||!host?.available||host.mode!=='remote-figma-web'||host.loading||host.error||
+  if(disposed||!serviceAvailable||pendingOpen||!state.native||state.online||!host?.available||host.mode!=='remote-figma-web'||host.loading||host.error||
      String(host.projectId)!==String(projectId)||!state.fileKey||host.fileKey!==state.fileKey||host.url!==state.url)return null;
   const target=nativeLocation(host.url,host.fileKey);
   return target&&target.nodeId===linkNodeId(host.nodeId)?{...target,url:host.url}:null;
@@ -191,7 +193,7 @@ function context(){
   };
 }
 function selectedExportTarget(){
-  if(disposed||pendingOpen||!state.ready||designPane!=='layers'||document.hidden)return null;
+  if(disposed||!serviceAvailable||pendingOpen||!state.ready||designPane!=='layers'||document.hidden)return null;
   if(state.online){
     const {fileKey,sessionId,selectionRevision,targetNodeIds}=context();
     if(!sessionId||!Number.isInteger(selectionRevision)||targetNodeIds.length!==1)return null;
@@ -264,13 +266,17 @@ function renderSelection(){
   $('session-select').hidden=sessions.length<2&&!stale;
   for(const button of document.querySelectorAll('[data-command]'))button.disabled=state.commandBusy||!sameSnapshot();
   renderPrototypeControls();
+  renderAnnotationControls();
   if($('edit-dialog').open&&!sameSnapshot()&&!state.commandBusy)$('command-result').textContent='文件、会话或选区版本已变化。请关闭面板，重新确认选区后再操作。';
   publishContext();
 }
 async function poll(){
-  if(!state.ready||disposed)return;if(pollFlight)return pollFlight;
+  if(!state.ready||disposed||!serviceAvailable)return;if(pollFlight)return pollFlight;
+  const revision=serviceRevision;
   pollFlight=(async()=>{state.polling=true;try{
-    const body=await api(bridge('status'));state.sessions=Array.isArray(body.sessions)?body.sessions:[];
+    const body=await api(bridge('status'));
+    if(revision!==serviceRevision)return;
+    state.sessions=Array.isArray(body.sessions)?body.sessions:[];
     const candidates=state.sessions.filter(session=>session.online&&session.fileKey===state.fileKey);
     const successors=activePairingId?candidates.filter(session=>session.pairingId===activePairingId):[];
     const session=state.sessionId
@@ -278,10 +284,10 @@ async function poll(){
       : candidates[0];
     if(session){state.sessionId=session.sessionId;activePairingId=session.pairingId||'';}
     state.online=!!session;
-    if(session){const fileKey=state.fileKey,sessionId=state.sessionId,result=await api(bridge('selection',{fileKey,sessionId}));if(fileKey!==state.fileKey||sessionId!==state.sessionId)return;state.online=result.online===true;state.selection=result.selection||null;}
+    if(session){const fileKey=state.fileKey,sessionId=state.sessionId,result=await api(bridge('selection',{fileKey,sessionId}));if(revision!==serviceRevision||fileKey!==state.fileKey||sessionId!==state.sessionId)return;state.online=result.online===true;state.selection=result.selection||null;}
     else state.selection=null;
     renderSelection();if(body.pluginDirectory)$('plugin-directory').value=body.pluginDirectory;
-  }catch(error){state.online=false;state.selection=null;renderSelection();$('bridge-status').textContent='写入插件状态不可用';}
+  }catch(error){if(revision===serviceRevision){state.online=false;state.selection=null;renderSelection();$('bridge-status').textContent='写入插件状态不可用';}}
   finally{state.polling=false;void syncNativeLink();}})();
   try{return await pollFlight;}finally{pollFlight=null;}
 }
@@ -327,8 +333,32 @@ function updateHostStatus(status){
   }
   void syncNativeLink();
   if(acknowledgingOpen){publishContext();renderExportControls();}
-  $('host-status').textContent=status.error?'Figma 页面加载失败：'+status.error:status.loading?'Figma 正在加载…':status.title?'Figma · '+status.title:'Figma 页面已打开 · 登录与插件状态独立';
+  $('host-status').textContent=status.error?'Figma 页面加载失败：'+status.error:status.recovering?'正在恢复 Figma 画布…':status.loading?'Figma 正在加载…':status.title?'Figma · '+status.title:'Figma 页面已打开 · 登录与插件状态独立';
   if(status.error){$('host-description').textContent='真实 Figma 页面加载失败，可重试或在外部 Figma 打开。';notice(status.error,true);}
+}
+function applyDesktopServiceStatus(status){
+  if(disposed||!['ready','recovering','failed'].includes(status?.state))return;
+  const available=status.state==='ready';
+  const changed=available!==serviceAvailable;
+  if(changed){
+    serviceAvailable=available;
+    serviceRevision++;
+  }
+  $('open-file').disabled=!state.ready||!available;
+  $('refresh-selection').disabled=!state.ready||!available;
+  $('create-pair').disabled=!state.ready||!available;
+  if(!available){
+    clearNativeLink();
+    state.online=false;
+    state.selection=null;
+    renderSelection();
+    $('bridge-status').textContent=status.state==='failed'?'本地服务不可用':'正在恢复本地连接…';
+    return;
+  }
+  if(!changed)return;
+  if(!state.ready&&state.phase==='error')void initialize();
+  void pollOAuth();
+  void poll();
 }
 async function hostRequest(action,url=state.url){
   if(['show','resume'].includes(action)&&designPane!=='layers')return;
@@ -382,7 +412,7 @@ async function updateDirectHost(force=false){
   }finally{hostPending=false;if(version!==directVersion&&hostWanted)void updateDirectHost(true);}
 }
 async function focusReference(reference){
-  if(!state.ready||pendingOpen||typeof reference?.nodeId!=='string'||
+  if(!state.ready||!serviceAvailable||pendingOpen||typeof reference?.nodeId!=='string'||
      !/^[-A-Za-z0-9_:]{1,200}$/.test(reference.nodeId)||
      reference.projectId!==undefined&&String(reference.projectId)!==String(projectId))return;
   if(reference.fileKey!==state.fileKey){notice('请先打开这条消息引用的 Figma 稿件。',true);return;}
@@ -414,8 +444,25 @@ async function focusReference(reference){
 }
 async function showDialog(id){try{await hostRequest('suspend');$(id).showModal();return true;}catch(error){notice(error.message,true);return false;}}for(const button of document.querySelectorAll('[data-close]'))button.onclick=()=>$(button.dataset.close).close();for(const dialog of document.querySelectorAll('dialog'))dialog.addEventListener('close',()=>{if(!document.querySelector('dialog[open]'))void hostRequest('resume');});
 function renderNative(available){state.native=available;if(!state.ready)return;$('host-description').textContent=available?'正在打开真实 Figma 页面。首次使用时点击「连接 Figma」。':'当前为浏览器模式。请在 Figma 打开文件并运行 Bridge，随后可在这里使用真实选区操作。';$('host-status').textContent=available?'桌面真实 Figma 宿主可用':'浏览器模式 · 在 Figma 中打开';renderFileAuthorization();renderWebLogin();void syncNativeLink();if(available){void figmaWebAccount('account-status');void hostRequest('show');}}
-addEventListener('message',event=>{if(event.origin!==location.origin||event.source!==parent||event.data?.source!=='m0-local-figma-parent')return;if(event.data.type==='host-action'){const done=hostAcks.get(event.data.payload?.requestId);if(done){hostAcks.delete(event.data.payload.requestId);done();}return;}if(event.data.type==='focus-reference'){void focusReference(event.data.payload);return;}if(event.data.type==='figma-written'){refreshWrittenLink(event.data.payload);return;}if(event.data.type==='open-bridge-pair'&&state.ready&&!$('pair-dialog').open){void showDialog('pair-dialog');return;}if(event.data.type==='capabilities')renderNative(event.data.payload?.nativeAvailable===true);if(event.data.type==='figma-web-account')applyWebAccount(event.data.payload||{});if(event.data.type==='host-status')updateHostStatus(event.data.payload);if(event.data.type==='host-error')notice(event.data.payload?.message||'Figma 操作失败',true);});
+addEventListener('message',event=>{
+  if(event.origin!==location.origin||event.source!==parent||event.data?.source!=='m0-local-figma-parent')return;
+  const {type,payload}=event.data;
+  if(type==='service-status'){applyDesktopServiceStatus(payload);return;}
+  if(type==='host-action'){
+    const done=hostAcks.get(payload?.requestId);
+    if(done){hostAcks.delete(payload.requestId);done();}
+    return;
+  }
+  if(type==='focus-reference'){void focusReference(payload);return;}
+  if(type==='figma-written'){refreshWrittenLink(payload);return;}
+  if(type==='open-bridge-pair'&&state.ready&&!$('pair-dialog').open){void showDialog('pair-dialog');return;}
+  if(type==='capabilities')renderNative(payload?.nativeAvailable===true);
+  if(type==='figma-web-account')applyWebAccount(payload||{});
+  if(type==='host-status')updateHostStatus(payload);
+  if(type==='host-error')notice(payload?.message||'Figma 操作失败',true);
+});
 async function openWorkspaceURL(value){
+  if(!serviceAvailable)return;
   let attempt;
   try{
     const {url,fileKey}=parseURL(value);
@@ -558,9 +605,16 @@ async function openEdit(){
   state.snapshot=structuredClone(context());
   state.exportData=null;
   inspectedPrototype=null;
+  inspectedAnnotations=null;
   $('prototype-actions').open=false;
+  $('prototype-action').value='NAVIGATE';
   $('prototype-destination').replaceChildren(new Option('请选择目标画板',''));
   prototypeStatus('');
+  $('annotation-actions').open=false;
+  $('annotation-label').value='';
+  $('annotation-list').replaceChildren();
+  $('annotation-count').textContent='';
+  annotationStatus('');
   $('download-result').hidden=true;
   $('command-result').textContent='尚未执行操作';
   $('command-targets').textContent=state.snapshot.nodes.map(node=>node.name||node.id).join(' · ');
@@ -610,22 +664,49 @@ async function command(build){
     renderSelection();
   }
 }
-function prototypeTarget(){
+function editableSelectionTool(capability){
   const snapshot=state.snapshot;
-  if(!$('edit-dialog').open||!sameSnapshot()||snapshot.targetNodeIds.length!==1||!snapshot.pageId)return null;
+  if(!serviceAvailable||!$('edit-dialog').open||!sameSnapshot()||snapshot.targetNodeIds.length!==1||!snapshot.pageId)return null;
   const nodeId=snapshot.targetNodeIds[0];
   const live=state.selection?.nodes?.find(node=>(node.id||node.nodeId)===nodeId);
-  return live?.supports?.prototype===true?{nodeId,pageId:snapshot.pageId}:null;
+  return live?.supports?.[capability]===true?{nodeId,pageId:snapshot.pageId,supports:live.supports}:null;
+}
+function prototypeDescriptor(click){
+  if(click?.kind!=='simple')return null;
+  const action=click.action||'NAVIGATE';
+  if(action==='BACK')return {action};
+  if(['NAVIGATE','OVERLAY'].includes(action)&&typeof click.destinationId==='string'&&click.destinationId)
+    return {action,destinationId:click.destinationId};
+  return null;
+}
+function proposedPrototype(target){
+  const action=target?.supports?.prototypeActions?$('prototype-action').value:'NAVIGATE';
+  if(action==='BACK')return {action};
+  const destinationId=$('prototype-destination').value;
+  if(['NAVIGATE','OVERLAY'].includes(action)&&inspectedPrototype?.frames.some(frame=>frame.id===destinationId))
+    return {action,destinationId};
+  return null;
+}
+function canSetPrototype(target,desired){
+  const click=inspectedPrototype?.click,current=prototypeDescriptor(click);
+  return Boolean(target&&desired&&click&&click.kind!=='complex'&&
+    (!current||current.action!==desired.action||current.destinationId!==desired.destinationId));
 }
 function renderPrototypeControls(){
-  const eligible=Boolean(prototypeTarget());
+  const target=editableSelectionTool('prototype'),eligible=Boolean(target);
+  const extended=target?.supports?.prototypeActions===true;
   $('prototype-actions').hidden=!eligible;
+  $('prototype-action-choice').hidden=!extended;
   $('prototype-refresh').disabled=!eligible||state.commandBusy;
   const click=inspectedPrototype?.click,select=$('prototype-destination');
-  select.disabled=!eligible||state.commandBusy||!inspectedPrototype?.frames.length||click?.kind==='complex';
-  $('prototype-apply').disabled=select.disabled||!inspectedPrototype?.frames.some(frame=>frame.id===select.value)||
-    click?.destinationId===select.value;
-  $('prototype-apply').textContent=click?.kind==='simple'?'替换点击跳转':'新增点击跳转';
+  const changeDisabled=!eligible||state.commandBusy||!click||click.kind==='complex';
+  $('prototype-action').disabled=changeDisabled;
+  const action=extended?$('prototype-action').value:'NAVIGATE',needsFrame=action!=='BACK';
+  $('prototype-destination-label').hidden=!needsFrame;
+  select.hidden=!needsFrame;
+  select.disabled=changeDisabled||!needsFrame||!inspectedPrototype?.frames.length;
+  $('prototype-apply').disabled=changeDisabled||!canSetPrototype(target,proposedPrototype(target));
+  $('prototype-apply').textContent=(click?.kind==='simple'?'替换':'新增')+(prototypeLabels[action]||'点击动作');
 }
 function prototypeStatus(message,error=false){
   const status=$('prototype-feedback');
@@ -635,38 +716,42 @@ function prototypeStatus(message,error=false){
 function showPrototypeDescription(){
   const {click,frames,framesTruncated}=inspectedPrototype;
   const destination=frames.find(frame=>frame.id===click.destinationId);
-  const current=click.kind==='simple'?'当前点击跳转到 '+(destination?.name||click.destinationId):
-    click.kind==='complex'?'已有复杂点击交互，请在 Figma 中编辑。':'当前没有点击跳转。';
+  const action=prototypeDescriptor(click)?.action;
+  const label=destination?.name||click.destinationId||'';
+  const description={NAVIGATE:'当前点击跳转到 '+label,OVERLAY:'当前点击打开浮层 '+label,BACK:'当前点击返回上一屏。'};
+  const current=description[action]||(click.kind==='complex'?'已有复杂点击交互，请在 Figma 中编辑。':'当前没有点击动作。');
   $('prototype-current').textContent=framesTruncated?current+' 仅显示本页前一批候选画板。':current;
 }
-async function updatePrototype(destinationId){
-  const target=prototypeTarget();
+async function updatePrototype(desired=null){
+  const target=editableSelectionTool('prototype');
   if(!target||state.commandBusy)return;
-  const writing=Boolean(destinationId),click=inspectedPrototype?.click;
-  if(writing&&(!click||click.kind==='complex'||click.destinationId===destinationId||
-    !inspectedPrototype.frames.some(frame=>frame.id===destinationId)))return;
+  const writing=Boolean(desired);
+  if(writing&&!canSetPrototype(target,desired))return;
+  const previous=prototypeDescriptor(inspectedPrototype?.click),extended=target.supports.prototypeActions===true;
   const snapshot=structuredClone(state.snapshot);
   state.commandBusy=true;
   prototypeStatus(writing?'等待 Figma 写入…':'正在读取原型交互…');
-  renderPrototypeControls();
+  renderSelection();
   try{
-    const request={type:writing?'set-prototype-link':'get-prototype-links',...target};
+    const request={type:writing?'set-prototype-link':'get-prototype-links',nodeId:target.nodeId,pageId:target.pageId};
     if(writing){
-      request.destinationId=destinationId;
-      request.expectedClickDestinationId=click.kind==='simple'?click.destinationId:null;
+      if(desired.destinationId)request.destinationId=desired.destinationId;
+      if(extended){request.action=desired.action;request.expectedClickAction=previous;}
+      else request.expectedClickDestinationId=previous?.destinationId||null;
     }
     const result=await executeSelectionCommand(snapshot,request),receipt=result.data?.content;
     if(receipt?.source?.id!==target.nodeId||receipt.pageId!==target.pageId)
       throw Error('Figma 返回的原型回执与选区不一致。');
     if(writing){
-      if(receipt.destination?.id!==destinationId||receipt.trigger!=='ON_CLICK'||receipt.navigation!=='NAVIGATE')
-        throw Error('Figma 尚未确认写入点击跳转。');
-      inspectedPrototype.click={kind:'simple',destinationId};
+      if(receipt.destination?.id!==desired.destinationId||receipt.trigger!=='ON_CLICK'||
+         (extended?receipt.action:receipt.navigation)!==desired.action)
+        throw Error('Figma 尚未确认写入此点击动作。');
+      inspectedPrototype.click={kind:'simple',...desired};
       await refreshCommandSnapshot(snapshot);
-      prototypeStatus(receipt.changed?'Figma 已确认写入点击跳转。':'Figma 已确认目标跳转。');
+      prototypeStatus('Figma 已确认'+(receipt.changed?'写入':'当前')+prototypeLabels[desired.action]+'。');
     }else{
       if(!['none','simple','complex'].includes(receipt.click?.kind)||!Array.isArray(receipt.frames)||
-        receipt.click.kind==='simple'&&typeof receipt.click.destinationId!=='string')
+        receipt.click.kind==='simple'&&!prototypeDescriptor(receipt.click))
         throw Error('Figma 未返回可识别的原型交互。');
       if(!sameSnapshot())return;
       const frames=receipt.frames.filter(frame=>frame?.type==='FRAME'&&typeof frame.id==='string'&&typeof frame.name==='string');
@@ -680,9 +765,70 @@ async function updatePrototype(destinationId){
   finally{state.commandBusy=false;renderSelection();}
 }
 $('prototype-actions').ontoggle=event=>{if(event.currentTarget.open&&!inspectedPrototype)void updatePrototype();};
+$('prototype-action').onchange=renderPrototypeControls;
 $('prototype-destination').onchange=renderPrototypeControls;
 $('prototype-refresh').onclick=()=>updatePrototype();
-$('prototype-apply').onclick=()=>updatePrototype($('prototype-destination').value);
+$('prototype-apply').onclick=()=>{
+  const target=editableSelectionTool('prototype');
+  const desired=proposedPrototype(target);
+  if(desired)return updatePrototype(desired);
+};
+function renderAnnotationControls(){
+  const eligible=Boolean(editableSelectionTool('annotations'));
+  $('annotation-actions').hidden=!eligible;
+  $('annotation-refresh').disabled=!eligible||state.commandBusy;
+  const input=$('annotation-label');
+  input.disabled=!eligible||state.commandBusy;
+  const label=String(input.value||'').trim();
+  $('annotation-append').disabled=input.disabled||!inspectedAnnotations||!label||label.length>500;
+}
+function annotationStatus(message,error=false){
+  const status=$('annotation-feedback');
+  status.textContent=message;
+  status.dataset.error=String(error);
+}
+function displayAnnotations(receipt){
+  const items=receipt.annotations.map(note=>{
+    const item=document.createElement('li');
+    item.textContent=note?.label||note?.labelMarkdown||(note?.propertyCount?'已固定 '+note.propertyCount+' 个属性':'空白标注');
+    return item;
+  });
+  $('annotation-list').replaceChildren(...items);
+  $('annotation-count').textContent=receipt.total===0?'当前图层暂无标注。':
+    '已有 '+receipt.total+' 条标注'+(receipt.truncated?'，显示前 '+items.length+' 条。':'。');
+}
+async function updateAnnotations(label){
+  const target=editableSelectionTool('annotations'),writing=label!==undefined;
+  if(!target||state.commandBusy||writing&&(!inspectedAnnotations||!label||label.length>500))return;
+  const snapshot=structuredClone(state.snapshot);
+  state.commandBusy=true;
+  annotationStatus(writing?'等待 Figma 写入…':'正在读取 Figma 标注…');
+  renderSelection();
+  try{
+    const request={type:writing?'append-annotation':'get-annotations',nodeId:target.nodeId,pageId:target.pageId,
+      ...(writing&&{label})};
+    const result=await executeSelectionCommand(snapshot,request),receipt=result.data?.content;
+    if(receipt?.source?.id!==target.nodeId||receipt.pageId!==target.pageId||
+       !Array.isArray(receipt.annotations)||!Number.isInteger(receipt.total)||receipt.total<receipt.annotations.length)
+      throw Error('Figma 未返回当前图层的标注。');
+    if(writing){
+      if(receipt.annotation?.label!==label||typeof receipt.changed!=='boolean')throw Error('Figma 尚未确认添加此标注。');
+      await refreshCommandSnapshot(snapshot);
+      $('annotation-label').value='';
+      annotationStatus(receipt.changed?'Figma 已确认添加标注。':'当前图层已有这条标注。');
+    }else{
+      if(!sameSnapshot())return;
+      annotationStatus('');
+    }
+    inspectedAnnotations=receipt;
+    displayAnnotations(receipt);
+  }catch(error){annotationStatus(error.message,true);}
+  finally{state.commandBusy=false;renderSelection();}
+}
+$('annotation-actions').ontoggle=event=>{if(event.currentTarget.open&&!inspectedAnnotations)void updateAnnotations();};
+$('annotation-label').oninput=renderAnnotationControls;
+$('annotation-refresh').onclick=()=>updateAnnotations();
+$('annotation-append').onclick=()=>updateAnnotations($('annotation-label').value.trim());
 function patches(snapshot,patches,onlyText=false){const nodes=onlyText?snapshot.nodes.filter(node=>node.type==='TEXT'):snapshot.nodes;if(!nodes.length)throw Error('当前选区没有可修改的文字节点');return{type:'patch-nodes',executionMode:'atomic',targets:nodes.map(node=>({nodeId:node.id,expectedType:node.type,patches}))};}
 $('apply-text').onclick=()=>void command(snapshot=>patches(snapshot,[{kind:'replace-text',value:$('text-value').value}],true));$('apply-fill').onclick=()=>void command(snapshot=>{const hex=$('fill-value').value;return patches(snapshot,[{kind:'set-fill-color',color:{r:parseInt(hex.slice(1,3),16)/255,g:parseInt(hex.slice(3,5),16)/255,b:parseInt(hex.slice(5,7),16)/255,a:1}}]);});$('apply-size').onclick=()=>void command(snapshot=>{const width=Number($('width-value').value),height=Number($('height-value').value);if(!Number.isFinite(width)||!Number.isFinite(height)||width<=0||height<=0)throw Error('宽高必须大于0');return patches(snapshot,[{kind:'resize',width:{mode:'absolute',value:width},height:{mode:'absolute',value:height}}]);});
 for(const[id,format]of[['export-json','JSON_REST_V1'],['export-svg','SVG']])$(id).onclick=()=>void command(snapshot=>{if(snapshot.targetNodeIds.length!==1)throw Error('导出时请选择一个图层或画板。');return{type:'export-node',nodeId:snapshot.targetNodeIds[0],format};});
@@ -785,4 +931,11 @@ setInterval(()=>{
 },500);
 setInterval(()=>{if(!document.hidden)void pollOAuth();},5000);
 addEventListener('focus',()=>void pollOAuth());void pollOAuth();void initialize();
+if(parent===window&&typeof window.m0LocalDesktop?.getServiceStatus==='function'){
+  const desktop=window.m0LocalDesktop;
+  let received=false;
+  const unsubscribe=desktop.onServiceStatus?.(status=>{received=true;applyDesktopServiceStatus(status);});
+  void desktop.getServiceStatus().then(status=>{if(!received)applyDesktopServiceStatus(status);}).catch(()=>{});
+  if(typeof unsubscribe==='function')addEventListener('pagehide',unsubscribe,{once:true});
+}
 window.m0FigmaWorkspace=Object.freeze({getStatus:()=>({projectId,fileKey:state.fileKey,url:state.url,sessionId:state.sessionId,online:state.online,native:state.native,selection:structuredClone(state.selection),host:structuredClone(state.host),aiWrite:state.aiWrite,commandBusy:state.commandBusy,phase:state.phase,oauth:{configured:oauthSession.configured,authenticated:oauthSession.authenticated,user:oauthSession.user?{handle:oauthSession.user.name}:null}}),getContext:context});

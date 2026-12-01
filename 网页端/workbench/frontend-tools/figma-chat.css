@@ -1,3 +1,23 @@
+.astrix-service-status {
+  position: fixed;
+  z-index: 2147483599;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(500px, 90vw);
+  padding: 6px 11px;
+  border: 1px solid #ded9f5;
+  border-radius: 8px;
+  background: #f6f3ff;
+  color: #493279;
+  box-shadow: 0 3px 12px #30254a16;
+  font: 12px/1.4 -apple-system, BlinkMacSystemFont, sans-serif;
+  pointer-events: none;
+}
+.astrix-service-status[hidden] { display: none; }
+.astrix-service-status[data-state='failed'] { color: #982e2c; background: #fff4f3; border-color: #efc7c4; }
+.astrix-service-status[data-state='ready'] { color: #286442; background: #f3fcf6; border-color: #cee8d8; }
+
 .astrix-figma-selection {
   display: flex;
   align-items: center;

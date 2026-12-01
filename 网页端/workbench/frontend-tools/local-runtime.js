@@ -374,6 +374,7 @@
     installEditorToolbar();
     void nativeEditorReady.then(installNativeEditorHost);
     installFigmaHost();
+    installDesktopServiceStatus();
   });
   function installEditorToolbar() {
     document.addEventListener('click', async event => {
@@ -434,6 +435,36 @@
     figmaContextFrame=frame;figmaContextValue=value;figmaChatStatus=status;
     window.__M0_FIGMA_CONTEXT__=structuredClone(value);
     dispatchEvent(new CustomEvent('m0-local-figma-context',{detail:structuredClone(value)}));
+  }
+  function installDesktopServiceStatus(){
+    const desktop=window.m0LocalDesktop;
+    if(typeof desktop?.getServiceStatus!=='function'||typeof desktop.onServiceStatus!=='function')return;
+    const banner=document.createElement('div');
+    banner.className='astrix-service-status';
+    banner.setAttribute('role','status');
+    banner.hidden=true;
+    document.body.appendChild(banner);
+    let latest,received=false,timer;
+    function display(status){
+      if(!status||!['starting','ready','recovering','failed'].includes(status.state))return;
+      const previous=latest;
+      latest=status.state;
+      clearTimeout(timer);
+      banner.dataset.state=latest;
+      banner.textContent=latest==='starting'?'':String(status.message||'');
+      banner.hidden=!banner.textContent;
+      if(latest==='ready'&&!banner.hidden)timer=setTimeout(()=>{banner.hidden=true;},3500);
+      if(previous===latest||latest==='starting')return;
+      for(const frame of document.querySelectorAll('[data-m0-figma-workspace-frame]')){
+        frame.contentWindow?.postMessage({source:'m0-local-figma-parent',type:'service-status',payload:{state:latest}},localOrigin);
+      }
+    }
+    const unsubscribe=desktop.onServiceStatus(status=>{received=true;display(status);});
+    void desktop.getServiceStatus().then(status=>{if(!received)display(status);}).catch(()=>{});
+    addEventListener('pagehide',()=>{
+      clearTimeout(timer);
+      if(typeof unsubscribe==='function')unsubscribe();
+    },{once:true});
   }
   function installFigmaHost(){
     const native=window.m0LocalDesktop?.figmaHost,records=new WeakMap();let available=false,shown=false,current=null,pending=false,sequence=0,raf=0,lastKey='',activeRequest=null;

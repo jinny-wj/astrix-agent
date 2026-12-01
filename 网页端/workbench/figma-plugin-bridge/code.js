@@ -172,6 +172,8 @@ function serializeSelectedNode(node) {
       visibility: 'visible' in node,
       rename: 'name' in node,
       prototype: supportsPrototypeLinks(node),
+      prototypeActions: supportsPrototypeLinks(node),
+      annotations: supportsAnnotations(node),
     },
   }
 
@@ -1118,6 +1120,28 @@ function reactionActions(reaction) {
   return Array.isArray(reaction.actions) ? reaction.actions : reaction.action ? [reaction.action] : []
 }
 
+function prototypeActionDescriptor(action) {
+  if (action?.type === 'BACK') return {action: 'BACK'}
+  if (action?.type === 'NODE' && ['NAVIGATE', 'OVERLAY'].includes(action.navigation) &&
+      typeof action.destinationId === 'string' && action.destinationId) {
+    return {action: action.navigation, destinationId: action.destinationId}
+  }
+  return null
+}
+
+function samePrototypeAction(left, right) {
+  if (!left || !right) return left === right
+  return left.action === right.action && left.destinationId === right.destinationId
+}
+
+function parsePrototypeAction(action, destinationId) {
+  if (action === 'BACK' && destinationId === undefined) return {action}
+  if (['NAVIGATE', 'OVERLAY'].includes(action) && typeof destinationId === 'string' && destinationId) {
+    return {action, destinationId}
+  }
+  throw new Error('请明确设置原型动作和所需的目标画框')
+}
+
 function clickReaction(reactions) {
   const clicks = reactions.map((reaction, index) => ({reaction, index}))
     .filter(item => item.reaction.trigger?.type === 'ON_CLICK')
@@ -1125,11 +1149,8 @@ function clickReaction(reactions) {
   if (clicks.length === 1) {
     const {reaction, index} = clicks[0]
     const actions = reactionActions(reaction)
-    const [action] = actions
-    if (actions.length === 1 && action?.type === 'NODE' && action.navigation === 'NAVIGATE' &&
-        typeof action.destinationId === 'string' && action.destinationId) {
-      return {kind: 'simple', index, action}
-    }
+    const descriptor = actions.length === 1 ? prototypeActionDescriptor(actions[0]) : null
+    if (descriptor) return {kind: 'simple', index, descriptor}
   }
   return {kind: 'complex'}
 }
@@ -1181,7 +1202,7 @@ function readPrototypeLinks(command) {
   return prototypeReceipt(command, source, {
     source: prototypeNode(source),
     pageId: page.id,
-    click: {kind: click.kind, ...(click.kind === 'simple' ? {destinationId: click.action.destinationId} : {})},
+    click: {kind: click.kind, ...click.descriptor},
     reactions,
     frames,
     framesTruncated,
@@ -1193,48 +1214,69 @@ async function writePrototypeLink(command) {
   if (prototypeWrites.has(source.id)) throw new Error('当前图层有正在处理的原型连线，请稍后查看')
   prototypeWrites.add(source.id)
   try {
-    if (typeof command.destinationId !== 'string' || command.destinationId === source.id) {
+    const target = parsePrototypeAction(command.action === undefined ? 'NAVIGATE' : command.action, command.destinationId)
+    if (target.destinationId === source.id) {
       throw new Error('请选择不同于触发图层的目标画框')
     }
-    const destination = await figma.getNodeByIdAsync(command.destinationId)
+    const destination = target.action === 'BACK' ? null : await figma.getNodeByIdAsync(target.destinationId)
     const {page} = prototypeSelection(command)
-    if (source.locked || !isPrototypeFrame(destination, page)) {
-      throw new Error('触发图层需可编辑，目标必须是当前页面的顶层画框')
+    if (source.locked) throw new Error('触发图层已锁定，请在 Figma 解锁后重试')
+    if (target.action !== 'BACK' && !isPrototypeFrame(destination, page)) {
+      throw new Error('目标必须是当前页面的顶层画框')
     }
 
     const reactions = source.reactions
     const click = clickReaction(reactions)
-    const previousDestinationId = click.kind === 'simple' ? click.action.destinationId : null
     if (click.kind === 'complex') throw new Error('已有复杂或多条点击交互，请先在 Figma 中处理')
-    if (command.expectedClickDestinationId !== undefined && command.expectedClickDestinationId !== previousDestinationId) {
-      throw new Error('现有点击跳转已变化，请重新读取后确认')
+    const previousClickAction = click.descriptor ?? null
+    let expected
+    if (Object.prototype.hasOwnProperty.call(command, 'expectedClickAction')) {
+      if (Object.prototype.hasOwnProperty.call(command, 'expectedClickDestinationId')) {
+        throw new Error('请只提供一种原型动作确认方式')
+      }
+      expected = command.expectedClickAction === null ? null :
+        parsePrototypeAction(command.expectedClickAction?.action, command.expectedClickAction?.destinationId)
+    } else if (Object.prototype.hasOwnProperty.call(command, 'expectedClickDestinationId')) {
+      if (target.action !== 'NAVIGATE') throw new Error('请用当前点击动作确认替换')
+      expected = command.expectedClickDestinationId === null ? null :
+        parsePrototypeAction('NAVIGATE', command.expectedClickDestinationId)
     }
-    if (previousDestinationId && previousDestinationId !== destination.id && command.expectedClickDestinationId === undefined) {
-      throw new Error('已有点击跳转，请确认替换后提交')
+    if (expected !== undefined && !samePrototypeAction(expected, previousClickAction)) {
+      throw new Error('现有点击动作已变化，请重新读取后确认')
     }
-    const changed = previousDestinationId !== destination.id
+    const changed = !samePrototypeAction(previousClickAction, target)
+    if (previousClickAction && changed && expected === undefined) throw new Error('已有点击交互，请确认替换后提交')
     const content = {
-      source: prototypeNode(source), destination: prototypeNode(destination), pageId: page.id, previousDestinationId,
-      changed, trigger: 'ON_CLICK', navigation: 'NAVIGATE',
+      source: prototypeNode(source), destination: destination ? prototypeNode(destination) : null, pageId: page.id,
+      previousDestinationId: previousClickAction?.destinationId ?? null,
+      previousClickAction, changed, trigger: 'ON_CLICK', action: target.action,
+      navigation: target.action === 'BACK' ? null : target.action,
     }
     if (!changed) return prototypeReceipt(command, source, content)
 
     // Preserve the full Figma reaction objects, including hover, variables,
     // transitions and advanced actions. Only the explicit click link changes.
     const next = JSON.parse(JSON.stringify(reactions))
+    let replacement = {type: 'BACK'}
+    if (target.action !== 'BACK') {
+      const matchingAction = previousClickAction?.action === target.action
+        ? reactionActions(next[click.index])[0]
+        : {type: 'NODE', navigation: target.action, transition: null, preserveScrollPosition: false}
+      replacement = {...matchingAction, destinationId: target.destinationId}
+    }
     if (click.kind === 'simple') {
       const reaction = next[click.index]
-      reaction.actions = [{...reactionActions(reaction)[0], destinationId: destination.id}]
+      reaction.actions = [replacement]
       delete reaction.action
     } else {
       next.push({
         trigger: {type: 'ON_CLICK'},
-        actions: [{type: 'NODE', destinationId: destination.id, navigation: 'NAVIGATE', transition: null, preserveScrollPosition: false}],
+        actions: [replacement],
       })
     }
     await source.setReactionsAsync(next)
     const verified = clickReaction(source.reactions)
-    if (verified.kind !== 'simple' || verified.action.destinationId !== destination.id) {
+    if (verified.kind !== 'simple' || !samePrototypeAction(verified.descriptor, target)) {
       throw new Error('Figma 未确认原型连线，请在原型面板核对后再提交')
     }
     if (typeof figma.commitUndo === 'function') figma.commitUndo()
@@ -1437,6 +1479,121 @@ async function applyCreateLayout(command) {
   })
 }
 
+const ANNOTATION_PREVIEW_LIMIT = 20
+const ANNOTATION_LABEL_LIMIT = 500
+
+function supportsAnnotations(node) {
+  try {
+    return 'annotations' in node && Array.isArray(node.annotations)
+  } catch {
+    return false
+  }
+}
+
+function annotationSelection(command) {
+  assertWriteRevision(command)
+  const page = figma.currentPage
+  const [source] = page.selection
+  if (page.id !== command.pageId || page.selection.length !== 1 || source?.id !== command.nodeId ||
+      source.removed || containingPage(source) !== page) throw new Error('请重新选择当前页面唯一的标注图层')
+  if (!supportsAnnotations(source)) throw new Error('当前图层或 Figma 文件不提供原生标注能力')
+  return {page, source}
+}
+
+function annotationFingerprint(annotation) {
+  return JSON.stringify([
+    annotation.label || '',
+    annotation.labelMarkdown || '',
+    annotation.categoryId || '',
+    (annotation.properties || []).map(property => property.type).sort(),
+  ])
+}
+
+function annotationPreview(annotation) {
+  return {
+    label: typeof annotation.label === 'string' ? annotation.label.slice(0, ANNOTATION_LABEL_LIMIT) : '',
+    labelMarkdown: typeof annotation.labelMarkdown === 'string' ? annotation.labelMarkdown.slice(0, ANNOTATION_LABEL_LIMIT) : '',
+    categoryId: typeof annotation.categoryId === 'string' ? annotation.categoryId.slice(0, 256) : '',
+    propertyCount: annotation.properties?.length || 0,
+  }
+}
+
+function annotationReceipt(command, source, page, notes, extra) {
+  const annotations = notes.slice(0, ANNOTATION_PREVIEW_LIMIT).map(annotationPreview)
+  const trimmed = notes.slice(0, ANNOTATION_PREVIEW_LIMIT).some(note =>
+    note.label?.length > ANNOTATION_LABEL_LIMIT || note.labelMarkdown?.length > ANNOTATION_LABEL_LIMIT)
+  return resultFor(command, {
+    ok: true,
+    nodeId: source.id,
+    changedNodeIds: extra?.changed ? [source.id] : [],
+    data: {
+      format: 'ANNOTATIONS', mimeType: 'application/json', encoding: 'json',
+      content: {
+        source: {id: source.id, name: String(source.name || source.type).slice(0, 200), type: source.type},
+        pageId: page.id,
+        annotations,
+        total: notes.length,
+        truncated: notes.length !== annotations.length || trimmed === true,
+        ...extra,
+      },
+    },
+  })
+}
+
+function readAnnotations(command) {
+  const {page, source} = annotationSelection(command)
+  return annotationReceipt(command, source, page, source.annotations)
+}
+
+function appendAnnotation(command) {
+  const {page, source} = annotationSelection(command)
+  if (source.locked) throw new Error('图层已锁定，请在 Figma 解锁后再添加标注')
+  const label = typeof command.label === 'string' ? command.label.replace(/\r\n?/g, '\n').trim() : ''
+  if (!label || label.length > ANNOTATION_LABEL_LIMIT || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(label)) {
+    throw new Error('请输入不超过 500 字符的纯文本标注')
+  }
+
+  const before = source.annotations.slice()
+  const existing = before.find(note => note.label === label)
+  if (existing) {
+    return annotationReceipt(command, source, page, before, {annotation: annotationPreview(existing), changed: false})
+  }
+
+  // The setter replaces the entire array. Pass the native entries through so
+  // existing notes retain categories, formatting and pinned properties.
+  const counts = new Map()
+  for (const note of before) {
+    const key = annotationFingerprint(note)
+    counts.set(key, (counts.get(key) || 0) + 1)
+  }
+  try {
+    source.annotations = [...before, {label}]
+  } catch {
+    throw new Error('Figma 未能添加原生标注，请检查文件编辑权限及席位是否支持标注')
+  }
+  const saved = source.annotations
+  if (!Array.isArray(saved)) {
+    throw new Error('Figma 回读未能确认标注已完整保存，请在原稿核对后再试')
+  }
+  const added = []
+  for (const note of saved) {
+    const key = annotationFingerprint(note), count = counts.get(key) || 0
+    if (count > 0) counts.set(key, count - 1)
+    else added.push(note)
+  }
+  if (saved.length !== before.length + 1 || added.length !== 1 || added[0].label !== label ||
+      [...counts.values()].some(Boolean)) {
+    throw new Error('Figma 回读未能确认标注已完整保存，请在原稿核对后再试')
+  }
+  // Keep the verified receipt if the current viewport or plugin is closing.
+  try {
+    if (typeof figma.commitUndo === 'function') figma.commitUndo()
+    if (figma.currentPage === page && page.selection.length === 1 && page.selection[0] === source &&
+        selectionRevision === command.selectionRevision) publishSelection()
+  } catch { /* The annotation was independently read back above. */ }
+  return annotationReceipt(command, source, page, saved, {annotation: annotationPreview(added[0]), changed: true})
+}
+
 async function explicitNode(command) {
   if (typeof command.nodeId !== 'string' || !command.nodeId) throw new Error('必须明确指定 nodeId')
   const node = await figma.getNodeByIdAsync(command.nodeId)
@@ -1524,6 +1681,8 @@ async function applyCommand(command) {
   if(command.type==='create-layout')return applyCreateLayout(command)
   if(command.type==='get-prototype-links')return readPrototypeLinks(command)
   if(command.type==='set-prototype-link')return writePrototypeLink(command)
+  if(command.type==='get-annotations')return readAnnotations(command)
+  if(command.type==='append-annotation')return appendAnnotation(command)
   if(!['create-frame','create-text'].includes(command.type))throw new Error('不支持的桥接命令')
   assertWriteRevision(command)
   const parent=command.parentId?await figma.getNodeByIdAsync(command.parentId):figma.currentPage

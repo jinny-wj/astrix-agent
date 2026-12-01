@@ -34,7 +34,7 @@
 
 命令 `type` 为 `read-context/get-node/select-node/export-node/export-schema/create-frame/create-text/patch-nodes`。导出节点要 `nodeId` 和 `format:'PNG'|'SVG'|'JSON_REST_V1'`；`export-schema` 直接返回标准 Schema 到 `result.data`。其余导出为 `result.data={nodeId,format,mimeType,encoding,content}`。写命令必带当前 `selectionRevision`。批量修改还带 `targets:[{nodeId,expectedType,patches:[{kind,...}]}]`；默认锁当前选区，明确节点模式需显式 `lock:'nodes'`。旧的无绑定 `set-characters/set-fills` 和任意 JS 执行均未开放。
 
-原型连线的 `get-prototype-links` 和 `set-prototype-link` 均需当前单选的 `nodeId`、`pageId` 和 `selectionRevision`。读取会返回现有交互及当前页可作为目的地的画框。写入需明确 `destinationId`，用于创建「点击后跳转」或替换一个简单点击跳转。首次新建可传 `expectedClickDestinationId: null` 核对当前无点击跳转。替换时需提供已读取的旧目标 ID，聊天还需逐次确认。悬停等其他交互保持原样。
+原型连线的 `get-prototype-links` 和 `set-prototype-link` 均需当前单选的 `nodeId`、`pageId` 和 `selectionRevision`。读取返回现有交互及当前页可作为目的地的画框。写入支持跳转 `NAVIGATE`、打开浮层 `OVERLAY` 和返回上一屏 `BACK`。跳转和浮层需提供同页确切的 `destinationId`，返回只需 `action:'BACK'`。首次新建可传 `expectedClickAction:null` 核对当前无点击动作。替换需传入读取到的旧动作和对应画框，聊天需要逐次确认。新参数要求选区上报 `supports.prototypeActions:true`；旧版跳转仍接受 `destinationId` 和 `expectedClickDestinationId`。复杂点击交互、悬停等由 Figma 编辑器保留。
 
 运行 `node --test test/figma-bridge.test.mjs`。可复用 `figma-plugin-bridge/test-harness.mjs` 的 `createPluginHarness(fileKey)` 和 `createPluginUiHarness({plugin,baseUrl})`：后者执行真实 UI 脚本，经真实本机 HTTP 服务配对/轮询/回执；前者只是明确的 Figma scene fixture，不接真实账号。示例：
 
@@ -48,6 +48,12 @@ await ui.tick();
 ```
 
 选区至多同步 100 个节点，摘要文字每层 500 字；截断状态保留在快照。JSON/Schema 导出上限 3 MB，PNG/SVG 单次 2 MB；复杂设计应缩小目标。服务端最多 100 个待执行命令、回执最多保留 500 条记录；重启服务会清空队列与回执。配对凭据可恢复，必须重新上报真实选区后才在线。
+
+## 图层标注
+
+`get-annotations` 和 `append-annotation` 绑定当前单选图层及其 `nodeId`、`pageId`、`selectionRevision`。图层快照以 `supports.annotations` 报告接口可用性。追加命令接受最多 500 字符的纯文本 `label`，保留已有标注、分类和属性固定项。相同标注文本已存在时返回现有记录，不重复新增。写入结果要求 Figma 回读确认，读取结果最多显示 20 条并标记截断。
+
+是否可添加原生标注由 Figma 的文件权限及席位决定。可在 Figma 的标注工具和 Dev Mode 中查看结果。[Figma Plugin API](https://developers.figma.com/docs/plugins/api/Annotation/) · [标注权限](https://help.figma.com/hc/en-us/articles/20774752502935-Add-measurements-and-annotate-designs)
 
 ## 真实宿主兼容
 

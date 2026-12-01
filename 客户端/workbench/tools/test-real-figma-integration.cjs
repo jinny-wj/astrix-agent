@@ -132,8 +132,97 @@ async function checkAssetAndPrototype() {
   report.assertions.selectedLayerPrototype=plugin.text.reactions.some(reaction=>
     reaction.trigger?.type==='ON_CLICK'&&reaction.actions?.some(action=>
       action.type==='NODE'&&action.navigation==='NAVIGATE'&&action.destinationId===plugin.frame.id));
+  await frame(`(() => {
+    const action=document.getElementById('prototype-action');
+    action.value='OVERLAY';
+    action.dispatchEvent(new Event('change',{bubbles:true}));
+    document.getElementById('prototype-apply').click();
+  })()`);
+  await until(()=>frame("document.getElementById('prototype-feedback').textContent.includes('Figma 已确认写入打开浮层')"),
+    'Overlay action confirmed by Figma');
+  report.assertions.selectedLayerOverlay=plugin.text.reactions.some(reaction=>reaction.actions?.some(action=>
+    action.type==='NODE'&&action.navigation==='OVERLAY'&&action.destinationId===plugin.frame.id));
+  await frame(`(() => {
+    const action=document.getElementById('prototype-action');
+    action.value='BACK';
+    action.dispatchEvent(new Event('change',{bubbles:true}));
+    document.getElementById('prototype-apply').click();
+  })()`);
+  await until(()=>frame("document.getElementById('prototype-feedback').textContent.includes('Figma 已确认写入返回上一屏')"),
+    'Back action confirmed by Figma');
+  report.assertions.selectedLayerBack=plugin.text.reactions.some(reaction=>reaction.actions?.some(action=>action.type==='BACK'));
+
+  const oldNote='先确认输入框的状态';
+  const newNote='输入无效时显示错误提示';
+  plugin.text.annotations=[{label:oldNote}];
+  await frame("document.getElementById('annotation-actions').open=true");
+  await until(()=>frame(`document.getElementById('annotation-list').textContent.includes(${JSON.stringify(oldNote)})`),
+    'Existing Figma annotation is shown in the panel');
+  await frame(`(() => {
+    const input=document.getElementById('annotation-label');
+    input.value=${JSON.stringify(newNote)};
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+    document.getElementById('annotation-append').click();
+  })()`);
+  await until(()=>frame("document.getElementById('annotation-feedback').textContent.includes('Figma 已确认添加标注')"),
+    'Annotation append is confirmed by Figma');
+  report.assertions.selectedLayerAnnotation=plugin.text.annotations.map(note=>note.label).join('|')===oldNote+'|'+newNote;
   await frame("document.getElementById('edit-dialog').close()");
-  console.log('Step: click-to-frame destination confirmed by the paired fixture');
+  console.log('Step: paired fixture received navigation, overlay, back and native annotation');
+}
+async function checkDesktopRecovery(){
+  const {execFileSync}=require('node:child_process');
+  const findWorker=()=>{
+    const serverEntry=path.join(layout.webRoot,'server','index.mjs');
+    const rows=execFileSync('/bin/ps',['-axww','-o','pid=,ppid=,command='],{encoding:'utf8'}).split('\n');
+    const candidates=rows.map(line=>line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter(row=>
+      row&&Number(row[2])===process.pid&&row[3].endsWith(' '+serverEntry));
+    return candidates.length===1?Number(candidates[0][1]):null;
+  };
+  const backend=findWorker();
+  if(!backend)throw Error('Could not identify this isolated Electron process’s own API worker');
+  const owner=win.webContents,host=win.figmaHost;
+  const before=await request('/__local/health');
+  const draft='隔离验收未发送输入';
+  await main(`(() => {
+    window.fixtureServicePhases=[];
+    window.m0LocalDesktop.onServiceStatus(status=>window.fixtureServicePhases.push(status.state));
+    document.querySelector('.input-box[contenteditable]').textContent=${JSON.stringify(draft)};
+  })()`);
+  process.kill(backend,'SIGTERM');
+  await until(()=>main("window.fixtureServicePhases.includes('recovering')"),'The desktop notifies the current renderer of backend recovery');
+  await until(async()=>{
+    const worker=findWorker();
+    return worker&&worker!==backend&&await main("window.fixtureServicePhases.at(-1)==='ready'");
+  },'The same desktop session gets a new API worker');
+  const after=await request('/__local/health');
+  report.assertions.backendRecoveryRetainsWindow=before.instanceId===after.instanceId&&win.webContents===owner&&win.figmaHost===host&&
+    await main(`document.querySelector('.input-box[contenteditable]').textContent===${JSON.stringify(draft)}`);
+  await main("document.querySelector('.input-box[contenteditable]').textContent=''");
+  selectFixtureLayers([plugin.text]);
+  await until(()=>main(`window.__astrixFigmaChatContext()?.targetNodeIds.includes(${JSON.stringify(plugin.text.id)})`),
+    'Bridge selection becomes usable again after backend recovery');
+  report.assertions.backendRecoveryRestoresSelection=true;
+  console.log('Step: owned backend recovered with its window, unsent input and paired selection');
+}
+async function checkFigmaRendererRecovery(host){
+  await until(()=>host.visible&&host.view?.webContents&&!host.loading,'Figma workspace is ready for the isolated renderer recovery test');
+  const owner=win.webContents;
+  const original=host.view.webContents;
+  const target=host.status();
+  if(target.fileKey!==plugin.figma.fileKey||!original.getOSProcessId()||original.getOSProcessId()===owner.getOSProcessId())
+    throw Error('The isolated Figma test must own a separate renderer for its fixture file');
+  const deliver=host.onStatus;
+  const phases=[];
+  host.onStatus=status=>{phases.push(status);deliver(status);};
+  try{
+    original.forcefullyCrashRenderer();
+    await until(()=>host.view?.webContents&&host.view.webContents!==original&&phases.some(status=>status.recovering),
+      'Crashed Figma renderer is recreated');
+    report.assertions.figmaRendererRecoversSameTarget=host.status().url===target.url&&
+      host.status().projectId===target.projectId&&win.webContents===owner&&host.view.webContents.session===host.session;
+  }finally{host.onStatus=deliver;}
+  console.log('Step: isolated Figma renderer restarted on the same draft without replacing the workbench');
 }
 async function checkChatWrite(sessionId) {
   const {createServer} = require('node:http');
@@ -313,7 +402,7 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   const metadata=await request('/__local/figma/metadata?projectId='+project.id);
   const access=JSON.parse(await fs.readFile(metadata.manifestPath,'utf8')).networkAccess;
   report.assertions.materializedPlugin=access.allowedDomains?.length===1&&access.allowedDomains[0]==='none'&&access.devAllowedDomains?.includes('http://localhost:'+port);
-  const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly});ui=await harness.createPluginUiHarness({plugin,baseUrl:origin});await ui.pair(code);let busy=false;pump=setInterval(async()=>{if(busy)return;busy=true;try{await ui.tick()}catch(error){report.pumpError=error.message}finally{busy=false}},80);
+  const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly,annotations:checkDesignPanelsOnly});ui=await harness.createPluginUiHarness({plugin,baseUrl:origin});await ui.pair(code);let busy=false;pump=setInterval(async()=>{if(busy)return;busy=true;try{await ui.tick()}catch(error){report.pumpError=error.message}finally{busy=false}},80);
   await frame(`document.getElementById('pair-dialog').close()`);
   await until(()=>host.visible,'Login page resumes after pairing dialog');report.assertions.loginResumesAfterModal=true;
   // The synthetic file binding is explicitly scoped to this isolated test.
@@ -327,6 +416,8 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   if(checkDesignPanelsOnly){
     await checkChatWrite(session.sessionId);
     await checkAssetAndPrototype();
+    await checkDesktopRecovery();
+    await checkFigmaRendererRecovery(host);
     if(!Object.values(report.assertions).every(Boolean))throw Error('A Design panel integration assertion failed');
     return await finish(true);
   }

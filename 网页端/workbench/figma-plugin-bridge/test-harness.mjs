@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
 const source=await fs.readFile(new URL('./code.js',import.meta.url),'utf8');
-export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false}={}){
+export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false,annotations=false}={}){
   const nodes=new Map(),messages=[],loadedFonts=[],documentWrites={relaunchData:0,createFrame:0,createText:0,commitUndo:0};let counter=0,undos=0;
   const page={id:'0:1',type:'PAGE',name:'Page 1',selection:[],children:[],appendChild(node){if(node.parent?.children)node.parent.children=node.parent.children.filter(value=>value!==node);node.parent=this;this.children.push(node);}};
   function remove(){
@@ -17,6 +17,7 @@ export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),p
       node.reactions=[];
       node.setReactionsAsync=async function(reactions){this.reactions=structuredClone(reactions);};
     }
+    if(annotations)node.annotations=[];
     nodes.set(node.id,node);
     return node;
   }

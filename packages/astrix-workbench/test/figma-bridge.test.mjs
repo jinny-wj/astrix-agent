@@ -54,6 +54,11 @@ test('prototype bridge validates a single selected source and requires an exact 
   assert.equal((await f.command({...args,destinationId:selected.id})).status,400);
   assert.equal((await f.command({...args,selectionRevision:0})).status,409);
   assert.equal((await f.command({...args,selectionRevision:0,type:'get-prototype-links'})).status,409);
+  const {expectedClickDestinationId,...write}=args;
+  for(const extended of [{action:'OVERLAY'},{action:'NAVIGATE'},{expectedClickAction:null}]){
+    assert.equal((await f.command({...write,...extended})).status,409);
+  }
+  assert.deepEqual((await f.pull(paired)).data.commands,[]);
   const queued=await f.command(args);
   assert.equal(queued.status,202);
   const [command]=(await f.pull(paired)).data.commands;
@@ -72,6 +77,37 @@ test('prototype bridge validates a single selected source and requires an exact 
   assert.equal((await send(values)).status,200);
   const result=await f.request('results/'+queued.data.id+'?projectId=1&fileKey='+FILE+'&sessionId='+SESSION);
   assert.deepEqual(result.data.result.data.content,content);
+});
+
+test('prototype bridge requires a capability and a mode-specific receipt for Back',async t=>{
+  const f=await fixture(t);
+  const paired=await f.pair({selection:{...snapshot(),nodes:[{...selected,supports:{
+    prototype:true,prototypeActions:true,
+  }}]}});
+  const context=await f.service.getContext({projectId:1,fileKey:FILE,sessionId:SESSION});
+  assert.equal(context.nodes[0].supports.prototypeActions,true);
+  const previous={action:'OVERLAY',destinationId:'1:2'};
+  const args={type:'set-prototype-link',pageId:'0:1',nodeId:selected.id,action:'BACK',expectedClickAction:previous};
+  assert.equal((await f.command({...args,destinationId:'1:2'})).status,400);
+  assert.equal((await f.command({...args,expectedClickDestinationId:'1:2'})).status,400);
+  const queued=await f.command(args);
+  assert.equal(queued.status,202);
+  const [command]=(await f.pull(paired)).data.commands;
+  assert.equal(command.action,'BACK');
+  assert.equal('destinationId' in command,false);
+  assert.deepEqual(command.expectedClickAction,previous);
+
+  const send=(content)=>f.request('ack',{fileKey:FILE,sessionId:SESSION,results:[receipt(command,{
+    nodeId:command.nodeId,data:{format:'PROTOTYPE_LINKS',content},
+  })]},{plugin:true,token:paired.token});
+  const content={
+    source:{id:command.nodeId,name:'Button',type:'TEXT'},destination:null,pageId:command.pageId,
+    previousDestinationId:previous.destinationId,changed:true,trigger:'ON_CLICK',navigation:null,
+  };
+  assert.equal((await send(content)).status,409);
+  assert.equal((await send({...content,action:'NAVIGATE',previousClickAction:previous})).status,409);
+  assert.equal((await send({...content,action:'BACK',previousClickAction:{...previous,action:'NAVIGATE'}})).status,409);
+  assert.equal((await send({...content,action:'BACK',previousClickAction:previous})).status,200);
 });
 
 test('service execute waits for the adapted plugin VM receipt, preserves native undo and returns real export data',async t=>{

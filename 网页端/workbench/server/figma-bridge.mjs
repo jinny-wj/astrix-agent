@@ -14,9 +14,96 @@ const string=(value,field,max=500)=>{if(typeof value!=='string'||!value.trim()||
 const number=(value,name,min,max)=>{if(typeof value!=='number'||!Number.isFinite(value)||value<min||value>max)throw fail(name+' 数值超出范围');return value;};
 const isObject=value=>value&&typeof value==='object'&&!Array.isArray(value);
 const sourceDir=path.join(layoutConfig.getLayout().webRoot,'figma-plugin-bridge');
-const writeTypes=new Set(['create-frame','create-text','create-layout','patch-nodes','set-prototype-link']);
-const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema','get-prototype-links']);
+const writeTypes=new Set(['create-frame','create-text','create-layout','patch-nodes','set-prototype-link','append-annotation']);
+const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema','get-prototype-links','get-annotations']);
 const safeEqual=(left,right)=>typeof left==='string'&&left.length===right.length&&timingSafeEqual(Buffer.from(left),Buffer.from(right));
+
+export function normalizeAnnotationLabel(value){
+  const label=typeof value==='string'?value.replace(/\r\n?/g,'\n').trim():'';
+  if(!label||label.length>500||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(label))
+    throw fail('请输入不超过 500 字符的纯文本标注');
+  return label;
+}
+
+function normalizeAnnotationCommand(input,selection,command){
+  const [source]=selection.nodes;
+  if(selection.selectionTruncated||selection.nodes.length!==1||source?.id!==input.nodeId||
+    selection.pageId!==input.pageId||selection.revision!==input.selectionRevision)
+    throw fail('Figma 标注选区或页面已变化，请只选中一个图层后重试',409);
+  if(source.supports?.annotations!==true)
+    throw fail('当前图层未提供原生标注能力，请检查并重新打开 Figma 写入插件',409);
+  command.nodeId=binding(input.nodeId,'标注图层');
+  command.pageId=binding(input.pageId,'页面');
+  command.selectionRevision=selection.revision;
+  if(command.type==='append-annotation'){
+    if(source.locked)throw fail('图层已锁定，请在 Figma 解锁后再添加标注',409);
+    command.label=normalizeAnnotationLabel(input.label);
+  }
+}
+
+function validAnnotationPreview(note){
+  return isObject(note)&&typeof note.label==='string'&&note.label.length<=500&&
+    typeof note.labelMarkdown==='string'&&note.labelMarkdown.length<=500&&
+    typeof note.categoryId==='string'&&note.categoryId.length<=256&&
+    Number.isSafeInteger(note.propertyCount)&&note.propertyCount>=0&&note.propertyCount<=100;
+}
+
+function assertAnnotationReceipt(command,result){
+  const {data}=result,content=data?.content;
+  if(data?.format!=='ANNOTATIONS'||data.encoding!=='json'||data.mimeType!=='application/json'||
+    content?.source?.id!==command.nodeId||result.nodeId!==command.nodeId||content.pageId!==command.pageId)
+    throw fail('Figma 标注回执与目标图层或页面不符',409);
+  if(!Array.isArray(content.annotations)||content.annotations.length>20||!content.annotations.every(validAnnotationPreview)||
+    !Number.isSafeInteger(content.total)||content.total<content.annotations.length||
+    typeof content.truncated!=='boolean'||content.total>content.annotations.length&&!content.truncated)
+    throw fail('Figma 标注列表回执无效',409);
+  if(command.type==='get-annotations'){
+    if(result.changedNodeIds.length)throw fail('Figma 标注读取回执包含意外写入',409);
+    return;
+  }
+  if(!validAnnotationPreview(content.annotation)||content.annotation.label!==command.label||!content.total||
+    typeof content.changed!=='boolean'||result.changedNodeIds.length!==Number(content.changed)||
+    content.changed&&result.changedNodeIds[0]!==command.nodeId)
+    throw fail('Figma 标注写入回执与请求不符',409);
+}
+
+export const prototypeActionKinds=Object.freeze(['NAVIGATE','OVERLAY','BACK']);
+
+function prototypeActionDescriptor(action,destinationId){
+  if(!prototypeActionKinds.includes(action))throw fail('原型点击动作无效');
+  if(action==='BACK'){
+    if(destinationId!==undefined)throw fail('返回动作不接受目标画框');
+    return {action};
+  }
+  return {action,destinationId:binding(destinationId,'目标画框')};
+}
+
+function expectedPrototypeAction(value){
+  if(value===null)return null;
+  if(!isObject(value)||Object.keys(value).some(key=>!['action','destinationId'].includes(key)))
+    throw fail('当前原型点击动作无效');
+  return prototypeActionDescriptor(value.action,value.destinationId);
+}
+
+export function normalizePrototypeLink(input){
+  const hasAction=Object.hasOwn(input,'action'),hasExpected=Object.hasOwn(input,'expectedClickAction');
+  const hasLegacy=Object.hasOwn(input,'expectedClickDestinationId');
+  const target=prototypeActionDescriptor(hasAction?input.action:'NAVIGATE',input.destinationId);
+  if(hasLegacy&&(hasExpected||target.action!=='NAVIGATE'))throw fail('请用当前点击动作确认替换');
+  const legacy=input.expectedClickDestinationId;
+  const expected=hasExpected?expectedPrototypeAction(input.expectedClickAction):
+    hasLegacy?(legacy===null?null:prototypeActionDescriptor('NAVIGATE',legacy)):undefined;
+  return {target,expected,extended:hasAction||hasExpected};
+}
+
+export function samePrototypeAction(left,right){
+  if(!left||!right)return left===right;
+  return left.action===right.action&&left.destinationId===right.destinationId;
+}
+
+export function readSimplePrototypeAction(click){
+  return prototypeActionDescriptor(Object.hasOwn(click,'action')?click.action:'NAVIGATE',click.destinationId);
+}
 
 function normalizePrototypeCommand(input,selection,command){
   const [source]=selection.nodes;
@@ -31,11 +118,15 @@ function normalizePrototypeCommand(input,selection,command){
     if(input.destinationName!==undefined)command.destinationName=string(input.destinationName,'画框名称',200);
     return;
   }
-  command.destinationId=binding(input.destinationId,'目标画框');
-  if(command.nodeId===command.destinationId)throw fail('触发图层和目标画框不能相同');
+  const {target,expected,extended}=normalizePrototypeLink(input);
+  if(extended&&source.supports?.prototypeActions!==true)
+    throw fail('当前 Figma 插件只支持旧版跳转，请重新打开更新后的 Bridge 插件',409);
+  if(command.nodeId===target.destinationId)throw fail('触发图层和目标画框不能相同');
+  if(extended)command.action=target.action;
+  if(target.destinationId!==undefined)command.destinationId=target.destinationId;
+  if(Object.hasOwn(input,'expectedClickAction'))command.expectedClickAction=expected;
   if(Object.hasOwn(input,'expectedClickDestinationId')){
-    command.expectedClickDestinationId=input.expectedClickDestinationId===null
-      ?null:binding(input.expectedClickDestinationId,'当前跳转目标');
+    command.expectedClickDestinationId=expected?.destinationId??null;
   }
 }
 
@@ -47,19 +138,30 @@ function assertPrototypeReceipt(command,result){
     if(result.changedNodeIds.length||!Array.isArray(content.frames)||content.frames.length>100||
       !Array.isArray(content.reactions)||content.reactions.length>40||
       !['none','simple','complex'].includes(content.click?.kind)||
-      content.click.kind==='simple'&&typeof content.click.destinationId!=='string'||
       content.frames.some(frame=>frame?.type!=='FRAME'||typeof frame.id!=='string'||typeof frame.name!=='string'))
       throw fail('Figma 原型读取回执无效',409);
+    if(content.click.kind==='simple'){
+      try{readSimplePrototypeAction(content.click);}catch{throw fail('Figma 原型读取回执无效',409);}
+    }
     return;
   }
-  const previous=content.previousDestinationId;
-  const askedPrevious=Object.hasOwn(command,'expectedClickDestinationId')
-    ? previous===command.expectedClickDestinationId:previous===null||previous===command.destinationId;
-  if(content.destination?.id!==command.destinationId||content.destination.type!=='FRAME'||
-    content.trigger!=='ON_CLICK'||content.navigation!=='NAVIGATE'||!askedPrevious||
-    content.changed!==(previous!==command.destinationId)||
+  const {target,expected,extended}=normalizePrototypeLink(command);
+  let previous;
+  try{
+    if(Object.hasOwn(content,'previousClickAction'))previous=expectedPrototypeAction(content.previousClickAction);
+    else if(!extended)previous=content.previousDestinationId===null?null:
+      prototypeActionDescriptor('NAVIGATE',content.previousDestinationId);
+  }catch{throw fail('Figma 原型写入回执缺少已核对的动作',409);}
+  const askedPrevious=expected===undefined?previous===null||samePrototypeAction(previous,target):samePrototypeAction(previous,expected);
+  const hasDestination=target.action==='BACK'?content.destination===null:
+    content.destination?.id===target.destinationId&&content.destination.type==='FRAME';
+  const action=extended||Object.hasOwn(content,'action')?content.action:'NAVIGATE';
+  if(!hasDestination||action!==target.action||content.trigger!=='ON_CLICK'||
+    content.navigation!==(target.action==='BACK'?null:target.action)||!askedPrevious||
+    content.previousDestinationId!==(previous?.destinationId??null)||
+    content.changed!==!samePrototypeAction(previous,target)||
     result.changedNodeIds.length!==(content.changed?1:0)||
-    content.changed&&result.changedNodeIds[0]!==command.nodeId)throw fail('Figma 原型写入回执缺少已核对的跳转',409);
+    content.changed&&result.changedNodeIds[0]!==command.nodeId)throw fail('Figma 原型写入回执缺少已核对的动作',409);
 }
 
 function color(value){if(!isObject(value))throw fail('颜色无效');return {r:number(value.r,'r',0,1),g:number(value.g,'g',0,1),b:number(value.b,'b',0,1),a:value.a===undefined?1:number(value.a,'a',0,1)};}
@@ -215,6 +317,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(['get-node','select-node','export-node','export-schema'].includes(type)){command.nodeId=binding(input.nodeId,'nodeId');if(input.expectedType)command.expectedType=binding(input.expectedType,'expectedType');}
     if(type==='export-node'){if(!['PNG','SVG','JSON_REST_V1'].includes(input.format))throw fail('导出格式无效');command.format=input.format;}
     if(type==='get-prototype-links'||type==='set-prototype-link')normalizePrototypeCommand(input,session.selection,command);
+    if(type==='get-annotations'||type==='append-annotation')normalizeAnnotationCommand(input,session.selection,command);
     if(type==='patch-nodes'){
       if(!Array.isArray(input.targets)||!input.targets.length||input.targets.length>100)throw fail('必须明确提供 1–100 个目标图层');
       command.lock=input.lock==='nodes'?'nodes':'selection';command.executionMode=input.executionMode==='best-effort'?'best-effort':'atomic';
@@ -285,7 +388,11 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const pairing=await authenticate(body,token),snapshot=body.snapshot;if(!isObject(snapshot)||snapshot.fileKey!==pairing.fileKey||snapshot.sessionId!==pairing.sessionId||!Number.isSafeInteger(snapshot.revision)||snapshot.revision<0||!Array.isArray(snapshot.nodes)||snapshot.nodes.length>100||bytes(snapshot)>256*1024)throw fail('插件选区快照无效');
     const ids=new Set();for(const node of snapshot.nodes){binding(node.id,'node.id');binding(node.type,'node.type');if(ids.has(node.id))throw fail('选区节点重复');ids.add(node.id);}
     const key=sessionKey(pairing.fileKey,pairing.sessionId),previous=sessions.get(key);if(previous&&previous.pairingId!==pairing.id)throw fail('该插件会话已绑定其他项目',409);if(previous&&snapshot.revision<previous.selection.revision)throw fail('选区版本已过期',409);
-    sessions.set(key,{pairingId:pairing.id,projectId:pairing.projectId,projectKey:pairing.projectKey,fileKey:pairing.fileKey,sessionId:pairing.sessionId,selection:clone(snapshot),seen:Date.now()});return {ok:true};
+    const selection=clone(snapshot);
+    for(const {supports} of selection.nodes){
+      if(isObject(supports)&&(supports.prototype!==true||supports.prototypeActions!==true))delete supports.prototypeActions;
+    }
+    sessions.set(key,{pairingId:pairing.id,projectId:pairing.projectId,projectKey:pairing.projectKey,fileKey:pairing.fileKey,sessionId:pairing.sessionId,selection,seen:Date.now()});return {ok:true};
   }
   async function pull(body,token){const pairing=await authenticate(body,token);const session=sessions.get(sessionKey(pairing.fileKey,pairing.sessionId));if(!session||session.pairingId!==pairing.id)throw fail('请先上报当前选区',409);session.seen=Date.now();const batch=[...commands.values()].filter(value=>value.status==='pending'&&value.pairingId===pairing.id&&value.command.fileKey===body.fileKey&&value.command.sessionId===body.sessionId&&value.leasedUntil<=Date.now()).slice(0,10);for(const value of batch)value.leasedUntil=Date.now()+leaseMs;return {commands:batch.map(value=>clone(value.command))};}
   async function ack(body,token){
@@ -296,6 +403,8 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       const record=commands.get(result.id);
       if(result.ok&&['get-prototype-links','set-prototype-link'].includes(record.command.type))
         assertPrototypeReceipt(record.command,result);
+      if(result.ok&&['get-annotations','append-annotation'].includes(record.command.type))
+        assertAnnotationReceipt(record.command,result);
       if(record.command.type!=='create-layout'||!result.ok)continue;
       const nodes=result.data?.content?.nodes;
       if(!Array.isArray(nodes)||nodes.length!==record.command.nodes.length||result.changedNodeIds.length!==nodes.length||

@@ -10,6 +10,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { OriginalEditorManager, registerOriginalEditorSchemes } = require('./original-editor.cjs');
 const { navigateAndWait, createLocalNavigationQueue } = require('./local-navigation.cjs');
+const { createLocalServiceSupervisor } = require('./local-service-supervisor.cjs');
 const { FigmaHostManager, isTrustedLocalMainFrame, allowsFigmaThumbnailRequest } = require('./figma-host.cjs');
 const {isOAuthStartURL,createOAuthWindow}=require('./figma-oauth-window.cjs');
 
@@ -47,19 +48,50 @@ registerOriginalEditorSchemes();
 let mainWindow;
 const canvasWindows = new Set();
 const oauthWindows = new Set();
-let childServer;
+let serviceStatus = { state: 'starting' };
 let originalEditor;
 let figmaHost;
 let activeSurface = 'none';
 let surfaceRequest = 0;
-let startupFailure;
 let smokeResultWritten = false;
 let quitPrepared = false;
 let preparingQuit = false;
+let releaseServiceForQuit = null;
 let navigationPrepared = false;
 let navigationTarget = null;
+let shuttingDown = false;
 const diagnostics = { url: baseURL.href, mode: 'local-reconstruction', errors: [], console: [] };
 function navigationTrace(step, extra={}) { diagnostics.navigation ||= [];if(diagnostics.navigation.length<80)diagnostics.navigation.push({step,time:Date.now(),...extra}); }
+
+function reportLocalService(status,error) {
+  serviceStatus=status;
+  diagnostics.localService ||= [];
+  diagnostics.localService.push({...status,time:Date.now(),...(error&&{error:error.message})});
+  if(diagnostics.localService.length>30)diagnostics.localService.shift();
+  try{
+    const contents=mainWindow&&!mainWindow.isDestroyed()?mainWindow.webContents:null;
+    if(contents&&!contents.isDestroyed()&&isLocalURL(contents.getURL()))contents.send('m0-local:service-status',status);
+  }catch{} // The native renderer can finish closing between the check and send.
+}
+
+const localService=createLocalServiceSupervisor({
+  launch:launchLocalServer,probeReady:serverIsReady,onState:reportLocalService,
+});
+
+function requireLocalService() {
+  if(serviceStatus.state==='recovering'||serviceStatus.state==='failed')
+    throw Object.assign(new Error(serviceStatus.message),{code:'LOCAL_SERVICE_UNAVAILABLE'});
+}
+
+function holdQuitService(){
+  releaseServiceForQuit??=localService.hold();
+}
+function cancelQuitPreparation(){
+  quitPrepared=false;
+  preparingQuit=false;
+  releaseServiceForQuit?.();
+  releaseServiceForQuit=null;
+}
 
 function isLocalURL(value) {
   try {
@@ -88,6 +120,7 @@ function canShowSurface(event) {
 }
 
 async function localRPC(namespace, method, args = []) {
+  requireLocalService();
   const response = await fetch(new URL('/__local/rpc', baseURL), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Origin: baseURL.origin },
@@ -108,6 +141,7 @@ function getInfo() {
 }
 
 const enqueueLocalPage = createLocalNavigationQueue(async url => {
+  requireLocalService();
   if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Local application window is closed');
   if (mainWindow.webContents.getURL() === url && !mainWindow.webContents.isLoadingMainFrame()) return;
   navigationTrace('local-page-request', { url });
@@ -116,6 +150,7 @@ const enqueueLocalPage = createLocalNavigationQueue(async url => {
   if (originalEditor) originalEditor.allowNavigate = true;
   try {
     await originalEditor?.flush();
+    requireLocalService();
     navigationTrace('files-flushed', { url });
     navigationPrepared = true;
     if (originalEditor?.visible) originalEditor.hide();
@@ -137,6 +172,13 @@ function openLocalPage(url) {
   return enqueueLocalPage(url);
 }
 
+function navigateLocalFromShell(url){
+  void openLocalPage(url).catch(error=>{
+    diagnostics.errors.push({type:'local-navigation',message:error.message});
+    if(error.code!=='LOCAL_SERVICE_UNAVAILABLE')dialog.showErrorBox('页面尚未切换',error.message);
+  });
+}
+
 function openFigmaOAuthWindow(url){
   const window=createOAuthWindow({electron:require('electron'),mainWindow,baseURL,url});
   oauthWindows.add(window);
@@ -155,6 +197,7 @@ function installBridge() {
     switch (method) {
       case 'getInfo': return getInfo();
       case 'getBaseURL': return baseURL.origin;
+      case 'getServiceStatus': return serviceStatus;
       case 'getBounds': return mainWindow.getBounds();
       case 'minimize': mainWindow.minimize(); return true;
       case 'toggleMaximize':
@@ -226,9 +269,12 @@ function installBridge() {
   ipcMain.on('authentic-editor:blocked', (event, value) => originalEditor?.recordRendererBlock(event, value));
 }
 
-async function serverIdentity() {
+async function serverIdentity(signal) {
   try {
-    const response = await fetch(new URL('/__local/health', baseURL), { signal: AbortSignal.timeout(700) });
+    const timeout=AbortSignal.timeout(700);
+    const response = await fetch(new URL('/__local/health', baseURL),{
+      signal:signal?AbortSignal.any([signal,timeout]):timeout,
+    });
     if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) return null;
     return await response.json();
   } catch {
@@ -237,14 +283,26 @@ async function serverIdentity() {
 }
 
 function matchesDesktopInstance(status){return status?.ok===true&&(status.product||status.app)==='astrix-workbench'&&status.version===layout.version&&(status.surface||status.profile)==='desktop'&&status.instanceId===instanceId;}
-async function serverIsReady(){return matchesDesktopInstance(await serverIdentity());}
+async function serverIsReady(signal){return matchesDesktopInstance(await serverIdentity(signal));}
 async function availablePort(preferred){
   return new Promise((resolve,reject)=>{const probe=net.createServer();probe.once('error',reject);probe.listen(preferred,'127.0.0.1',()=>{const port=probe.address().port;probe.close(error=>error?reject(error):resolve(port));});});
 }
 
+function launchLocalServer(){
+  const entry = path.join(layout.webRoot, 'server', 'index.mjs');
+  const child = spawn(process.execPath,[entry],{
+    cwd:layout.webRoot,
+    env:{...process.env,ELECTRON_RUN_AS_NODE:'1',ASTRIX_PORT:baseURL.port||'80',M0_LOCAL_PORT:baseURL.port||'80',PORT:baseURL.port||'80'},
+    stdio:['ignore','pipe','pipe'],windowsHide:true,
+  });
+  child.stdout.on('data',data=>process.stdout.write(`[local server] ${data}`));
+  child.stderr.on('data',data=>process.stderr.write(`[local server] ${data}`));
+  return child;
+}
+
 async function ensureServer() {
   const existing=await serverIdentity();
-  if(matchesDesktopInstance(existing))return;
+  if(matchesDesktopInstance(existing)){reportLocalService({state:'ready'});return;}
   if(explicitURL)throw new Error(`指定地址 ${baseURL.origin} 未提供本次 Astrix ${layout.version} 桌面实例；请使用匹配的 ASTRIX_INSTANCE_ID，或移除 ASTRIX_URL / M0_LOCAL_URL 后由客户端启动。`);
   try{await availablePort(Number(baseURL.port)||80);}catch(error){
     if(error.code!=='EADDRINUSE')throw error;
@@ -252,27 +310,8 @@ async function ensureServer() {
     baseURL.port=String(await availablePort(0));
   }
   diagnostics.url=baseURL.href;
-  const entry = path.join(layout.webRoot, 'server', 'index.mjs');
-  await fs.access(entry);
-  childServer = spawn(process.execPath, [entry], {
-    cwd: layout.webRoot,
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ASTRIX_PORT:baseURL.port||'80', M0_LOCAL_PORT: baseURL.port || '80', PORT: baseURL.port || '80' },
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
-  childServer.stdout.on('data', (data) => process.stdout.write(`[local server] ${data}`));
-  childServer.stderr.on('data', (data) => process.stderr.write(`[local server] ${data}`));
-  childServer.once('error', (error) => { startupFailure = error; });
-  childServer.once('exit', (code) => {
-    if (code && !startupFailure) startupFailure = new Error(`Local server exited with code ${code}.`);
-  });
-  const until = Date.now() + 30_000;
-  while (Date.now() < until) {
-    if (startupFailure) throw startupFailure;
-    if (await serverIsReady()) return;
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  throw new Error(`Local server did not become ready at ${baseURL.origin}.`);
+  await fs.access(path.join(layout.webRoot,'server','index.mjs'));
+  await localService.start();
 }
 
 async function writeSmokeResult(extra = {}) {
@@ -307,8 +346,11 @@ async function openCanvasWindow(invite) {
   peer.once('closed',()=>canvasWindows.delete(peer));
   peer.once('ready-to-show',()=>peer.show());
   peer.webContents.setWindowOpenHandler(({url})=>{if(isCanvasInviteURL(url))openCanvasWindow(new URL(url).searchParams.get('invite')).catch(error=>dialog.showErrorBox('协作窗口未打开',error.message));return {action:'deny'};});
-  peer.webContents.on('will-navigate',(event,url)=>{if(!isCanvasInviteURL(url))event.preventDefault();});
-  peer.webContents.on('will-prevent-unload',()=>peer.show());
+  peer.webContents.on('will-navigate',(event,legacyURL)=>{if(!isCanvasInviteURL(event.url??legacyURL))event.preventDefault();});
+  peer.webContents.on('will-prevent-unload',()=>{
+    peer.show();
+    if(releaseServiceForQuit)cancelQuitPreparation();
+  });
   const url=new URL('/local-canvas/index.html',baseURL);url.searchParams.set('invite',invite);
   try{await peer.loadURL(url.href);}catch(error){peer.destroy();throw error;}
   return peer;
@@ -344,14 +386,21 @@ async function createWindow() {
   mainWindow.localDiagnostics = diagnostics;
   let closePrepared = false;
   let preparingClose = false;
+  let releaseServiceForClose = null;
+  const releaseCloseHold=()=>{releaseServiceForClose?.();releaseServiceForClose=null;};
   mainWindow.on('close', event => {
     navigationTrace('close-request', { closePrepared, ready: originalEditor?.ready });
-    if (closePrepared || !originalEditor?.ready && !figmaHost?.hasLivePage()) return;
+    if (closePrepared) return;
+    if(!originalEditor?.ready&&!figmaHost?.hasLivePage()){
+      releaseServiceForClose??=localService.hold();
+      return;
+    }
     event.preventDefault();
     if (preparingClose) return;
     preparingClose = true;
+    releaseServiceForClose=localService.hold();
     (async()=>{await originalEditor?.flush();return await figmaHost?.prepareClose()!==false;})().then(allowed => {
-      if(!allowed){preparingClose=false;navigationTrace('figma-close-cancelled');return;}
+      if(!allowed){preparingClose=false;releaseCloseHold();navigationTrace('figma-close-cancelled');return;}
       navigationTrace('close-files-flushed');
       closePrepared = true;
       originalEditor.allowClose = true;
@@ -360,6 +409,7 @@ async function createWindow() {
       navigationTrace('close-save-failed', { error: error.message });
       diagnostics.errors.push({ type: 'close-save', message: error.message });
       preparingClose = false;
+      releaseCloseHold();
       if(error.code==='FIGMA_CLOSE_FAILED')dialog.showErrorBox('Figma 页面尚未关闭',error.message);
       else dialog.showErrorBox('文件尚未保存', `原版编辑器未能保存文件，窗口已保留。\n${error.message}`);
     });
@@ -367,8 +417,12 @@ async function createWindow() {
   mainWindow.webContents.on('will-prevent-unload', event => {
     navigationTrace('main-will-prevent-unload',{closePrepared,quitPrepared,navigationPrepared});
     if (closePrepared || quitPrepared || navigationPrepared) event.preventDefault();
+    else if(releaseServiceForClose||releaseServiceForQuit){
+      releaseCloseHold();
+      cancelQuitPreparation();
+    }
   });
-  mainWindow.once('closed', () => { originalEditor?.dispose();figmaHost?.dispose(); });
+  mainWindow.once('closed', () => { originalEditor?.dispose();figmaHost?.dispose();releaseCloseHold(); });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if(isOAuthStartURL(url,baseURL)){openFigmaOAuthWindow(url);return{action:'deny'};}
     navigationTrace('window-open',{url});
@@ -378,19 +432,14 @@ async function createWindow() {
     }
     // The local settings link uses target="_blank". Keep that usable inside the
     // one local application window without allowing remote popups.
-    if (isLocalURL(url)) openLocalPage(url).catch((error) => {
-      diagnostics.errors.push({ type: 'local-navigation', message: error.message });
-      dialog.showErrorBox('页面尚未切换', error.message);
-    });
+    if (isLocalURL(url)) navigateLocalFromShell(url);
     return { action: 'deny' };
   });
-  mainWindow.webContents.on('will-navigate', (event, url) => {
+  mainWindow.webContents.on('will-navigate', (event, legacyURL) => {
+    const url=event.url??legacyURL;
     navigationTrace('will-navigate',{url});
     event.preventDefault();
-    if (isLocalURL(url)) openLocalPage(url).catch(error => {
-      diagnostics.errors.push({ type: 'local-navigation', message: error.message });
-      dialog.showErrorBox('页面尚未切换', error.message);
-    });
+    if (isLocalURL(url)) navigateLocalFromShell(url);
   });
   mainWindow.webContents.on('render-process-gone', (_event, details) => diagnostics.errors.push({ type: 'renderer', ...details }));
   mainWindow.webContents.on('console-message', (details) => {
@@ -416,25 +465,29 @@ app.on('window-all-closed', () => app.quit());
 function installApplicationMenu(){
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     {label:'Astrix',submenu:[{role:'about'},{label:'打开原设计界面',click:()=>{app.relaunch({args:[...process.argv.slice(1).filter(argument=>argument!=='--legacy-ui'),'--legacy-ui']});app.quit();}},{type:'separator'},{role:'hide'},{role:'hideOthers'},{role:'unhide'},{type:'separator'},{role:'quit'}]},
-    {label:'文件',submenu:[{label:'工作台首页',click:()=>void openLocalPage(new URL('/home',baseURL).href)},{label:'项目与会话',click:()=>void openLocalPage(new URL('/__local/projects',baseURL).href)},{label:'模型与工作区设置',click:()=>void openLocalPage(new URL('/__local/settings',baseURL).href)}]},
+    {label:'文件',submenu:[{label:'工作台首页',click:()=>navigateLocalFromShell(new URL('/home',baseURL).href)},{label:'项目与会话',click:()=>navigateLocalFromShell(new URL('/__local/projects',baseURL).href)},{label:'模型与工作区设置',click:()=>navigateLocalFromShell(new URL('/__local/settings',baseURL).href)}]},
     {role:'editMenu'},{role:'viewMenu'},{role:'windowMenu'},
   ]));
 }
 app.on('before-quit', event => {
+  holdQuitService();
   if (!quitPrepared && (originalEditor?.ready || figmaHost?.hasLivePage())) {
     event.preventDefault();
     if (preparingQuit) return;
     preparingQuit = true;
-    (async()=>{await originalEditor?.flush();return await figmaHost?.prepareClose()!==false;})().then(allowed => {if(!allowed){preparingQuit=false;return;}quitPrepared = true;if(originalEditor)originalEditor.allowClose = true;app.quit();}).catch(error => {
-      preparingQuit = false;
+    (async()=>{await originalEditor?.flush();return await figmaHost?.prepareClose()!==false;})().then(allowed => {if(!allowed){cancelQuitPreparation();return;}quitPrepared = true;if(originalEditor)originalEditor.allowClose = true;app.quit();}).catch(error => {
+      cancelQuitPreparation();
       if(error.code==='FIGMA_CLOSE_FAILED')dialog.showErrorBox('Figma 页面尚未关闭',error.message);
       else dialog.showErrorBox('文件尚未保存', `原版编辑器未能保存文件，应用已保留。\n${error.message}`);
     });
     return;
   }
+});
+app.on('will-quit',()=>{
+  shuttingDown=true;
+  localService.stop();
   originalEditor?.dispose();
   figmaHost?.dispose();
-  if (childServer && !childServer.killed) childServer.kill('SIGTERM');
 });
 process.on('SIGTERM', () => app.quit());
 
@@ -452,15 +505,16 @@ if (!app.requestSingleInstanceLock()) {
     installBridge();
     installApplicationMenu();
     await ensureServer();
-    await createWindow();
+    if(!shuttingDown)await createWindow();
   }).catch(async (error) => {
+    if(shuttingDown)return;
     diagnostics.errors.push({ type: 'startup', message: error.message });
     if (smokeTest) await writeSmokeResult({ loaded: false });
     else dialog.showErrorBox('Astrix 启动失败', error.message);
     console.error(error);
     originalEditor?.dispose();
     figmaHost?.dispose();
-    if (childServer && !childServer.killed) childServer.kill('SIGTERM');
+    localService.stop();
     app.exit(1);
   });
 }

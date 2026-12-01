@@ -26,13 +26,28 @@
   <details id="prototype-actions" hidden>
     <summary>原型连线</summary>
     <p id="prototype-current" class="subtle"></p>
-    <label for="prototype-destination">同页目标画板</label>
+    <label id="prototype-action-choice" hidden>点击后的动作<select id="prototype-action">
+      <option value="NAVIGATE">跳转到画板</option><option value="OVERLAY">打开浮层</option><option value="BACK">返回上一屏</option>
+    </select></label>
+    <label id="prototype-destination-label" for="prototype-destination">同页目标画板</label>
     <div class="prototype-row">
       <select id="prototype-destination" disabled></select>
       <button id="prototype-apply" class="primary" type="button" disabled>新增点击跳转</button>
       <button id="prototype-refresh" type="button">刷新</button>
     </div>
     <p id="prototype-feedback" role="status"></p>
+  </details>
+  <details id="annotation-actions" hidden>
+    <summary>图层标注</summary>
+    <p id="annotation-count" class="subtle"></p>
+    <ol id="annotation-list" aria-label="已有 Figma 标注"></ol>
+    <label for="annotation-label">新增标注</label>
+    <textarea id="annotation-label" maxlength="500" rows="3" placeholder="例如，输入错误时显示此提示"></textarea>
+    <div class="annotation-row">
+      <button id="annotation-append" class="primary" type="button" disabled>添加标注</button>
+      <button id="annotation-refresh" type="button">刷新</button>
+    </div>
+    <p id="annotation-feedback" role="status"></p>
   </details>
   <div class="export-row"><button id="export-json" data-command>导出真实 JSON</button><button id="export-svg" data-command>导出真实 SVG</button></div><p class="subtle">手动操作只针对打开面板时的文件、会话和选区版本；切换后需重新打开面板。AI 写入开关不影响这些明确的手动操作。</p><pre id="command-result" aria-label="插件执行结果">尚未执行操作</pre><button id="download-result" hidden>下载真实导出结果</button></dialog>
 <dialog id="figma-html-dialog" aria-labelledby="figma-html-title">

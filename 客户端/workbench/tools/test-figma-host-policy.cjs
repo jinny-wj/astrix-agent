@@ -580,13 +580,12 @@ test('owner navigation prevents stale status requests from restoring the remote 
   assert.deepEqual(view.webContents.loads,[url]);
 });
 
-test('a stalled or crashed Figma renderer reveals the local recovery UI and allows reopen',t=>{
+test('a stalled Figma renderer reveals the recovery UI and accepts a late successful load',t=>{
   const f=fixture({navigationTimeoutMs:20}),url='https://www.figma.com/design/FixtureKey/Fixture';
   t.after(()=>f.manager.dispose());
   t.mock.timers.enable({apis:['setTimeout']});
   f.manager.show({url,bounds});
   const view=f.manager.view;
-  const contents=view.webContents;
   t.mock.timers.tick(20);
   assert.match(f.manager.status().error,/加载超时/);
   assert.equal(f.manager.status().loading,false);
@@ -594,13 +593,54 @@ test('a stalled or crashed Figma renderer reveals the local recovery UI and allo
   commitOfficialNavigation(view,url);
   assert.equal(f.manager.status().error,null);
   assert.equal(view.getVisible(),true);
+});
+test('a visible crashed Figma draft gets one same-file recovery in its original session',async t=>{
+  const f=fixture(),url='https://www.figma.com/design/FixtureKey/branch/BranchKey/Fixture?node-id=4-2';
+  t.after(()=>f.manager.dispose());
+  f.manager.show({url,bounds,projectId:1});
+  const previous=f.manager.view,contents=previous.webContents;
+  commitOfficialNavigation(previous,url);
   contents.emit('render-process-gone',event(),{reason:'crashed'});
-  assert.equal(f.manager.status().loading,false);
-  assert.equal(view.getVisible(),false);
-  f.manager.show({url,bounds});
-  assert.deepEqual(contents.loads,[url,url]);
-  commitOfficialNavigation(view,url);
-  assert.equal(view.getVisible(),true);
+  assert.equal(f.manager.status().recovering,true);
+  assert.equal(f.manager.status().visible,false);
+  await new Promise(resolve=>setImmediate(resolve));
+  const retryView=f.manager.view;
+  assert.notEqual(retryView,previous);
+  assert.equal(contents.closed,true);
+  assert.equal(retryView.options.webPreferences.session,f.session);
+  assert.deepEqual(retryView.webContents.loads,[url]);
+  contents.emit('did-fail-load',event(),-2,'Old renderer',url,true);
+  assert.equal(f.manager.status().error,null);
+  commitOfficialNavigation(retryView,url);
+  assert.equal(f.manager.status().recovering,false);
+  assert.equal(f.manager.status().visible,true);
+
+  retryView.webContents.emit('render-process-gone',event(),{reason:'crashed'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.manager.view,null);
+  assert.equal(f.manager.status().recovering,false);
+  assert.match(f.manager.status().error,/请重新打开稿件/);
+  f.manager.show({url,bounds,projectId:1});
+  assert.deepEqual(f.manager.view.webContents.loads,[url]);
+});
+test('a scheduled Figma renderer recovery does not reopen a hidden or superseded draft',async t=>{
+  const f=fixture(),first='https://www.figma.com/design/FixtureA/A',second='https://www.figma.com/design/FixtureB/B';
+  t.after(()=>f.manager.dispose());
+  f.manager.show({url:first,bounds,projectId:'1'});
+  const previous=f.manager.view;
+  commitOfficialNavigation(previous,first);
+  previous.webContents.emit('render-process-gone',event(),{reason:'killed'});
+  f.manager.show({url:second,bounds,projectId:'1'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.manager.view.webContents.loads,[second]);
+  assert.equal(f.manager.status().recovering,false);
+  const current=f.manager.view;
+  commitOfficialNavigation(current,second);
+  f.manager.hide();
+  current.webContents.emit('render-process-gone',event(),{reason:'crashed'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.manager.view,null);
+  assert.equal(f.manager.status().visible,false);
 });
 test('clipboard permissions require own visible Figma main frame and a recent real input event',()=>{const f=fixture();f.manager.show({bounds});const c=f.manager.view.webContents;c.url='https://www.figma.com/design/a/name';const request=(name,details={isMainFrame:true,requestingUrl:c.url})=>{let result;f.session.permission(c,name,value=>result=value,details);return result;};assert.equal(request('clipboard-read'),false);c.emit('before-mouse-event',{}, {type:'mouseDown'});assert.equal(request('clipboard-read'),true);assert.equal(request('clipboard-sanitized-write'),true);assert.equal(request('fileSystem'),false);assert.equal(request('media'),false);assert.equal(request('clipboard-read',{isMainFrame:false,requestingUrl:c.url}),false);f.manager.hide();assert.equal(request('clipboard-read'),false);f.manager.dispose();});
 test('downloads require user interaction and retain a native save dialog rather than an automatic path',()=>{const f=fixture();f.manager.show({bounds});const c=f.manager.view.webContents;c.url='https://www.figma.com/design/a/name';const item={getFilename:()=>'/../../export.svg',setSaveDialogOptions(value){this.options=value;}};let e=event();f.session.emit('will-download',e,item,c);assert.equal(e.prevented,true);c.emit('before-input-event',{}, {type:'keyDown'});e=event();f.session.emit('will-download',e,item,c);assert.equal(e.prevented,false);assert.equal(item.options.defaultPath,'/tmp/export.svg');assert.equal(Object.hasOwn(item,'savePath'),false);e=event();f.session.emit('will-download',e,item,new Contents());assert.equal(e.prevented,true);f.manager.dispose();});

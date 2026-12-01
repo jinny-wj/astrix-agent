@@ -78,6 +78,52 @@ test('prototype linking refuses unconfirmed replacement, preserves transitions, 
   assert.equal(p.documentWrites.commitUndo,1);
 });
 
+test('overlay and back use native actions and compare the previous mode as well as its frame',async()=>{
+  const p=fixture();
+  assert.equal(p.snapshot().nodes[0].supports.prototypeActions,true);
+  p.text.reactions=[hover,click(p.frame.id)];
+  const target={action:'OVERLAY',destinationId:p.frame.id};
+  const old={action:'NAVIGATE',destinationId:p.frame.id};
+  const blocked=await p.execute('set-prototype-link',target);
+  assert.equal(blocked.ok,false);
+  assert.equal((await p.execute('set-prototype-link',{...target,expectedClickAction:target})).ok,false);
+  assert.deepEqual(p.text.reactions,[hover,click(p.frame.id)]);
+
+  const overlay=await p.execute('set-prototype-link',{...target,expectedClickAction:old});
+  assert.equal(overlay.ok,true);
+  assert.equal(overlay.data.content.action,'OVERLAY');
+  assert.deepEqual(overlay.data.content.previousClickAction,old);
+  const actions=[hover,{trigger:{type:'ON_CLICK'},actions:[
+    {type:'NODE',destinationId:p.frame.id,navigation:'OVERLAY',transition:null,preserveScrollPosition:false},
+  ]}];
+  assert.deepEqual(p.text.reactions,actions);
+  const inspected=await p.execute('get-prototype-links');
+  assert.deepEqual(inspected.data.content.click,{kind:'simple',...target});
+  assert.equal((await p.execute('set-prototype-link',{destinationId:p.frame.id,expectedClickDestinationId:p.frame.id})).ok,false);
+
+  p.figma.getNodeByIdAsync=()=>{throw Error('Back has no destination lookup');};
+  const back=await p.execute('set-prototype-link',{action:'BACK',expectedClickAction:target});
+  assert.equal(back.ok,true);
+  assert.equal(back.data.content.action,'BACK');
+  assert.equal(back.data.content.destination,null);
+  assert.equal(back.data.content.navigation,null);
+  assert.deepEqual(back.data.content.previousClickAction,target);
+  assert.deepEqual(p.text.reactions,[hover,{trigger:{type:'ON_CLICK'},actions:[{type:'BACK'}]}]);
+  assert.deepEqual((await p.execute('get-prototype-links')).data.content.click,{kind:'simple',action:'BACK'});
+  assert.equal((await p.execute('set-prototype-link',{action:'BACK',expectedClickAction:{action:'BACK'}})).data.content.changed,false);
+  assert.equal(p.documentWrites.commitUndo,2);
+});
+
+test('a prototype write only acknowledges the action Figma returns after its setter resolves',async()=>{
+  const p=fixture();
+  p.text.setReactionsAsync=async()=>{};
+  const result=await p.execute('set-prototype-link',{action:'BACK',expectedClickAction:null});
+  assert.equal(result.ok,false);
+  assert.match(result.message,/Figma 未确认/);
+  assert.deepEqual(p.text.reactions,[]);
+  assert.equal(p.documentWrites.commitUndo,0);
+});
+
 test('prototype commands require the exact live selection and a same-page screen',async()=>{
   const p=fixture(),command={destinationId:p.frame.id};
   const deniedPage=await p.execute('set-prototype-link',{...command,pageId:'5:1'});
@@ -85,6 +131,7 @@ test('prototype commands require the exact live selection and a same-page screen
   const oldPage={id:'7:2',type:'PAGE',children:[],appendChild:p.page.appendChild};
   oldPage.appendChild(p.other);
   assert.equal((await p.execute('set-prototype-link',{destinationId:p.other.id})).ok,false);
+  assert.equal((await p.execute('set-prototype-link',{action:'OVERLAY',destinationId:p.other.id})).ok,false);
   p.frame.appendChild(p.other);
   assert.equal((await p.execute('set-prototype-link',{destinationId:p.other.id})).ok,false);
 

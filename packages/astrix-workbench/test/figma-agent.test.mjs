@@ -134,6 +134,33 @@ test('automatic prototyping requires a unique destination and cannot replace exi
   assert.equal(f.plugin.undos,1);
 });
 
+test('Agent creates a native overlay and changes it to Back only after comparing and approving the existing action',async t=>{
+  const f=await fixture(t,{prototype:true}),destinationId=f.plugin.frame.id;
+  const prompts=[];
+  const scope=await createFigmaAgentScope({
+    bridge:f.bridge,workspaceService:f.workspaceService,projectId:1,context:f.context,allowWrite:true,
+    confirmWrite:async change=>prompts.push(change.targets[0].changes[0]),
+  });
+  await assert.rejects(scope.call('figma_set_prototype_link',{action:'BACK'}),/先查看/);
+  await scope.call('figma_get_prototype_links');
+  const overlay={action:'OVERLAY',destinationId};
+  const added=await scope.call('figma_set_prototype_link',overlay);
+  assert.equal(added.data.content.action,'OVERLAY');
+  assert.equal(f.plugin.text.reactions[0].actions[0].navigation,'OVERLAY');
+  await assert.rejects(scope.call('figma_set_prototype_link',{action:'BACK'}),/每次确认/);
+  await assert.rejects(scope.call('figma_set_prototype_link',{
+    action:'BACK',expectedClickAction:{action:'NAVIGATE',destinationId},
+  }),/动作已变化/);
+  const back=await scope.call('figma_set_prototype_link',{action:'BACK',expectedClickAction:overlay});
+  assert.equal(back.acknowledged,true);
+  assert.equal(back.data.content.action,'BACK');
+  assert.equal(back.data.content.destination,null);
+  assert.equal(f.plugin.text.reactions[0].actions[0].type,'BACK');
+  assert.match(prompts[0],/打开浮层/);
+  assert.match(prompts[1],/替换现有浮层.*返回上一屏/);
+  assert.equal(f.plugin.undos,2);
+});
+
 test('revoking Figma write permission while waiting for approval prevents plugin execution',async t=>{
   const f=await fixture(t);
   let allowed=true,shown,approve;

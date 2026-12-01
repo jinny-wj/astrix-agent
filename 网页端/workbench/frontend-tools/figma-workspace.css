@@ -70,19 +70,34 @@
 #figma-assets-feedback { color: #55647a; margin-bottom: 0; }
 #figma-assets-feedback[data-error='true'] { color: #9d342d; }
 
-#prototype-actions {
+#prototype-actions, #annotation-actions {
   margin-top: 12px;
   padding: 12px;
   border: 1px solid #e3eaf5;
   border-radius: 8px;
   background: #f8fafd;
 }
-#prototype-actions > summary { cursor: pointer; font-weight: 650; }
-#prototype-actions > label { margin-block: 8px 5px; }
-#prototype-actions > p { margin-bottom: 0; }
-.prototype-row { display: flex; gap: 6px; }
+#prototype-actions > summary, #annotation-actions > summary { cursor: pointer; font-weight: 650; }
+#prototype-actions > label, #annotation-actions > label { margin-block: 8px 5px; }
+#prototype-actions > p, #annotation-actions > p { margin-bottom: 0; }
+#prototype-action { display: block; width: 100%; margin-top: 5px; }
+.prototype-row, .annotation-row { display: flex; gap: 6px; }
 .prototype-row select { flex: 1; }
-#prototype-feedback[data-error='true'] { color: #9d342d; }
+#prototype-feedback[data-error='true'], #annotation-feedback[data-error='true'] { color: #9d342d; }
+#prototype-action-choice[hidden], #prototype-destination-label[hidden] { display: none; }
+#annotation-list { max-height: 130px; overflow-y: auto; margin-block: 5px; }
+#annotation-list li { white-space: pre-wrap; overflow-wrap: anywhere; }
+#annotation-label {
+  display: block;
+  width: 100%;
+  min-height: 62px;
+  margin-bottom: 6px;
+  padding: 7px 8px;
+  border: 1px solid #dee6f1;
+  border-radius: 6px;
+  resize: vertical;
+  font: inherit;
+}
 
 #figma-html-feedback {
   color: #55647a;
