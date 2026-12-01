@@ -20,9 +20,9 @@ async function fixture(context: { after: (fn: () => Promise<void>) => void }) {
   context.after(async () => { await application.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(temporary, { recursive: true, force: true }) })
   const base = `http://127.0.0.1:${port}`
   const html = await readFile(new URL('../workbench/frontend-tools/figma-workspace.html', import.meta.url), 'utf8')
-  const { parseFigmaFilePath } = await import(new URL('../workbench/frontend-tools/figma-file-path.mjs', import.meta.url).href)
+  const figmaTargets = await import(new URL('../workbench/frontend-tools/figma-file-path.mjs', import.meta.url).href)
   const script = (await readFile(new URL('../workbench/frontend-tools/figma-workspace.js', import.meta.url), 'utf8'))
-    .replace(/^import \{parseFigmaFilePath\} from .*;\n/m, '')
+    .replace(/^import \{[^\n]+\} from ['"]\.\/figma-file-path\.mjs['"];\n/m, '')
   const calls: string[] = []
   async function load(query = '', unavailable = false, native = false, hooks: {
     beforeFetch?: (url: string) => Promise<void | Response>
@@ -39,7 +39,7 @@ async function fixture(context: { after: (fn: () => Promise<void>) => void }) {
     const nativeCalls: string[] = []
     if (native) sandbox.m0LocalDesktop = { figmaHost: { available: async () => true, show: async (params: { url: string; projectId: string }) => { nativeCalls.push('show'); return hooks.onShow?.(params) || {} }, hide: async () => { nativeCalls.push('hide') }, updateBounds: async () => ({}), onStatus() {} } }
     sandbox.window = sandbox; sandbox.parent = sandbox
-    Object.assign(sandbox, { parseFigmaFilePath, AbortController, AbortSignal })
+    Object.assign(sandbox, figmaTargets, { AbortController, AbortSignal })
     vm.runInNewContext(script, sandbox, { filename: 'figma-workspace.js' })
     for (let count = 0; count < 100; count++) { if (sandbox.m0FigmaWorkspace.getStatus().phase !== 'loading') return { sandbox, elements, listeners, nativeCalls }; await new Promise(resolve => setTimeout(resolve, 5)) }
     throw Error('Figma page did not finish initialization')

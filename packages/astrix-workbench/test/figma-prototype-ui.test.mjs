@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
-import {parseFigmaFilePath} from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
+import * as figmaFilePath from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
 
 const source=readFileSync(new URL('../../../网页端/workbench/frontend-tools/figma-workspace.js',import.meta.url),'utf8')
-  .replace(/^import \{parseFigmaFilePath\} from .*;\n/m,'');
+  .replace(/^import .* from .*figma-file-path\.mjs';\n/m,'');
 const fileKey='PrototypeFixture123';
 const fileURL='https://www.figma.com/design/'+fileKey;
 const sessionId='fixture-session';
@@ -20,7 +20,7 @@ function fixture(extraSupports={}, {embedded=false}={}){
   const window={},location=new URL('http://localhost:4317/figma-workspace.html?projectId=12');
   const parent=embedded?{postMessage(message){if(message.type==='host-request')hostRequests.push(message.payload);}}:window;
   const scope={
-    window,parent,location,URL,URLSearchParams,structuredClone,parseFigmaFilePath,AbortController,AbortSignal,
+    window,parent,location,URL,URLSearchParams,structuredClone,...figmaFilePath,AbortController,AbortSignal,
     Option:class {constructor(text,value){this.text=text;this.value=value;}},
     document:{
       getElementById(id){

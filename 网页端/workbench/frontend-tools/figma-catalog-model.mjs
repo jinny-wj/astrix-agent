@@ -1,12 +1,14 @@
-import {parseFigmaFilePath} from './figma-file-path.mjs';
+import {parseFigmaFilePath,canonicalizeFigmaTargetParameters} from './figma-file-path.mjs';
 
 export function figmaCatalogInput(value) {
   let url;try{url=new URL(String(value).trim());}catch{throw Error('请粘贴完整的 Figma 链接。');}
   if(url.protocol!=='https:'||!['figma.com','www.figma.com'].includes(url.hostname)||url.username||url.password||url.port)throw Error('请使用 figma.com 的 HTTPS 链接。');
+  const file=parseFigmaFilePath(url.pathname);
+  if(file)canonicalizeFigmaTargetParameters(url);
   url.hash='';
   const allowed=new Set(['node-id','page-id','mode','viewport','scaling','content-scaling','hide-ui']);
   for(const key of [...url.searchParams.keys()])if(!allowed.has(key))url.searchParams.delete(key);
-  return {url:url.href,kind:parseFigmaFilePath(url.pathname)?'file':'source'};
+  return {url:url.href,kind:file?'file':'source'};
 }
 
 export function figmaThumbnailUrl(value) {

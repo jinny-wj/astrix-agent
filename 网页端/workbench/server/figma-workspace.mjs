@@ -2,7 +2,7 @@ import path from 'node:path';
 import {readFile} from 'node:fs/promises';
 import {randomUUID,createHash} from 'node:crypto';
 import {generateKrn} from '../plugins/local-generators.mjs';
-import {parseFigmaFilePath} from '../frontend-tools/figma-file-path.mjs';
+import {canonicalizeFigmaTargetParameters,parseFigmaFilePath,parseFigmaTarget} from '../frontend-tools/figma-file-path.mjs';
 import {documentToSVG,importDesignJSON,pageNodes,walkDocument} from '../canvas/model.mjs';
 import {encodeFigmaBridgeAsset,encodeFigmaExport,figmaExportContentType} from './figma-export-assets.mjs';
 
@@ -14,14 +14,14 @@ const htmlEscape=value=>String(value).replace(/[&<>"']/g,char=>({
 }[char]));
 
 function linkedSelection(binding){
-  if(!binding.fileKey||!binding.url)return '';
+  if(!binding.fileKey||!binding.url)return null;
   const url=new URL(binding.url);
-  if(!/^\/(design|file)\//.test(url.pathname))return '';
-  return url.searchParams.get('node-id')?.replace('-',':')||'';
+  const file=parseFigmaFilePath(url.pathname),target=parseFigmaTarget(url);
+  return file?.fileKey===binding.fileKey&&['design','file'].includes(file.kind)&&target?.parameter==='node-id'?target:null;
 }
 
 function requireLinkedSelection(binding,nodeId){
-  if(!/^\d+:\d+$/.test(nodeId)||linkedSelection(binding)!==nodeId)
+  if(linkedSelection(binding)?.nodeId!==nodeId)
     throw fail('Figma 选区已变化，请重新选择图层',409);
 }
 
@@ -66,6 +66,7 @@ export function normalizeFigmaWorkspaceURL(value){
   if(url.hostname==='figma.new')return {url:'https://figma.new/',fileKey:null};
   const file=parseFigmaFilePath(url.pathname);
   if(!file&&!['/','/files','/files/'].includes(url.pathname))throw fail('请使用有效的 Figma 文件链接或文件首页');
+  canonicalizeFigmaTargetParameters(url);
   url.hostname='www.figma.com';url.hash='';
   for(const key of [...url.searchParams.keys()])if(!['node-id','page-id','mode','viewport','scaling','content-scaling','hide-ui'].includes(key))url.searchParams.delete(key);
   return {url:url.href,fileKey:file?.fileKey||null};
@@ -212,7 +213,9 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
   }
   async function verifyLinkedExport(binding,nodeId,accountId){
     const current=await get(binding.projectId);
-    if(current.fileKey!==binding.fileKey||linkedSelection(current)!==nodeId||accountId!==api.findProject(binding.projectId)?.figmaAccountId)
+    const selected=linkedSelection(current);
+    if(current.fileKey!==binding.fileKey||selected?.nodeId!==nodeId||selected.pageId!==linkedSelection(binding)?.pageId||
+      accountId!==api.findProject(binding.projectId)?.figmaAccountId)
       throw fail('Figma 稿件或选区已变化，请重新选择图层',409);
   }
   async function exportHTML(projectId,body,signal,{resolveNode}={}){

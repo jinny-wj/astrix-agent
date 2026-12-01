@@ -1,4 +1,5 @@
 import {staticWebpDimensions} from './figma-webp.mjs';
+import {normalizeFigmaNodeId} from '../frontend-tools/figma-file-path.mjs';
 
 const NODE_ID=/^\d+:\d+$/;
 const IMAGE_HASH=/^[a-f\d]{40}$/i;
@@ -100,14 +101,14 @@ export async function uploadFigmaAsset({mcp,fileKey,pageId,nodeId,scaleMode,asse
 
 export function placedFigmaAssetId(receipt){
   const nodeId=receipt.placedOnNodeId??receipt.nodeId??receipt.placement?.nodeId;
-  return typeof nodeId==='string'?nodeId.replace('-',':'):undefined;
+  return typeof nodeId==='string'?(normalizeFigmaNodeId(nodeId)||nodeId):undefined;
 }
 
 function targetScript(target){
   return `
 const input = ${JSON.stringify({id:target.id,type:target.type})};
 const node = await figma.getNodeByIdAsync(input.id);
-if (!node || node.type !== input.type) return {problem:'changed'};
+if (!node || node.id !== input.id || node.type !== input.type) return {problem:'changed'};
 if (node.type === 'PAGE') return {pageId:node.id};
 let page = node;
 while (page && page.type !== 'PAGE') {
@@ -163,14 +164,15 @@ return {id:node.id,type:node.type,name:node.name,width:node.width,height:node.he
 
 export async function writeFigmaImage({mcp,fileKey,node,asset,beforeCall,signal,fetcher=globalThis.fetch}){
   const imageSize=checkAsset(asset);
-  if(!NODE_ID.test(node?.id||'')||typeof node.type!=='string')throw fail('请重新选择 Figma 页面或图层。');
+  if(!node?.id||normalizeFigmaNodeId(node.id)!==node.id||typeof node.type!=='string'||
+    node.type==='PAGE'&&!NODE_ID.test(node.id))throw fail('请重新选择 Figma 页面或图层。');
   const target=await mcp.use({fileKey,code:targetScript(node),signal,skillNames:readSkill,
     description:'核对图片要放入的 Figma 页面或图层'});
   if(target?.problem==='locked')throw fail('目标图层已锁定，解锁后再替换图片。');
   if(target?.problem==='complex')throw fail('目标图层使用了多个或已绑定的填充，保留这些填充需要在 Figma 中替换。');
   if(!NODE_ID.test(target?.pageId||''))throw fail('无法确认目标图层可用。请选择页面、画框或可填充的形状后重试。');
   const selected=node.type!=='PAGE';
-  if(!selected&&target.pageId!==node.id)throw fail('当前 Figma 页面已变化，请重试。');
+  if((node.pageId&&target.pageId!==node.pageId)||(!selected&&target.pageId!==node.id))throw fail('当前 Figma 页面已变化，请重试。');
   const oldPaint=target.paint;
   const scaleMode=['FIT','TILE'].includes(oldPaint?.scaleMode)?oldPaint.scaleMode:'FILL';
 

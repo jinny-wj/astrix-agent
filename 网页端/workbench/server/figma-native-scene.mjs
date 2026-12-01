@@ -1,7 +1,9 @@
+import {normalizeFigmaNodeId,normalizeFigmaPageId} from '../frontend-tools/figma-file-path.mjs';
+
 const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
 const fail=message=>Object.assign(new Error(message),{status:409});
-const idPattern=/^\d+:\d+$/;
-const sceneIdPattern=/^(?:\d+:\d+|I\d+:\d+(?:;\d+:\d+)+)$/;
+const pageId=id=>Boolean(id)&&normalizeFigmaPageId(id)===id;
+const sceneId=id=>Boolean(id)&&normalizeFigmaNodeId(id)===id;
 const number=(minimum,maximum)=>({type:'number',minimum,maximum});
 const choice=(...values)=>({type:'string',enum:values});
 const text={type:'string',minLength:1,maxLength:160};
@@ -87,15 +89,16 @@ function checkValue(value,schema){
 }
 
 export function targetInput(node){
-  if(!node||!idPattern.test(node.id||'')||typeof node.type!=='string'||node.type==='DOCUMENT')throw fail('请重新选择 Figma 页面或图层');
-  return {id:node.id,type:node.type,...(idPattern.test(node.pageId||'')&&{pageId:node.pageId})};
+  if(!node||!(node.type==='PAGE'?pageId:sceneId)(node.id)||typeof node.type!=='string'||node.type==='DOCUMENT')
+    throw fail('请重新选择 Figma 页面或图层');
+  return {id:node.id,type:node.type,...(pageId(node.pageId)&&{pageId:node.pageId})};
 }
 
 // This function is included verbatim in both remote scripts. All agent input is
 // serialized as data and cannot choose another file or a different root.
 export async function verifiedTarget(input){
   const target=await figma.getNodeByIdAsync(input.id);
-  if(!target||target.type!==input.type)return null;
+  if(!target||target.id!==input.id||target.type!==input.type)return null;
   let page=target;
   while(page&&page.type!=='PAGE')page=page.parent;
   if(!page||input.pageId&&page.id!==input.pageId)return null;
@@ -154,7 +157,7 @@ export function prepareFigmaLayerRead(args={},node){
       const root=receipt?.root;
       const layers=receipt?.layers;
       if(root?.id!==target.id||root?.type!==target.type||root.depth!==0||root.parentId!==null||
-        typeof root.name!=='string'||!idPattern.test(receipt?.pageId||'')||
+        typeof root.name!=='string'||!pageId(receipt?.pageId)||
         (target.pageId&&receipt.pageId!==target.pageId)||(target.type==='PAGE'&&receipt.pageId!==target.id)||
         !Array.isArray(layers)||layers.length>limit||typeof receipt.truncated!=='boolean'){
         throw fail('Figma 未返回当前图层的有效读取结果');
@@ -162,7 +165,7 @@ export function prepareFigmaLayerRead(args={},node){
       const depths=new Map([[target.id,0]]);
       for(const layer of layers){
         const parentDepth=depths.get(layer?.parentId);
-        if(!sceneIdPattern.test(layer?.id||'')||depths.has(layer.id)||parentDepth===undefined||
+        if(!sceneId(layer?.id)||depths.has(layer.id)||parentDepth===undefined||
           layer.depth!==parentDepth+1||layer.depth>depth||typeof layer.name!=='string'||typeof layer.type!=='string'){
           throw fail('Figma 返回了超出当前范围的图层数据');
         }
@@ -372,7 +375,7 @@ export function prepareFigmaLayerEdit(args,node){
 
 export function prepareFigmaSubtreeEdit(args,root,children){
   const target=targetInput(root);
-  if(!figmaSubtreeContainers.has(target.type)||!object(args)||Object.keys(args).some(key=>key!=='updates')||
+  if(!pageId(target.id)||!figmaSubtreeContainers.has(target.type)||!object(args)||Object.keys(args).some(key=>key!=='updates')||
     !Array.isArray(args.updates)||args.updates.length<1||args.updates.length>8)throw fail('请选择一个容器，最多批量修改 8 个子图层');
   const ids=new Set();
   const plans=args.updates.map(update=>{

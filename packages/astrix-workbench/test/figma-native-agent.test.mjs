@@ -10,14 +10,14 @@ import {createFigmaNativeAgent} from '../../../网页端/workbench/server/figma-
 import {normalizeFigmaWorkspaceURL} from '../../../网页端/workbench/server/figma-workspace.mjs';
 
 function fixture(){
-  let nodeId='1-2';
+  let query='?node-id=1-2';
   let available=true;
   let receipt=true;
   let beforeDispatch=()=>{};
   const node={id:'1:2',name:'验收文字',type:'TEXT',characters:'初始文字',fontName:{family:'Inter',style:'Regular'}};
   const requests=[];
   const workspaceService={get:async()=>({projectId:1,fileKey:'FixtureFigmaKey',
-    url:'https://www.figma.com/design/FixtureFigmaKey/Test?node-id='+nodeId})};
+    url:'https://www.figma.com/design/FixtureFigmaKey/Test'+query})};
   const mcp={use:async request=>{
     if(!available)throw Error('Figma MCP 尚未授权');
     if(request.beforeCall){
@@ -26,13 +26,13 @@ function fixture(){
     }
     requests.push(request);
     const result=await runInNewContext('(async()=>{'+request.code+'})()',{
-      figma:{getNodeByIdAsync:async id=>id===node.id?node:null,loadFontAsync:async()=>{},mixed:Symbol()},
+      figma:{currentPage:node.parent,getNodeByIdAsync:async id=>id===node.id?node:null,loadFontAsync:async()=>{},mixed:Symbol()},
       $fig:{get:()=>({set:properties=>{if(receipt)Object.assign(node,properties);}}),done:async()=>{}},
     });
     return JSON.parse(JSON.stringify(result));
   }};
   return {agent:createFigmaNativeAgent({workspaceService,mcp}),mcp,node,requests,
-    select:value=>{nodeId=value;},setAvailable:value=>{available=value;},applyChanges:value=>{receipt=value;},
+    select:value=>{query='?node-id='+value;},link:value=>{query=value;},setAvailable:value=>{available=value;},applyChanges:value=>{receipt=value;},
     prepareWrite:callback=>{beforeDispatch=callback;}};
 }
 
@@ -128,6 +128,61 @@ test('a REST preview never unlocks a write tool and must be verified again in ch
   assert.deepEqual(scope.tools.map(tool=>tool.function.name),['figma_get_context']);
   await assert.rejects(scope.call('figma_update_nodes',{updates:[{nodeId:'1:2',text:'unverified'}]}),/未授权/);
   assert.equal(f.requests.length,0);
+});
+
+test('an explicit page-only link requires a real page even when its numeric ID belongs to a layer',async()=>{
+  const f=fixture();
+  f.link('?page-id=1-2');
+  assert.equal(await f.agent.inspect(1,'1:2'),null);
+  f.node.type='PAGE';
+  const live=await f.agent.inspect(1,'1:2');
+  assert.equal(live.targetKind,'page');
+  assert.equal(live.pageId,'1:2');
+  assert.deepEqual(live.targetNodeIds,[]);
+  const options={projectId:1,context:live,allowWrite:true,canWrite:()=>true};
+  const nativeScope=await f.agent.createScope(options);
+  assert.ok(nativeScope.tools.some(tool=>tool.function.name==='figma_create_layout'));
+  await assert.rejects(nativeScope.call('figma_update_nodes',{updates:[{nodeId:'1:2',name:'wrong'}]}),/未授权/);
+
+  const preview=await f.agent.inspect(1,'1:2',undefined,{previewOnly:true,resolveNode:async(binding,id,signal,options)=>{
+    assert.equal(id,'1:2');
+    assert.deepEqual(options,{allowPage:true});
+    return {id,name:'REST page',type:'PAGE'};
+  }});
+  assert.equal(preview.pageName,'REST page');
+  assert.equal(preview.readOnly,true);
+  const readScope=await f.agent.createScope({...options,context:preview,readPreview:preview});
+  assert.deepEqual(readScope.tools.map(tool=>tool.function.name),['figma_get_context']);
+  f.link('?node-id=broken&page-id=1-2');
+  assert.equal(await f.agent.inspect(1,'1:2'),null);
+});
+
+test('an exact instance descendant receives readable and editable scope without structural writes',async()=>{
+  const f=fixture(),id='I7:8;9:10;11:12';
+  f.node.id=id;
+  f.node.parent={id:'0:1',type:'PAGE'};
+  f.link('?node-id=I7-8%3B9-10%3B11-12&page-id=0-1');
+  const context=await f.agent.inspect(1,id);
+  assert.deepEqual(context.targetNodeIds,[id]);
+  assert.equal(context.pageId,'0:1');
+  const options={projectId:1,context,allowWrite:true,canWrite:()=>true};
+  const scope=await f.agent.createScope(options);
+  assert.equal((await scope.call('figma_read_layers')).root.id,id);
+  await assert.rejects(f.agent.createScope({...options,context:{...context,pageId:'0:2'}}),/无法验证/);
+  await assert.rejects(f.agent.createScope({...options,context:{...context,url:context.url.replace('page-id=0-1','page-id=0-2')}}),/无法验证/);
+  await assert.rejects(scope.call('figma_manage_layer',{nodeId:id,action:'duplicate'}),/未授权/);
+  await assert.rejects(scope.call('figma_create_layout',{destination:'selection',nodes:[{type:'TEXT',name:'test'}]}),/容器/);
+  await assert.rejects(scope.call('figma_update_nodes',{updates:[{nodeId:'7:8',text:'wrong'}]}),/不一致/);
+  const result=await scope.call('figma_update_nodes',{updates:[{nodeId:id,text:'实例文字已更新'}]});
+  assert.deepEqual(result.data,{nodeId:id,changes:{text:'实例文字已更新'}});
+  assert.equal(f.node.characters,'实例文字已更新');
+  f.node.parent={id:'0:2',type:'PAGE'};
+  await assert.rejects(scope.call('figma_update_nodes',{updates:[{nodeId:id,text:'moved node'}]}),/离开原 Figma 页面/);
+  f.node.parent={id:'0:1',type:'PAGE'};
+  f.link('?node-id=I7-8%3B9-10%3B11-12&page-id=0-2');
+  assert.equal(await f.agent.inspect(1,id),null);
+  await assert.rejects(scope.call('figma_update_nodes',{updates:[{nodeId:id,text:'wrong page'}]}),/链接已变化/);
+  assert.equal(f.node.characters,'实例文字已更新');
 });
 
 test('an empty official Figma page exposes image placement only for current attachments',async()=>{

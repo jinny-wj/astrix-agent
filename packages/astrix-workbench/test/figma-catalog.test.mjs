@@ -23,7 +23,7 @@ async function fixture(t) {
     if(req.url.startsWith('/resolve-node?')){
       const query=new URL(req.url,'http://local').searchParams;
       middleware.resolveFileNode(req,res,query.get('file'),query.get('node'),{
-        fullNode:query.get('full')==='1',expectedAccountId:query.get('account')||undefined,
+        fullNode:query.get('full')==='1',allowPage:query.get('page')==='1',expectedAccountId:query.get('account')||undefined,
       }).then(value=>res.end(JSON.stringify(value))).catch(error=>{
         res.statusCode=error.status||500;
         res.end(JSON.stringify({message:error.message}));
@@ -53,10 +53,12 @@ async function fixture(t) {
     if(url.pathname==='/v1/oauth/refresh')return Response.json({err:'invalid fixture'},{status:400});
     if(url.pathname==='/v1/me')return Response.json({id:account,handle:'Account '+account,email:'private@example.test'});
     if(url.pathname==='/v1/files/LargeFile123/nodes')return new Response('x'.repeat(5*1024*1024+1));
-    if(url.pathname==='/v1/files/BranchFileKey456/nodes')return Response.json({nodes:{'1:2':{document:{
-      id:'1:2',type:'FRAME',name:'Fixture',children:[{id:'1:3',type:'TEXT',name:'Child',characters:'真实内容'}],
-    }}}});
-    if(url.pathname==='/v1/images/BranchFileKey456')return Response.json({images:{'1:2':renderURLs.get(url.searchParams.get('format'))??null}});
+    if(url.pathname==='/v1/files/BranchFileKey456/nodes')return Response.json({nodes:{
+      '1:2':{document:{id:'1:2',type:'FRAME',name:'Fixture',children:[{id:'1:3',type:'TEXT',name:'Child',characters:'真实内容'}]}},
+      '0:1':{document:{id:'0:1',type:'CANVAS',name:'Fixture Page'}},
+      'I7:8;9:10;11:12':{document:{id:'I7:8;9:10;11:12',type:'TEXT',name:'Instance Text',characters:'实例内文字'}},
+    }});
+    if(url.pathname==='/v1/images/BranchFileKey456')return Response.json({images:{[url.searchParams.get('ids')]:renderURLs.get(url.searchParams.get('format'))??null}});
     const key=/^\/v1\/files\/([^/]+)\/meta$/.exec(url.pathname)?.[1];
     if(key) {
       const status=statuses.get(key)||200;
@@ -110,6 +112,32 @@ test('HTML export OAuth opt-in reads full branch geometry only for the authorize
   const large=await f.request('/resolve-node?file=LargeFile123&node=1%3A2&full=1',{cookie});
   assert.equal(large.response.status,413);
   assert.match(large.body.message,/数据过大/);
+});
+
+test('OAuth verifies page-only preview separately from exact nested instance reads and exports',async t=>{
+  const f=await fixture(t),cookie=await f.login('A');
+  const route='/resolve-node?file=BranchFileKey456&node=',options={cookie};
+  const page=route+'0%3A1';
+  assert.equal((await f.request(page,options)).body,null);
+  assert.equal((await f.request(page+'&page=1&account=B',options)).response.status,403);
+  assert.deepEqual((await f.request(page+'&page=1&account=A',options)).body,{id:'0:1',type:'PAGE',name:'Fixture Page'});
+  assert.equal((await f.request(page+'&page=1&full=1',options)).body,null);
+  assert.equal((await f.request(route+'1%3A2&page=1',options)).body,null);
+  const id='I7:8;9:10;11:12',nested=route+encodeURIComponent(id);
+  assert.deepEqual((await f.request(nested,options)).body,{id,type:'TEXT',name:'Instance Text',characters:'实例内文字'});
+  assert.deepEqual(f.calls.at(-1).query,{ids:id,depth:'1'});
+  assert.equal((await f.request(nested+'&page=1',options)).body,null);
+  assert.equal((await f.request(route+encodeURIComponent(id+'%3B1:2'),options)).response.status,400);
+  const cdn='https://figma-alpha-api.s3.us-west-2.amazonaws.com/images/nested.png?signature=fixture';
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC','base64');
+  f.renderURLs.set('png',cdn);
+  f.downloads.set(cdn,()=>new Response(png,{headers:{'content-type':'image/png'}}));
+  const exportRoute='/resolve-asset?format=PNG&file=BranchFileKey456&node=';
+  const exported=await f.request(exportRoute+encodeURIComponent(id),options);
+  assert.equal(exported.body.nodeId,id);
+  assert.equal(exported.body.bytes,png.toString('base64'));
+  assert.deepEqual(f.calls.at(-2).query,{ids:id,format:'png'});
+  assert.equal((await f.request(exportRoute+'0%3A1',options)).body,null);
 });
 
 test('native asset export uses the authorized branch and downloads Figma bytes without forwarding credentials',async t=>{

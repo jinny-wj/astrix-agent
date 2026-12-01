@@ -2,20 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { parseFigmaFilePath } from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
+import * as figmaFilePath from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
 
 const fileKey='TestFile123',nodeId='3:2';
 const preset={id:'intro', name:'柔和出现', source:'builtin', tracks:[{
   field:'OPACITY', keyframes:[{time:0,value:0,easing:'LINEAR'},{time:.4,value:1,easing:'EASE_OUT'}],
 }]};
 const source=readFileSync(new URL('../../../网页端/workbench/frontend-tools/figma-workspace.js',import.meta.url),'utf8')
-  .replace(/^import \{parseFigmaFilePath\} from .*;\n/m,'');
+  .replace(/^import .* from .*figma-file-path\.mjs';\n/m,'');
 
 function fixture(){
   const elements=new Map(),requests=[],animations=[];
   const window={};
   const scope={window,parent:window,location:new URL('http://localhost:4317/figma-workspace.html?projectId=12'),URL,URLSearchParams,
-    parseFigmaFilePath,AbortController,AbortSignal,Option:class{},addEventListener(){},dispatchEvent(){},CustomEvent:class{},
+    ...figmaFilePath,AbortController,AbortSignal,Option:class{},addEventListener(){},dispatchEvent(){},CustomEvent:class{},
     document:{getElementById(id){
       if(!elements.has(id))elements.set(id,{
         value:'',dataset:{},replaceChildren(){},showModal(){this.open=true;},close(){this.open=false;this.onclose?.();},
@@ -35,7 +35,7 @@ state.fileKey='TestFile123';
 globalThis.select=(id,readOnly=false)=>{
   state.url='https://www.figma.com/design/TestFile123/Test?node-id='+id.replace(':','-');
   state.host={available:true,projectId:'12',mode:'remote-figma-web',url:state.url,fileKey:state.fileKey,nodeId:id};
-  nativeProbe={fileKey:state.fileKey,nodeId:id,context:{targetKind:'selection',readOnly,nodes:[{id,name:'云稿图层'}]}};
+  nativeProbe={...nativeLocation(state.url,state.fileKey),context:{targetKind:'selection',readOnly,nodes:[{id,name:'云稿图层'}]}};
   renderSelection();
 };`,scope);
   scope.select(nodeId);

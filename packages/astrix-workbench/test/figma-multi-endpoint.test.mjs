@@ -61,7 +61,10 @@ test('one plugin independently pairs two projects and fans out the same real fix
   const reopened=createPluginHarness(FILE,{storage:plugin.storage});
   const resumed=await createPluginUiHarness({plugin:reopened,baseUrl:one.origin,endpoints:[one.origin,two.origin]});
   await until(async()=>(await one.context(reopened))&&(await two.context(reopened)));
-  const restored=plugin.storage.get('astrix-figma-bridge-pairings-v2');
+  const restored=await until(()=>{
+    const stored=plugin.storage.get('astrix-figma-bridge-pairings-v2');
+    return [one.origin,two.origin].every(origin=>stored?.endpoints[origin]?.sessionId===reopened.id)&&stored;
+  });
   assert.deepEqual(Object.keys(restored.endpoints).sort(),[one.origin,two.origin].sort());
   assert.equal(restored.endpoints[one.origin].sessionId,reopened.id);assert.equal(restored.endpoints[two.origin].sessionId,reopened.id);assert.equal(resumed.errors.length,0);
 });

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import {parseFigmaFilePath} from './figma-file-path.mjs';
+import * as figmaFilePath from './figma-file-path.mjs';
 import {figmaCatalogInput,figmaThumbnailUrl,normalizeFigmaCatalog,figmaCatalogError,figmaCatalogWarnings,createFigmaCatalog,figmaCatalogDesignRoute,requestFigmaCatalogOpen,desktopFigmaDraftURL} from './figma-catalog-model.mjs';
 import {createHomeFigmaDraft} from './home-figma-catalog.js';
 import * as catalogModel from './figma-catalog-model.mjs';
@@ -15,11 +15,11 @@ const settle=async()=>{for(let i=0;i<4;i++)await new Promise(resolve=>setImmedia
 
 test('opening a Figma URL waits for its own host response and ignores the previous canvas',async()=>{
   const source=fs.readFileSync(new URL('./figma-workspace.js',import.meta.url),'utf8')
-    .replace(/^import \{parseFigmaFilePath\} from .*;\n/m,'');
+    .replace(/^import .* from .*figma-file-path\.mjs';\n/m,'');
   const location=new URL('http://127.0.0.1:4317/figma-workspace.html?projectId=12');
   const window={},elements=new Map(),messages=[],saves=[];
   const scope={
-    window,parent:{postMessage:message=>messages.push(message)},location,URL,URLSearchParams,AbortController,AbortSignal,parseFigmaFilePath,
+    window,parent:{postMessage:message=>messages.push(message)},location,URL,URLSearchParams,AbortController,AbortSignal,...figmaFilePath,
     document:{
       getElementById(id){
         if(!elements.has(id))elements.set(id,{dataset:{},replaceChildren(){},classList:{toggle(){}}});
@@ -42,7 +42,7 @@ test('opening a Figma URL waits for its own host response and ignores the previo
     globalThis.workspaceCheck={receive:updateHostStatus,current:()=>state.url,focus:focusReference};
   `,scope);
   const previous='https://www.figma.com/design/previous/Fixture';
-  const target='https://www.figma.com/design/current/Fixture';
+  const target='https://www.figma.com/design/current/Fixture?page-id=0-7';
   const oldStatus={projectId:12,available:true,fileKey:'previous',url:previous};
   elements.get('file-url').value=target;
   const opening=elements.get('open-form').onsubmit({preventDefault(){}});
@@ -65,7 +65,7 @@ test('opening a Figma URL waits for its own host response and ignores the previo
   assert.equal(saves.length,1);
   assert.equal(messages.filter(message=>message.type==='context').at(-1).payload.chat.checkingNative,false);
 
-  const result={fileKey:'current',projectId:12,nodeId:'22:3',source:'bridge'};
+  const result={fileKey:'current',projectId:12,nodeId:'I22:3;51:7;I2:8',source:'bridge'};
   await scope.workspaceCheck.focus({...result,projectId:13});
   await scope.workspaceCheck.focus({...result,fileKey:'anotherFile'});
   assert.equal(saves.length,1);
@@ -73,7 +73,7 @@ test('opening a Figma URL waits for its own host response and ignores the previo
 
   const focus=scope.workspaceCheck.focus(result);
   await settle();
-  const selected=target+'?node-id=22-3';
+  const selected='https://www.figma.com/design/current/Fixture?node-id=I22-3%3B51-7%3BI2-8';
   assert.equal(saves[1].url,selected);
   scope.workspaceCheck.receive({...oldStatus,fileKey:'current',url:target});
   assert.equal(scope.workspaceCheck.current(),selected);
@@ -196,7 +196,7 @@ test('embedded Figma host keeps explicit opens ahead of old status and retries t
 
 test('native Figma selection ignores tracking changes and drops results after the real target changes',async()=>{
   const source=fs.readFileSync(new URL('./figma-workspace.js',import.meta.url),'utf8')
-    .replace(/^import \{parseFigmaFilePath\} from .*;\n/m,'');
+    .replace(/^import .* from .*figma-file-path\.mjs';\n/m,'');
   const cut=source.indexOf('new ResizeObserver');
   assert.ok(cut>0);
   const location=new URL('http://127.0.0.1:4317/figma-workspace.html?projectId=12');
@@ -204,7 +204,7 @@ test('native Figma selection ignores tracking changes and drops results after th
   let nextTimer=0;
   let saved,saves=0;
   const scope={
-    window,parent:window,location,URL,URLSearchParams,AbortController,AbortSignal,parseFigmaFilePath,
+    window,parent:window,location,URL,URLSearchParams,AbortController,AbortSignal,...figmaFilePath,
     document:{
       getElementById(id){
         if(!elements.has(id))elements.set(id,{dataset:{},replaceChildren(){}});
@@ -238,11 +238,11 @@ globalThis.workspaceCheck={
     const url='https://www.figma.com/design/'+fileKey+'/Draft'+suffix;
     scope.workspaceCheck.receive({url,fileKey,nodeId,projectId:12,available:true,mode:'remote-figma-web'});
   };
-  const reply=(request,{fileKey='realFile',page=false}={})=>request.resolve(Response.json({
+  const reply=(request,{fileKey='realFile',page=false,pageId}={})=>request.resolve(Response.json({
     available:true,context:{
       source:'native-link',fileKey,projectId:12,url:request.url,
       ...(page?{targetKind:'page',pageId:request.id,targetNodeIds:[],nodes:[]}:
-        {targetKind:'selection',targetNodeIds:[request.id],nodes:[{id:request.id,type:'FRAME',name:request.id}]}),
+        {targetKind:'selection',pageId,targetNodeIds:[request.id],nodes:[{id:request.id,type:'FRAME',name:request.id}]}),
     },
   }));
 
@@ -346,6 +346,42 @@ globalThis.workspaceCheck={
   reply(requests[10]);
   await settle();
   assert.equal(scope.workspaceCheck.current().nodes[0].id,'4:7');
+
+  open('?page-id=0-8','0:8');
+  await settle();
+  const pageRequest=requests.at(-1);
+  assert.equal(pageRequest.id,'0:8');
+  assert.equal(new URL(pageRequest.url).search,'?page-id=0-8');
+  reply(pageRequest,{pageId:'0:8'});
+  await settle();
+  assert.equal(scope.workspaceCheck.current(),null,'an explicit page link cannot resolve as a selected layer');
+
+  const instanceId='I22:3;51:7;I2:8';
+  open('?node-id=I22-3%3B51-7%3BI2-8&page-id=0-8',instanceId);
+  await settle();
+  const wrongPage=requests.at(-1);
+  assert.equal(wrongPage.id,instanceId);
+  reply(wrongPage,{pageId:'0:9'});
+  await settle();
+  assert.equal(scope.workspaceCheck.current(),null,'a selected layer must match its URL page hint');
+
+  open('?node-id=I22-3%3B51-7%3BI2-8&page-id=0-9',instanceId);
+  await settle();
+  const correctPage=requests.at(-1);
+  assert.notEqual(correctPage,wrongPage);
+  reply(correctPage,{pageId:'0:9'});
+  await settle();
+  assert.equal(scope.workspaceCheck.current().nodes[0].id,instanceId);
+
+  open('#selection?page_id=0-9','0:9');
+  await settle();
+  const nextPage=requests.at(-1);
+  assert.equal(nextPage.id,'0:9');
+  assert.equal(new URL(nextPage.url).search,'?page-id=0-9');
+  reply(nextPage,{page:true});
+  await settle();
+  assert.equal(scope.workspaceCheck.current().targetKind,'page');
+  assert.equal(scope.workspaceCheck.current().pageId,'0:9');
 });
 
 test('Design chat can stage an original image while checking a draft and send only its local reference',async()=>{
@@ -393,13 +429,24 @@ test('Design chat can stage an original image while checking a draft and send on
   }
 
   const branchPage={
-    source:'native-link',projectId:12,fileKey:'reviewBranch',url:'https://www.figma.com/design/realFile/branch/reviewBranch/Review?node-id=0-1',
+    source:'native-link',projectId:12,fileKey:'reviewBranch',url:'https://www.figma.com/design/realFile/branch/reviewBranch/Review?page-id=0-1',
     targetKind:'page',pageId:'0:1',targetNodeIds:[],nodes:[],
   };
   window.setTestFigmaContext({...branchPage,fileKey:'realFile'},frame,{fileOpen:true,writeState:'allowed'});
   assert.equal(window.__astrixFigmaChatContext(),null);
   window.setTestFigmaContext(branchPage,frame,{fileOpen:true,writeState:'allowed'});
   assert.equal(window.__astrixFigmaChatView().targetKind,'page');
+  const instanceId='I22:3;51:7;I2:8',instance={...branchPage,targetKind:'selection',
+    url:branchPage.url+'&node-id=I22-3%3B51-7%3BI2-8',targetNodeIds:[instanceId],nodes:[{id:instanceId,name:'实例内文字',type:'TEXT'}]};
+  window.setTestFigmaContext({...instance,pageId:'0:2'},frame,{fileOpen:true,writeState:'allowed'});
+  assert.equal(window.__astrixFigmaChatContext(),null);
+  window.setTestFigmaContext({...instance,url:instance.url+'&node-id=9-9'},frame,{fileOpen:true,writeState:'allowed'});
+  assert.equal(window.__astrixFigmaChatContext(),null);
+  window.setTestFigmaContext({...instance,url:instance.url+'#node-id=9-9'},frame,{fileOpen:true,writeState:'allowed'});
+  assert.equal(window.__astrixFigmaChatContext(),null);
+  window.setTestFigmaContext(instance,frame,{fileOpen:true,writeState:'allowed'});
+  assert.equal(window.__astrixFigmaChatContext().targetNodeIds[0],instanceId);
+  window.setTestFigmaContext(branchPage,frame,{fileOpen:true,writeState:'allowed'});
   const external={url:'https://example.test/__local/chat-images/other?projectId=12',fileName:'external.png',contentType:'image/png'};
   await window.fetch('/api/agent/chat',{method:'POST',body:JSON.stringify({humanMessage:'放入图片',attachmentContext:{
     fileList:[{url:imageUrl,fileName:'照片.png',contentType:'image/png',file:{privatePath:'/local-only'}},external],
@@ -429,6 +476,11 @@ test('file/source input accepts official HTTPS only and matches all supported ed
   assert.equal(figmaCatalogInput('https://www.figma.com/files/project/123').kind,'source');
   for(const url of ['http://www.figma.com/design/a','https://figma.com.evil.test/design/a','https://user:pass@figma.com/design/a','file:///tmp/file','javascript:alert(1)','https://figma.com:8443/design/a'])assert.throws(()=>figmaCatalogInput(url));
   assert.equal(figmaCatalogInput('https://figma.com/design/'+'a'.repeat(129)).kind,'source');
+  const shared='https://www.figma.com/design/realFile/Draft';
+  const instance=figmaCatalogInput(shared+'?t=tracking#location?node_id=I22-3%3B51-7&page_id=0-8');
+  assert.equal(instance.url,shared+'?node-id=I22-3%3B51-7&page-id=0-8');
+  assert.equal(figmaCatalogInput(shared+'#location?page_id=0-8').url,shared+'?page-id=0-8');
+  assert.equal(figmaCatalogInput(shared+'?node-id=4-3#location?node_id=4-4&page_id=0-8').url,shared);
 });
 
 test('thumbnail accepts genuine absolute HTTPS URLs and never accepts script/data/relative previews',()=>{

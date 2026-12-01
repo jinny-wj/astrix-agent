@@ -2,14 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
-import {parseFigmaFilePath} from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
+import * as figmaFilePath from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
 
 const projectId='12',fileKey='Authorship123',sessionId='live-bridge';
 const date='2026-12-01T08:00:00.000Z';
 const edited={id:'3:2',name:'产品标题',source:'bridge',writtenAt:date,operation:'edit'};
 const created={id:'3:4',name:'主画板',source:'native-link',writtenAt:date,operation:'create'};
 const source=readFileSync(new URL('../../../网页端/workbench/frontend-tools/figma-workspace.js',import.meta.url),'utf8')
-  .replace(/^import \{parseFigmaFilePath\} from .*;\n/m,'');
+  .replace(/^import .* from .*figma-file-path\.mjs';\n/m,'');
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
 function fixture(){
@@ -24,7 +24,7 @@ function fixture(){
     return elements.get(id);
   }
   const window={},location=new URL(`http://localhost:4317/figma-workspace.html?projectId=${projectId}`);
-  const scope={window,parent:window,location,URL,URLSearchParams,AbortController,AbortSignal,parseFigmaFilePath,
+  const scope={window,parent:window,location,URL,URLSearchParams,AbortController,AbortSignal,...figmaFilePath,
     Option:class {},CustomEvent:class {},addEventListener(){},dispatchEvent(){},
     document:{getElementById:get,createElement,querySelectorAll:()=>[]},
     fetch(url,options){

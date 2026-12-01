@@ -1,5 +1,5 @@
 // Authored host/Plugin-Bridge adapter. It does not execute recovered Figma code.
-import {parseFigmaFilePath} from './figma-file-path.mjs';
+import {parseFigmaFilePath,parseFigmaTarget,normalizeFigmaNodeId,normalizeFigmaPageId,canonicalizeFigmaTargetParameters} from './figma-file-path.mjs';
 const $=id=>document.getElementById(id);
 let projectId=new URLSearchParams(location.search).get('projectId')||'';
 const state={url:'',fileKey:'',sessions:[],sessionId:'',selection:null,online:false,native:false,host:null,commandBusy:false,snapshot:null,exportData:null,aiWrite:false,ready:false,phase:'loading'};
@@ -86,32 +86,22 @@ function parseURL(value){
   if(!file&&url.pathname.split('/')[3]==='branch')throw Error('Figma 分支链接不完整或标识无效。');
   return {url:url.href,fileKey:file?.fileKey||''};
 }
-function linkNodeId(value){
-  return typeof value==='string'&&value.length<=200&&/^\d+[:-]\d+$/.test(value)?value.replace('-',':'):'';
-}
 function nativeLocation(value,fileKey){
   if(!value||!fileKey)return null;
   const url=new URL(value);
   const file=parseFigmaFilePath(url.pathname);
   if(file?.fileKey!==fileKey||!['design','file'].includes(file.kind))return null;
-  let raw=url.searchParams.get('node-id')||url.searchParams.get('node_id');
-  if(!raw&&url.hash){
-    const hash=url.hash.slice(1);
-    const params=new URLSearchParams(hash.includes('?')?hash.slice(hash.indexOf('?')+1):hash);
-    raw=params.get('node-id')||params.get('node_id');
-  }
-  const nodeId=linkNodeId(raw);
-  return nodeId?{fileKey,nodeId}:null;
+  const target=parseFigmaTarget(url);
+  return target?{fileKey,...target}:null;
 }
 function sameNativeLocation(left,right){
-  return Boolean(left&&right&&left.fileKey===right.fileKey&&left.nodeId===right.nodeId);
+  return Boolean(left&&right&&left.fileKey===right.fileKey&&left.targetId===right.targetId&&
+    left.pageId===right.pageId&&left.parameter===right.parameter);
 }
-function canonicalWorkspaceURL(value,selection){
+function canonicalWorkspaceURL(value){
   const url=new URL(value);
   url.hostname='www.figma.com';
-  if(selection&&!linkNodeId(url.searchParams.get('node-id'))){
-    url.searchParams.set('node-id',selection.nodeId.replace(':','-'));
-  }
+  canonicalizeFigmaTargetParameters(url);
   url.hash='';
   const preserved=new Set(['node-id','page-id','mode','viewport','scaling','content-scaling','hide-ui']);
   for(const key of [...url.searchParams.keys()])if(!preserved.has(key))url.searchParams.delete(key);
@@ -123,7 +113,7 @@ function nativeLinkTarget(){
   if(disposed||!serviceAvailable||pendingOpen||!state.native||state.online||needsBridgeChoice()||!host?.available||host.mode!=='remote-figma-web'||host.loading||host.error||
      String(host.projectId)!==String(projectId)||!state.fileKey||host.fileKey!==state.fileKey||host.url!==state.url)return null;
   const target=nativeLocation(host.url,host.fileKey);
-  return target&&target.nodeId===linkNodeId(host.nodeId)?{...target,url:host.url}:null;
+  return target&&target.targetId===normalizeFigmaNodeId(host.nodeId)?{...target,url:host.url}:null;
 }
 function clearNativeLink(){
   const previous=nativeProbe;
@@ -139,19 +129,21 @@ function verifiedNativeContext(value,target){
      !Array.isArray(value.targetNodeIds)||!Array.isArray(value.nodes))return null;
   const parsed=parseURL(value.url);
   if(!sameNativeLocation(nativeLocation(parsed.url,parsed.fileKey),target))return null;
+  const pageId=normalizeFigmaPageId(value.pageId);
+  if(value.pageId!==undefined&&(!pageId||value.pageId!==pageId)||target.pageId&&target.pageId!==pageId)return null;
   const readOnly=value.readOnly===true?{readOnly:true,writeMessage:typeof value.writeMessage==='string'?value.writeMessage:''}:{};
   const bound={source:'native-link',projectId,fileKey:target.fileKey,url:parsed.url};
   if(value.targetKind==='page'){
-    if(value.targetNodeIds.length||value.nodes.length||value.pageId!==target.nodeId)return null;
-    return {...bound,targetKind:'page',pageId:target.nodeId,pageName:String(value.pageName||'当前页面').slice(0,200),
+    if(value.targetNodeIds.length||value.nodes.length||pageId!==target.targetId)return null;
+    return {...bound,targetKind:'page',pageId,pageName:String(value.pageName||'当前页面').slice(0,200),
       targetNodeIds:[],nodes:[],...readOnly};
   }
-  if(value.targetKind!=='selection'||value.targetNodeIds.length!==1||value.targetNodeIds[0]!==target.nodeId||
+  if(target.parameter!=='node-id'||value.targetKind!=='selection'||value.targetNodeIds.length!==1||value.targetNodeIds[0]!==target.nodeId||
      value.nodes.length!==1||value.nodes[0]?.id!==target.nodeId)return null;
   const node=value.nodes[0];
   if(typeof node.name!=='string'||typeof node.type!=='string')return null;
   return {
-    ...bound,targetKind:'selection',pageId:linkNodeId(value.pageId)||undefined,targetNodeIds:[target.nodeId],
+    ...bound,targetKind:'selection',pageId:pageId||undefined,targetNodeIds:[target.nodeId],
     nodes:[{id:node.id,name:node.name,type:node.type,...(typeof node.characters==='string'?{characters:node.characters.slice(0,4000)}:{})}],
     ...readOnly,
   };
@@ -172,7 +164,7 @@ async function syncNativeLink(force=false,{keepCurrent=false,retried=false}={}){
     await persistURL(probe.url);
     if(!isCurrent())return;
     const signal=AbortSignal.any([probe.controller.signal,AbortSignal.timeout(nativeProbeTimeout)]);
-    const result=await api('/__local/figma/native-agent?'+query({nodeId:probe.nodeId}),{signal});
+    const result=await api('/__local/figma/native-agent?'+query({nodeId:probe.targetId}),{signal});
     if(!isCurrent())return;
     probe.context=result.available===true?verifiedNativeContext(result.context,probe):null;
     if(!probe.context){
@@ -200,7 +192,7 @@ async function syncNativeLink(force=false,{keepCurrent=false,retried=false}={}){
 function refreshWrittenLink(receipt){
   if(!state.ready||designPane!=='layers'||document.hidden||receipt?.projectId==null||String(receipt.projectId)!==String(projectId))return;
   const target=nativeLinkTarget();
-  if(target&&receipt.fileKey===target.fileKey&&receipt.nodeId===target.nodeId)void syncNativeLink(true,{keepCurrent:true});
+  if(target&&receipt.fileKey===target.fileKey&&receipt.nodeId===target.targetId)void syncNativeLink(true,{keepCurrent:true});
 }
 function context(){
   const selection=state.selection;
@@ -347,7 +339,7 @@ async function persistURL(url){
   persistTail=persistTail.catch(()=>{}).then(async()=>{
     const current=nativeLocation(state.url,state.fileKey);
     if(state.url!==url&&!sameNativeLocation(selection,current))return;
-    const binding=canonicalWorkspaceURL(state.url,current);
+    const binding=canonicalWorkspaceURL(state.url);
     if(savedURL===binding)return;
     const saved=await api('/__local/figma/workspace?'+query(),{method:'PUT',body:JSON.stringify({url:binding}),signal:AbortSignal.timeout(5000)});
     savedURL=saved.url||binding;
@@ -490,12 +482,14 @@ async function focusReference(reference){
   if(!state.ready||!serviceAvailable||pendingOpen||!isReferenceNodeId(reference?.nodeId)||
      reference.projectId!==undefined&&String(reference.projectId)!==String(projectId))return;
   if(reference.fileKey!==state.fileKey){notice('请先打开这条消息引用的 Figma 稿件。',true);return;}
-  if(!state.online&&['native-link','bridge'].includes(reference.source)&&state.native&&linkNodeId(reference.nodeId)){
+  const linkedId=normalizeFigmaNodeId(reference.nodeId);
+  if(!state.online&&['native-link','bridge'].includes(reference.source)&&state.native&&linkedId){
     if(designPane!=='layers')await switchDesignPane('layers');
     if(disposed||pendingOpen||reference.fileKey!==state.fileKey)return;
     try{
-      const url=new URL(state.url);
-      url.searchParams.set('node-id',reference.nodeId.replace(':','-'));
+      const url=new URL(canonicalWorkspaceURL(state.url));
+      url.searchParams.delete('page-id');
+      url.searchParams.set('node-id',linkedId.replaceAll(':','-'));
       await openWorkspaceURL(url.href);
     }catch(error){notice(error.message,true);}
     return;
@@ -869,7 +863,7 @@ function authorshipSelectedIds(){
   return state.online?context().targetNodeIds:nativeProbe?.context?.targetNodeIds||[];
 }
 function canLocateFigmaReference(nodeId){
-  return state.online||Boolean(state.native&&linkNodeId(nodeId));
+  return state.online||Boolean(state.native&&normalizeFigmaNodeId(nodeId));
 }
 function authorshipFeedback(message,error=false){
   const feedback=$('figma-authorship-feedback');
@@ -1289,11 +1283,11 @@ function verifiedFigmaPageContext({allowReadOnly=false}={}){
   if(!activeWorkspaceFile())return null;
   if(state.online){
     const target=context();
-    if(!target.sessionId||!linkNodeId(target.pageId)||!Number.isSafeInteger(target.selectionRevision))return null;
+    if(!target.sessionId||!normalizeFigmaPageId(target.pageId)||!Number.isSafeInteger(target.selectionRevision))return null;
     return {source:'bridge',...target,targetKind:target.targetNodeIds.length?'selection':'page'};
   }
   const target=nativeProbe?.context;
-  return target&&(allowReadOnly||!target.readOnly)&&linkNodeId(target.pageId)&&sameNativeLocation(nativeLinkTarget(),nativeProbe)?target:null;
+  return target&&(allowReadOnly||!target.readOnly)&&normalizeFigmaPageId(target.pageId)&&sameNativeLocation(nativeLinkTarget(),nativeProbe)?target:null;
 }
 function figmaPageContextKey(target){
   return target&&JSON.stringify([target.source,target.projectId,target.fileKey,target.pageId,target.sessionId,

@@ -2,7 +2,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual, } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync, } from 'node:fs';
 import { dirname, resolve, join } from 'node:path';
-import {parseFigmaFilePath} from '../frontend-tools/figma-file-path.mjs';
+import {canonicalizeFigmaTargetParameters,normalizeFigmaNodeId,normalizeFigmaPageId,parseFigmaFilePath} from '../frontend-tools/figma-file-path.mjs';
 import {downloadFigmaAsset,figmaExportContentType} from './figma-export-assets.mjs';
 const legacyDataPath = (name) => join(process.env.DESIGN_STUDIO_DATA_DIR?.trim()
     ? resolve(process.env.DESIGN_STUDIO_DATA_DIR.trim())
@@ -1628,6 +1628,7 @@ export function createFigmaOAuthMiddleware(options) {
         const file=url&&parseFigmaFilePath(url.pathname);
         if (!url || url.protocol !== 'https:' || !['www.figma.com','figma.com'].includes(url.hostname) || url.username || url.password || url.port || value.length > 4096 || !file)
             throw new ApiError({status:400,code:'INVALID_FIGMA_URL',message:'请输入官方 Figma 文件链接。'});
+        canonicalizeFigmaTargetParameters(url);
         const canonical=new URL(file.isBranch?url.pathname:`/${file.kind}/${file.fileKey}`,'https://www.figma.com');
         for(const key of ['node-id','page-id','mode','viewport','scaling','content-scaling','hide-ui']) {
             const value=url.searchParams.get(key);
@@ -1745,7 +1746,7 @@ export function createFigmaOAuthMiddleware(options) {
     }
     function catalogNodeKey(fileKey,nodeId) {
         const key = validateFileKey(typeof fileKey === 'string' ? fileKey : '');
-        if (typeof nodeId !== 'string' || nodeId.length > 200 || !/^\d+:\d+$/.test(nodeId)) {
+        if (!nodeId || normalizeFigmaNodeId(nodeId) !== nodeId) {
             throw new ApiError({ status: 400, code: 'INVALID_FIGMA_IDS', message: '需要一个明确的 Figma 图层 ID。' });
         }
         return key;
@@ -1758,7 +1759,7 @@ export function createFigmaOAuthMiddleware(options) {
         }
         return context;
     }
-    async function readCatalogNode(context,response,key,nodeId,{fullNode,signal}={}) {
+    async function readCatalogNode(context,response,key,nodeId,{fullNode,allowPage,signal}={}) {
         const query = safeNodesQuery(new URLSearchParams({ids:nodeId,...(fullNode?{geometry:'paths'}:{depth:'1'})}));
         const requestOptions=fullNode?{maxBytes:5*1024*1024,signal}:signal?{maxBytes:1024*1024,signal}:undefined;
         const payload = await catalogFetch(context, response, `/v1/files/${encodeURIComponent(key)}/nodes?${query}`,requestOptions);
@@ -1767,9 +1768,14 @@ export function createFigmaOAuthMiddleware(options) {
         const nodes = payload?.nodes;
         const node = isRecord(nodes) && Object.hasOwn(nodes, nodeId) ? nodes[nodeId]?.document : null;
         if (!isRecord(node) || node.id !== nodeId || typeof node.type !== 'string' ||
-            !node.type || ['CANVAS', 'PAGE', 'DOCUMENT'].includes(node.type)) {
+            !node.type || node.type === 'DOCUMENT') {
             return null;
         }
+        if (allowPage) {
+            if (fullNode || normalizeFigmaPageId(nodeId) !== nodeId || !['CANVAS','PAGE'].includes(node.type)) return null;
+            return {id:nodeId,type:'PAGE',name:typeof node.name==='string'?node.name.slice(0,200):''};
+        }
+        if (['CANVAS','PAGE'].includes(node.type)) return null;
         if (fullNode) return node;
         return {
             id: nodeId,
@@ -1778,10 +1784,10 @@ export function createFigmaOAuthMiddleware(options) {
             ...(node.type === 'TEXT' && typeof node.characters === 'string' ? { characters: node.characters.slice(0, 4000) } : {}),
         };
     }
-    async function resolveFileNode(request,response,fileKey,nodeId,{expectedAccountId,fullNode=false,signal}={}) {
+    async function resolveFileNode(request,response,fileKey,nodeId,{expectedAccountId,fullNode=false,allowPage=false,signal}={}) {
         const key=catalogNodeKey(fileKey,nodeId);
         const context=await authorizedCatalogNode(request,response,expectedAccountId,signal);
-        return readCatalogNode(context,response,key,nodeId,{fullNode,signal});
+        return readCatalogNode(context,response,key,nodeId,{fullNode,allowPage,signal});
     }
     async function resolveFileAsset(request,response,fileKey,nodeId,format,{expectedAccountId,signal}={}) {
         const key=catalogNodeKey(fileKey,nodeId);

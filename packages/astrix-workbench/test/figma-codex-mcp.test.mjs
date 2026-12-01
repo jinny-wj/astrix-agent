@@ -40,12 +40,13 @@ if(args.includes('list')){
       const data=[{name:'figma',httpOrigin:'https://mcp.figma.com',authStatus:'oAuth',tools:{use_figma:{
         name:'use_figma',inputSchema:{properties:{fileKey:{},code:{},description:{},skillNames:{}}}
       }}}];
+      if(mode==='upload')data[0].tools.upload_assets={name:'upload_assets',inputSchema:{properties:{fileKey:{},count:{},nodeIds:{},currentPageId:{},scaleMode:{}}}};
       if(mode==='runtime-not-isolated')data.push({name:'fixture_other',runtimeStatus:'running',tools:{}});
       if(!single&&disabled)data.push({name:'fixture_other',runtimeStatus:'disabled',tools:{}});
       result={data};
     }else if(request.method==='mcpServer/tool/call'){
       log({phase:'tool',tool:request.params.tool});
-      result={content:[{type:'text',text:'{"id":"1:2"}'}]};
+      result={content:[{type:'text',text:request.params.tool==='upload_assets'?JSON.stringify(request.params.arguments):'{"id":"1:2"}'}]};
     }
     emit({id:request.id,result});
   }
@@ -94,4 +95,14 @@ test('the official transport accepts Motion skill metadata and retains the skill
   assert.deepEqual(await f.mcp.use({...input,skillNames:'figma-use,figma-use-motion'}),{id:'1:2'});
   await assert.rejects(f.mcp.use({...input,skillNames:'figma-use,unregistered'}),{code:'FIGMA_MCP_INVALID_INPUT'});
   assert.equal((await f.events()).filter(event=>event.phase==='tool').length,1);
+});
+
+test('upload uses the exact instance descendant while its page must be an ordinary ID',async t=>{
+  const f=await fixture(t,'upload');
+  const fileKey=input.fileKey,nodeId='I7:8;9:10;11:12';
+  assert.deepEqual(await f.mcp.prepareAssetUpload({fileKey,nodeId,currentPageId:'0:1',scaleMode:'FIT'}),
+    {fileKey,count:1,nodeIds:[nodeId],currentPageId:'0:1',scaleMode:'FIT'});
+  await assert.rejects(f.mcp.prepareAssetUpload({fileKey,nodeId,currentPageId:nodeId}),{code:'FIGMA_MCP_INVALID_INPUT'});
+  await assert.rejects(f.mcp.prepareAssetUpload({fileKey,nodeId:'I7-8;9-10',currentPageId:'0:1'}),{code:'FIGMA_MCP_INVALID_INPUT'});
+  assert.deepEqual((await f.events()).filter(event=>event.phase==='tool'),[{phase:'tool',tool:'upload_assets'}]);
 });

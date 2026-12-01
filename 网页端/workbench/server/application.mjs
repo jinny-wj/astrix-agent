@@ -75,10 +75,13 @@ const figmaCatalogOpen=createFigmaCatalogOpen({api,workspace:figmaWorkspace,reso
 const setFigmaCatalogResolver=resolver=>{if(typeof resolver!=='function')throw new TypeError('Figma catalog resolver must be a function');resolveFigmaCatalogFile=resolver;};
 let resolveFigmaNode=options.resolveFigmaNode;
 const setFigmaNodeResolver=resolver=>{if(typeof resolver!=='function')throw new TypeError('Figma node resolver must be a function');resolveFigmaNode=resolver;};
-const figmaNodeReader=(req,res,{fullNode=false}={})=>typeof resolveFigmaNode==='function'?(binding,nodeId,signal)=>resolveFigmaNode(req,res,binding.fileKey,nodeId,{
-  expectedAccountId:api.findProject(binding.projectId)?.figmaAccountId,
-  ...(fullNode&&{fullNode:true,signal}),
-}):undefined;
+const figmaNodeReader=(req,res,{fullNode=false}={})=>typeof resolveFigmaNode==='function'?async(binding,nodeId,signal,{allowPage=false}={})=>{
+  const expectedAccountId=api.findProject(binding.projectId)?.figmaAccountId;
+  const node=await resolveFigmaNode(req,res,binding.fileKey,nodeId,{
+    expectedAccountId,...(fullNode&&{fullNode:true}),...(!fullNode&&allowPage&&{allowPage:true}),signal,
+  });
+  return api.findProject(binding.projectId)?.figmaAccountId===expectedAccountId?node:null;
+}:undefined;
 let resolveFigmaAsset=options.resolveFigmaAsset;
 const setFigmaAssetResolver=resolver=>{if(typeof resolver!=='function')throw new TypeError('Figma asset resolver must be a function');resolveFigmaAsset=resolver;};
 const figmaAssetReader=(req,res)=>typeof resolveFigmaAsset==='function'?(binding,nodeId,format,signal)=>resolveFigmaAsset(req,res,binding.fileKey,nodeId,format,{

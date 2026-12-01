@@ -102,6 +102,33 @@ test('native HTML export reads the bound Figma branch node and escapes real text
   }}),error=>error.status===409);
 });
 
+test('native export binds the full instance descendant and rejects page-only or changed page hints',async t=>{
+  const f=await fixture(t),nodeId='I7:8;9:10;11:12',linked='https://www.figma.com/design/'+FILE+'/Fixture';
+  const url=linked+'?node-id=I7-8%3B9-10%3B11-12&page-id=0-1';
+  await f.workspace.set(1,{url});
+  const payload={source:'native-link',fileKey:FILE,nodeId};
+  const resolveNode=async(binding,id)=>{
+    assert.equal(binding.url,url);
+    assert.equal(id,nodeId);
+    return {id,name:'Instance descendant',type:'TEXT',characters:'Editable text',
+      absoluteBoundingBox:{x:0,y:0,width:120,height:48}};
+  };
+  const result=await f.workspace.exportHTML(1,payload,undefined,{resolveNode});
+  assert.equal(result.nodeId,nodeId);
+  assert.match(result.html,/Editable text/);
+  await assert.rejects(f.workspace.exportHTML(1,{...payload,nodeId:'11:12'},undefined,{resolveNode}),{status:409});
+  await assert.rejects(f.workspace.exportHTML(1,payload,undefined,{resolveNode:async(...args)=>{
+    const node=await resolveNode(...args);
+    await f.workspace.set(1,{url:url.replace('page-id=0-1','page-id=0-2')});
+    return node;
+  }}),{status:409});
+  await f.workspace.set(1,{url:linked+'?page-id=0-1'});
+  await assert.rejects(f.workspace.exportHTML(1,{...payload,nodeId:'0:1'},undefined,{resolveNode}),{status:409});
+  await assert.rejects(f.workspace.exportAsset(1,{...payload,nodeId:'0:1',format:'PNG'},undefined,{
+    resolveAsset:()=>assert.fail('page-only is not an exportable layer'),
+  }),{status:409});
+});
+
 test('Bridge HTML export verifies the plugin schema and keeps a rendered PNG inline',async t=>{
   const f=await fixture(t),live=await f.connect({node:'frame',image:true});
   const payload={source:'bridge',...live.captured,nodeId:live.plugin.frame.id};

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {runInNewContext} from 'node:vm';
-import {parseFigmaFilePath} from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
+import * as figmaFilePath from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
 
 const projectId='12',fileKey='HeatmapFixture123',sessionId='heatmap-bridge',pageId='1:1';
 const bounds={x:-400,y:80,width:800,height:400};
@@ -13,7 +13,7 @@ const line={id:'3:6',name:'分隔线',operation:'write',actions:['write'],x:80,y
 const payload=(overrides={})=>({projectId,fileKey,pageId,pageName:'实验页面',scope:'page',source:'bridge',bounds,
   anchors:[{id:'3:1',name:'画板',...bounds}],nodes:[first,mixed,line],truncated:false,...overrides});
 const source=readFileSync(new URL('../../../网页端/workbench/frontend-tools/figma-workspace.js',import.meta.url),'utf8')
-  .replace(/^import \{parseFigmaFilePath\} from .*;\n/m,'');
+  .replace(/^import .* from .*figma-file-path\.mjs';\n/m,'');
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
 function fixture({canvas=false,embedded=false}={}){
@@ -43,7 +43,7 @@ function fixture({canvas=false,embedded=false}={}){
       origin:location.origin,source:parent,data:{source:'m0-local-figma-parent',type:'host-action',payload:{requestId:message.payload.requestId}},
     }));
   }}:window;
-  const scope={window,parent,location,URL,URLSearchParams,AbortController,AbortSignal,parseFigmaFilePath,
+  const scope={window,parent,location,URL,URLSearchParams,AbortController,AbortSignal,...figmaFilePath,
     crypto:{randomUUID},setTimeout:()=>0,clearTimeout(){},
     Option:class {},CustomEvent:class {},addEventListener(type,fn){listeners.set(type,fn);},dispatchEvent(){},
     document:{getElementById:get,createElement,querySelectorAll:()=>[]},
@@ -88,7 +88,7 @@ globalThis.useReadOnlyNative=()=>{
   state.online=false;state.native=true;
   state.url='https://www.figma.com/design/${fileKey}?node-id=1-1';
   state.host={available:true,projectId:'${projectId}',mode:'remote-figma-web',url:state.url,fileKey:'${fileKey}',nodeId:'1:1'};
-  nativeProbe={fileKey:'${fileKey}',nodeId:'1:1',context:{source:'native-link',projectId:'${projectId}',fileKey:'${fileKey}',
+  nativeProbe={...nativeLocation(state.url,state.fileKey),context:{source:'native-link',projectId:'${projectId}',fileKey:'${fileKey}',
     url:state.url,targetKind:'page',pageId:'1:1',pageName:'只读页面',targetNodeIds:[],nodes:[],readOnly:true}};
   renderSelection();
 };`,scope);

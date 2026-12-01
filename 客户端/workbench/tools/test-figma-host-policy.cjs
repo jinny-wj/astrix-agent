@@ -162,6 +162,10 @@ test('only a real official design file URL identifies a completed draft',()=>{
     {...expected,url:expected.url+'?node-id=0-1'});
   assert.deepEqual(host.draftFromURL('https://figma.com/file/DraftFixture123/Untitled?node_id=0%3A1'),
     {...expected,url:expected.url+'?node-id=0-1'});
+  assert.deepEqual(host.draftFromURL(expected.url+'#/selection?node_id=I5-10%3B20%3A30%3BI40-50&page_id=0%3A1'),
+    {...expected,url:expected.url+'?node-id=I5-10%3B20-30%3BI40-50&page-id=0-1'});
+  assert.deepEqual(host.draftFromURL(expected.url+'#page_id=0-3'),{...expected,url:expected.url+'?page-id=0-3'});
+  assert.deepEqual(host.draftFromURL(expected.url+'?node-id=1-2&node_id=5-6&page-id=0-1'),expected);
   for(const url of [
     'https://figma.new/','https://www.figma.com/design/new','https://www.figma.com/design/new?draft=true',
     'https://www.figma.com/new','https://www.figma.com/login?cont=%2Fdesign%2FDraftFixture123',
@@ -170,6 +174,24 @@ test('only a real official design file URL identifies a completed draft',()=>{
     'https://www.figma.com:444/design/DraftFixture123',
     'https://name:pass@www.figma.com/design/DraftFixture123',
   ])assert.equal(host.draftFromURL(url),null,url);
+});
+test('desktop link context normalizes page and instance anchors without shortening or picking ambiguous targets',()=>{
+  const url='https://www.figma.com/design/FixtureKey/Fixture',fileKey='FixtureKey';
+  for(const [suffix,nodeId] of [
+    ['?node_id=4%3A2','4:2'],
+    ['#/selection?node-id=4-2','4:2'],
+    ['?page_id=0%3A1','0:1'],
+    ['#page-id=0-1','0:1'],
+    ['?page-id=0-1&node-id=I5-10%3B20%3A30%3BI40-50','I5:10;20:30;I40:50'],
+    ['?node-id=4-2&node-id=5-6',null],
+    ['?node-id=4-2&node_id=4-2',null],
+    ['?node-id=4-2#node-id=5-6',null],
+    ['?node-id=&page-id=0-1',null],
+    ['?node-id=4-2&page-id=I5-10%3B20-30',null],
+    ['?node-id=4-2%20',null],
+    ['?node-id=9-'+ '9'.repeat(199)+'invalid',null],
+  ])assert.deepEqual(host.contextFromURL(url+suffix),{fileKey,nodeId},suffix);
+  assert.deepEqual(host.contextFromURL('https://www.figma.com/files/recent?node-id=4-2'),{fileKey:null,nodeId:null});
 });
 test('a branch URL uses the branch file key and malformed branches never fall back to the main file',()=>{
   const main='https://www.figma.com/design/MainFileKey123';
@@ -524,7 +546,7 @@ test('a late proof for a previous draft cannot consume the newly created draft o
   assert.equal(newStage.isDestroyed(),false);
 });
 
-test('the exact draft resumes in the Design owner with its original native view and no second load',async t=>{
+test('the exact draft with a fragment anchor resumes in the Design owner with its original native view and no second load',async t=>{
   const f=officialWindowFixture();
   t.after(()=>f.manager.dispose());
   f.account.signedIn=true;
@@ -533,8 +555,9 @@ test('the exact draft resumes in the Design owner with its original native view 
   const draft=f.manager.createDraft();
   const staging=await windowAt(f,0);
   const view=staging.lastView,contents=view.webContents;
-  const url='https://www.figma.com/design/DraftFixture123/Untitled';
-  commitOfficialNavigation(staging,url);
+  const draftURL='https://www.figma.com/design/DraftFixture123/Untitled';
+  const url=draftURL+'?page-id=0-1';
+  commitOfficialNavigation(staging,draftURL+'#/selection?page_id=0%3A1');
   assert.deepEqual(await draft,{url,fileKey:'DraftFixture123'});
   assert.deepEqual(contents.loads,['https://figma.new/']);
   assert.equal(f.manager.status().visible,false);
@@ -553,12 +576,15 @@ test('the exact draft resumes in the Design owner with its original native view 
   const status=f.manager.show({bounds,url,projectId:'1'});
   assert.equal(status.visible,true);
   assert.equal(status.fileKey,'DraftFixture123');
+  assert.equal(status.nodeId,'0:1');
+  assert.equal(status.url,url);
   assert.equal(f.manager.view,view);
   assert.equal(f.manager.view.webContents,contents);
   assert.equal(f.manager.view.webContents.isDestroyed(),false);
   assert.equal(staging.isDestroyed(),true);
   assert.deepEqual(staging.children,[]);
   assert.deepEqual(f.window.children,[view]);
+  assert.equal(f.manager.show({bounds,url,projectId:'1'}).url,url);
   assert.deepEqual(contents.loads,['https://figma.new/']);
   assert.equal(await f.manager.getPendingDraft(),null);
 });
@@ -807,7 +833,7 @@ test('an explicit hash-only design navigation restores the same committed docume
   f.manager.show({url,bounds});
   const view=f.manager.view;
   commitOfficialNavigation(view,url);
-  const target=url+'#node-id=4-8';
+  const target=url+'#/selection?node_id=4%3A8';
   f.manager.show({url:target,bounds});
   assert.equal(f.manager.status().visible,false);
   view.webContents.emit('did-navigate-in-page',event(),target,true);

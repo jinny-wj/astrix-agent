@@ -6,13 +6,14 @@ import {createFigmaNativeAuthorshipGeometry} from '../../../网页端/workbench/
 const fileKey='ActualFile_123';
 const pageId='0:1';
 const frameId='1:2';
-const link=(id=pageId,key=fileKey)=>`https://www.figma.com/design/${key}/Hotspots?node-id=${id.replace(':','-')}`;
+const link=(id=pageId,key=fileKey,parameter='node-id')=>
+  `https://www.figma.com/design/${key}/Hotspots?${parameter}=${encodeURIComponent(id.replaceAll(':','-'))}`;
 const box=(x,y,width,height)=>({x,y,width,height});
 const entry=(id,name,x,y,width,height)=>({id,name,...box(x,y,width,height)});
 
-function fixture({selected=false,onBeforeUse,onReceipt}={}){
-  let binding={projectId:7,fileKey,url:link(selected?frameId:pageId)};
-  const context={...binding,source:'native-link',pageId,targetKind:selected?'selection':'page',targetNodeIds:selected?[frameId]:[]};
+function fixture({selected=false,selectedId=frameId,explicitPage=false,onBeforeUse,onReceipt}={}){
+  let binding={projectId:7,fileKey,url:link(selected?selectedId:pageId,fileKey,explicitPage?'page-id':'node-id')};
+  const context={...binding,source:'native-link',pageId,targetKind:selected?'selection':'page',targetNodeIds:selected?[selectedId]:[]};
   let inspected=context;
   const calls=[],loads=[],objects=new Map();
   function page(id,name){
@@ -82,6 +83,16 @@ test('selection scope allows only the verified selected layer and descendants, w
   f.frame.visible=false;
   const hidden=await f.read({projectId:'7',target:f.context,scope:'selection',nodeIds});
   assert.deepEqual(hidden,{pageId,pageName:'画布 B',bounds:null,anchors:[],nodes:[],truncated:false});
+});
+
+test('page-only links and compound layer links keep their distinct geometry scopes',async()=>{
+  const page=fixture({explicitPage:true});
+  assert.equal((await page.read({projectId:7,target:page.context,scope:'page',nodeIds:[frameId]})).pageId,pageId);
+  const nestedId='I7:8;9:10';
+  const nested=fixture({selected:true,selectedId:nestedId});
+  const geometry=await nested.read({projectId:7,target:nested.context,scope:'selection',nodeIds:[frameId,nestedId]});
+  assert.deepEqual(geometry.anchors.map(layer=>layer.id),[nestedId]);
+  assert.deepEqual(geometry.nodes.map(layer=>layer.id),[nestedId]);
 });
 
 test('bounds input and anchors while keeping oversized responses below the Figma receipt budget',async()=>{

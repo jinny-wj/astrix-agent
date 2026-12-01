@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isFigmaLayerId } from './figma-bridge.mjs';
+import { normalizeFigmaNodeId } from '../frontend-tools/figma-file-path.mjs';
 import { maxCaptureImageCount, maxCaptureImagePixels, maxCaptureImageTotalBytes, normalizeCaptureImageAsset } from './web-capture-images.mjs';
 import { maxCaptureVectors, maxCaptureVectorTotalBytes, normalizeCaptureVector, serializeCaptureVector } from '../frontend-tools/web-capture-vector.mjs';
 
@@ -177,7 +178,10 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
       return { ...captured, source: 'bridge' };
     }
     const targetId = target.targetKind === 'page' ? target.pageId : target.targetNodeIds?.[0];
-    if (!nativeAgent || !nodePattern.test(targetId || '')) throw fail('无法核对当前 Figma 页面，请重新选中页面或图层', 409);
+    if (!nativeAgent || !targetId || normalizeFigmaNodeId(targetId) !== targetId ||
+      (target.targetKind === 'selection' && target.targetNodeIds.length !== 1)) {
+      throw fail('无法核对当前 Figma 页面，请重新选中页面或图层', 409);
+    }
     const verified = await nativeAgent.inspect(projectId, targetId, signal, { fresh });
     if (!verified || verified.readOnly || verified.fileKey !== target.fileKey || verified.pageId !== target.pageId ||
       verified.targetKind !== target.targetKind || (verified.targetKind === 'selection' && verified.targetNodeIds[0] !== targetId)) {

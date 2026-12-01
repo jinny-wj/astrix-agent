@@ -5,6 +5,7 @@ import path from 'node:path';
 import {StringDecoder} from 'node:string_decoder';
 import {setTimeout as pause} from 'node:timers/promises';
 import {codexChildEnv,findCodexCli} from './codex-cli.mjs';
+import {normalizeFigmaNodeId,normalizeFigmaPageId} from '../frontend-tools/figma-file-path.mjs';
 
 const endpoint='https://mcp.figma.com/mcp';
 const serverName='figma';
@@ -300,9 +301,9 @@ export function createFigmaCodexMcp({env=process.env,resolveCli=findCodexCli}={}
       },signal);
     },
     async prepareAssetUpload({fileKey,nodeId,currentPageId,scaleMode,signal}={}){
-      const validNodeId=id=>typeof id==='string'&&/^\d+:\d+$/.test(id);
       if(typeof fileKey!=='string'||!serverId.test(fileKey)||(!nodeId&&!currentPageId)||
-        (nodeId!==undefined&&!validNodeId(nodeId))||(currentPageId!==undefined&&!validNodeId(currentPageId))||
+        (nodeId!==undefined&&(!nodeId||normalizeFigmaNodeId(nodeId)!==nodeId))||
+        (currentPageId!==undefined&&(!currentPageId||normalizeFigmaPageId(currentPageId)!==currentPageId))||
         (scaleMode!==undefined&&!['FILL','FIT','TILE'].includes(scaleMode))){
         throw failure('Figma 图片上传需要指定一个有效的图层或页面。','FIGMA_MCP_INVALID_INPUT',400);
       }

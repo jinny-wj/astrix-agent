@@ -57,7 +57,9 @@
   function validNativeFigmaContext(value) {
     if(value?.source!=='native-link'||!Array.isArray(value.targetNodeIds)||!Array.isArray(value.nodes))return false;
     const page=value.targetKind==='page',nodeId=page?value.pageId:value.targetNodeIds[0];
-    if(typeof nodeId!=='string'||nodeId.length>200||!/^\d+:\d+$/.test(nodeId))return false;
+    const pagePattern=/^\d+:\d+$/,scenePattern=/^(?:\d+:\d+|I\d+:\d+(?:;I?\d+:\d+)+)$/;
+    const validId=(id,pattern)=>typeof id==='string'&&id.length<=160&&pattern.test(id);
+    if(!validId(nodeId,page?pagePattern:scenePattern)||value.pageId!==undefined&&!validId(value.pageId,pagePattern))return false;
     if(page?(value.targetNodeIds.length!==0||value.nodes.length!==0):
       (value.targetKind!=='selection'||value.targetNodeIds.length!==1||value.nodes.length!==1||value.nodes[0]?.id!==nodeId))return false;
     try{
@@ -65,9 +67,13 @@
       const [,kind,mainKey,section,branchKey]=url.pathname.split('/');
       const fileKey=section==='branch'?branchKey:mainKey;
       const validKey=/^[A-Za-z0-9_-]{1,128}$/;
+      const query=url.searchParams,nodes=query.getAll('node-id'),pages=query.getAll('page-id');
+      if(url.hash||nodes.length>1||pages.length>1||query.has('node_id')||query.has('page_id'))return false;
+      const linkedNode=nodes[0]?.replaceAll('-',':'),linkedPage=pages[0]?.replaceAll('-',':');
+      if(nodes.length&&!validId(linkedNode,scenePattern)||pages.length&&(!validId(linkedPage,pagePattern)||value.pageId!==linkedPage))return false;
       return url.protocol==='https:'&&!url.username&&!url.password&&!url.port&&['www.figma.com','figma.com'].includes(url.hostname)&&
         ['design','file'].includes(kind)&&validKey.test(mainKey||'')&&validKey.test(fileKey||'')&&
-        value.fileKey===fileKey&&url.searchParams.get('node-id')?.replace('-',':')===nodeId;
+        value.fileKey===fileKey&&(linkedNode||(page?linkedPage:null))===nodeId;
     }catch{return false;}
   }
   function currentFigmaContext(frame=visibleFigmaFrame()) {

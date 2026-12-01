@@ -7,6 +7,7 @@ const path = require('node:path');
 const net = require('node:net');
 const { FigmaNativeHeatmap } = require('./figma-native-heatmap.cjs');
 const { createFigmaHeatmapOverlay } = require('./figma-heatmap-overlay.cjs');
+const { parseFigmaFilePath, parseFigmaTarget, canonicalizeFigmaTargetParameters } = require('../../../网页端/workbench/frontend-tools/figma-file-path.mjs');
 const PARTITION = 'persist:m0-figma';
 const DEFAULT_URL = 'https://www.figma.com/files';
 const FILES_URL = 'https://www.figma.com/files/recent';
@@ -16,7 +17,6 @@ const NAVIGATION_TIMEOUT_MS = 30_000;
 const DRAFT_VIEW_HANDOFF_MS = 30_000;
 const PASSIVE_PARAMETERS = new Set(['p', 't']);
 const DRAFT_PARAMETERS = new Set(['node-id', 'page-id', 'mode', 'viewport', 'scaling', 'content-scaling', 'hide-ui']);
-const FILE_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const WEB_PREFERENCES = Object.freeze({ partition: PARTITION, nodeIntegration: false, nodeIntegrationInSubFrames: false, contextIsolation: true, sandbox: true, webSecurity: true, webviewTag: false, allowRunningInsecureContent: false });
 const under = (candidate, root) => candidate === root || candidate.startsWith(root + path.sep);
 
@@ -45,8 +45,8 @@ function draftFromURL(value) {
   if (!['design', 'file'].includes(kind) || !/^[a-zA-Z0-9]{12,128}$/.test(fileKey || '') || route === 'branch') return null;
   url.hostname = 'www.figma.com';
   url.pathname = url.pathname.replace(/^\/file\//, '/design/');
+  canonicalizeFigmaTargetParameters(url);
   url.hash = '';
-  normalizeNodeParameter(url);
   for (const key of [...url.searchParams.keys()]) if (!DRAFT_PARAMETERS.has(key)) url.searchParams.delete(key);
   return { url: url.href, fileKey };
 }
@@ -172,27 +172,15 @@ function contextFromURL(value){
   try{
     const u=new URL(value);
     if(!isFigmaNavigation(value))return{fileKey:null,nodeId:null};
-    const [,kind,mainKey,route,branchKey]=u.pathname.split('/');
-    const key=route==='branch'?branchKey:mainKey;
-    const fileKey=['design','file','proto','board','slides','draw','make'].includes(kind)&&
-      FILE_KEY_PATTERN.test(mainKey||'')&&FILE_KEY_PATTERN.test(key||'')?key:null;
-    let nodeId=u.searchParams.get('node-id')||u.searchParams.get('node_id');
-    if(!nodeId&&u.hash){const hash=u.hash.slice(1),p=new URLSearchParams(hash.includes('?')?hash.slice(hash.indexOf('?')+1):hash);nodeId=p.get('node-id')||p.get('node_id');}
-    if(nodeId&&/^\d+-\d+$/.test(nodeId))nodeId=nodeId.replace('-',':');
-    return{fileKey,nodeId:nodeId?.slice(0,200)||null};
+    const fileKey=parseFigmaFilePath(u.pathname)?.fileKey||null;
+    const nodeId=fileKey?parseFigmaTarget(u)?.targetId||null:null;
+    return{fileKey,nodeId};
   }catch{return{fileKey:null,nodeId:null};}
 }
 function normalizeProjectId(value){if(value===undefined||value===null||value==='')return null;if(!['string','number'].includes(typeof value)||!/^[A-Za-z0-9_-]{1,128}$/.test(String(value)))throw new Error('Figma 项目标识无效');return String(value);}
 function normalizeBounds(value){if(!value||!['x','y','width','height'].every(k=>typeof value[k]==='number'&&Number.isFinite(value[k])&&Math.abs(value[k])<=100000))throw new Error('Figma 容器需要有限 CSS 像素矩形');return Object.fromEntries(['x','y','width','height'].map(k=>[k,Math.round(value[k])]));}
 function permitsGesturePermission(permission,{trusted=false,visible=false,recentGesture=false,isMainFrame=false}={}){return trusted&&visible&&recentGesture&&isMainFrame&&['clipboard-read','clipboard-sanitized-write','fullscreen'].includes(permission);}
 function isTrustedLocalMainFrame(event,window,baseURL){try{const u=new URL(event.senderFrame?.url||'');return Boolean(window&&!window.isDestroyed()&&event.sender===window.webContents&&event.senderFrame===window.webContents.mainFrame&&u.origin===new URL(baseURL).origin&&!u.username&&!u.password);}catch{return false;}}
-
-function normalizeNodeParameter(url) {
-  const ids = [...url.searchParams.getAll('node-id'), ...url.searchParams.getAll('node_id')];
-  if (ids.length !== 1 || !/^\d+[:-]\d+$/.test(ids[0])) return;
-  url.searchParams.delete('node_id');
-  url.searchParams.set('node-id', ids[0].replace(':', '-'));
-}
 
 function sameLoadTarget(left, right, { ignoreHash = false } = {}) {
   if (!left || !right) return false;
@@ -202,7 +190,7 @@ function sameLoadTarget(left, right, { ignoreHash = false } = {}) {
       url.hostname = 'www.figma.com';
       const design = /^\/(?:design|file)\/([A-Za-z0-9_-]{1,128})(?:\/([^/]+))?\/?$/.exec(url.pathname);
       if (design && design[2] !== 'branch') url.pathname = '/design/' + design[1];
-      normalizeNodeParameter(url);
+      canonicalizeFigmaTargetParameters(url,{includeHash:!ignoreHash});
     }
     for (const key of PASSIVE_PARAMETERS) url.searchParams.delete(key);
     url.searchParams.sort();
@@ -486,14 +474,16 @@ class FigmaHostManager {
     if (!stage || this.hasLivePage() || !sameLoadTarget(url, stage.draft.url)) return false;
     const {contents} = stage;
     const currentURL = contents.isDestroyed() ? null : contents.getURL();
-    if (stage.failed || stage.popup.isDestroyed() || !sameLoadTarget(url, currentURL)) return false;
+    const currentDraft = draftFromURL(currentURL);
+    if (stage.failed || stage.popup.isDestroyed() || !sameLoadTarget(url, currentDraft?.url)) return false;
     this.pendingDraftView = null;
     stage.release({keepView:true});
     if (this.view) this.detachView();
     this.view = stage.view;
     this.bindView();
     const generation = this.beginNavigation(url);
-    this.committedURL = this.url = currentURL;
+    this.committedURL = currentURL;
+    this.url = currentDraft.url;
     this.committedProject = this.projectId;
     this.committedNavigation = generation;
     this.title = contents.getTitle?.() || 'Figma';

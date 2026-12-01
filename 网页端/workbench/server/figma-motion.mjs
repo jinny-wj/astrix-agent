@@ -2,7 +2,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {constants} from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {parseFigmaFilePath} from '../frontend-tools/figma-file-path.mjs';
+import {parseFigmaFilePath,parseFigmaTarget} from '../frontend-tools/figma-file-path.mjs';
 
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
 const object=value=>Boolean(value)&&typeof value==='object'&&!Array.isArray(value);
@@ -224,7 +224,7 @@ export function createFigmaMotion({workspaceService,mcp,dataDir}){
     const url=binding.url?new URL(binding.url):null;
     const file=url&&parseFigmaFilePath(url.pathname);
     if(typeof fileKey!=='string'||!scopedNode.test(nodeId||'')||fileKey!==binding.fileKey||fileKey!==file?.fileKey||
-        !['design','file'].includes(file.kind)||url.searchParams.get('node-id')?.replace('-',':')!==nodeId)
+        !['design','file'].includes(file.kind)||parseFigmaTarget(url)?.nodeId!==nodeId)
       throw fail('Figma 文件或选区已变化，请重新选择图层',409);
     signal?.throwIfAborted();
   }

@@ -1,4 +1,4 @@
-import {parseFigmaFilePath} from '../frontend-tools/figma-file-path.mjs';
+import {parseFigmaFilePath,parseFigmaTarget} from '../frontend-tools/figma-file-path.mjs';
 import {normalizeFigmaWorkspaceURL} from './figma-workspace.mjs';
 
 const pageIdPattern=/^\d+:\d+$/;
@@ -13,14 +13,15 @@ const fail=(message,status=409)=>Object.assign(new Error(message),{status});
 const stale=()=>fail('当前 Figma 文件、页面或选区链接已变化，请重新读取 AI 热区。');
 const invalidReceipt=()=>fail('Figma 未返回可核对的热区坐标。',502);
 
-function sameLink(url,fileKey,linkedId,pageId){
+function sameLink(url,fileKey,linkedId,pageId,targetKind){
   if(typeof url!=='string')return false;
   try{
     const normalized=normalizeFigmaWorkspaceURL(url);
     const address=new URL(normalized.url),file=parseFigmaFilePath(address.pathname);
-    const nodeParam=address.searchParams.get('node-id'),pageParam=address.searchParams.get('page-id');
+    const target=parseFigmaTarget(address);
     return normalized.fileKey===fileKey&&['design','file'].includes(file?.kind)&&
-      nodeParam?.replace('-',':')===linkedId&&(!pageParam||pageParam.replace('-',':')===pageId);
+      target?.targetId===linkedId&&(!target.pageId||target.pageId===pageId)&&
+      (target.parameter==='node-id'||targetKind==='page');
   }catch{return false;}
 }
 
@@ -131,22 +132,23 @@ export function createFigmaNativeAuthorshipGeometry({workspaceService,nativeAgen
       !Array.isArray(nodeIds)||nodeIds.length>maxNodes||!nodeIds.every(validSceneId))throw fail('AI 热区的项目、范围或图层标识无效。',400);
     const {fileKey,pageId,targetKind,targetNodeIds}=target??{};
     const linkedId=targetKind==='page'?pageId:targetNodeIds?.[0];
-    if(target?.source!=='native-link'||String(target.projectId)!==project||!validPageId(pageId)||!validPageId(linkedId)||
+    if(target?.source!=='native-link'||String(target.projectId)!==project||!validPageId(pageId)||
+      !(targetKind==='page'?validPageId(linkedId):validSceneId(linkedId))||
       !['page','selection'].includes(targetKind)||!Array.isArray(targetNodeIds)||targetNodeIds.length!==(targetKind==='page'?0:1)||
       (scope==='selection'&&targetKind!=='selection')||typeof fileKey!=='string'||!/^[-A-Za-z0-9_]{1,128}$/.test(fileKey)||
-      (target.url!==undefined&&!sameLink(target.url,fileKey,linkedId,pageId)))throw stale();
+      (target.url!==undefined&&!sameLink(target.url,fileKey,linkedId,pageId,targetKind)))throw stale();
     const assertLive=async()=>{
       signal?.throwIfAborted();
       const binding=await workspaceService.get(project);
       signal?.throwIfAborted();
-      if(String(binding?.projectId)!==project||binding.fileKey!==fileKey||!sameLink(binding.url,fileKey,linkedId,pageId))throw stale();
+      if(String(binding?.projectId)!==project||binding.fileKey!==fileKey||!sameLink(binding.url,fileKey,linkedId,pageId,targetKind))throw stale();
     };
     await assertLive();
     const verified=await nativeAgent.inspect(project,linkedId,signal,{fresh:true});
     if(verified?.source!=='native-link'||String(verified.projectId)!==project||verified.fileKey!==fileKey||
       verified.pageId!==pageId||verified.targetKind!==targetKind||!Array.isArray(verified.targetNodeIds)||
       verified.targetNodeIds.length!==targetNodeIds.length||verified.targetNodeIds[0]!==targetNodeIds[0]||
-      !sameLink(verified.url,fileKey,linkedId,pageId))throw stale();
+      !sameLink(verified.url,fileKey,linkedId,pageId,targetKind))throw stale();
     const input={fileKey,pageId,anchorId:scope==='selection'?linkedId:null,nodeIds:[...new Set(nodeIds)],maxAnchors,maxName,maxReceiptBytes};
     await assertLive();
     const receipt=await mcp.use({fileKey,signal,skillNames:'figma-use',description:'只读核对当前 Figma 页面与 AI 图层坐标',

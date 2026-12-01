@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
-import {parseFigmaFilePath} from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
+import * as figmaFilePath from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
 import * as captureVector from '../../../网页端/workbench/frontend-tools/web-capture-vector.mjs';
 
 const projectId='12',fileKey='CaptureFixture123',sessionId='live-capture',pageId='1:1';
@@ -19,7 +19,7 @@ const receipt={acknowledged:true,source:'bridge',projectId,fileKey,pageId,rootId
   nodes:[{id:rootId,name:'网页 · Demo',type:'FRAME'},{id:'9:2',name:'Section',type:'FRAME'},{id:'9:3',name:'Headline',type:'TEXT'}]};
 const preview=(details={})=>({...capture,id:'approved-preview',pageName:'验收页面',totalLayers:3,expiresAt:Date.now()+10000,...details});
 const source=readFileSync(new URL('../../../网页端/workbench/frontend-tools/figma-workspace.js',import.meta.url),'utf8')
-  .replace(/^import \{parseFigmaFilePath\} from .*;\n/m,'')
+  .replace(/^import .* from .*figma-file-path\.mjs';\n/m,'')
   .replace("import('./web-capture-vector.mjs')",'Promise.resolve(captureVector)');
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
@@ -56,7 +56,7 @@ function fixture({embedded=false,holdCancel=false}={}){
   }}:window;
   function send(type,payload){return listeners.get('message')({origin:location.origin,source:parent,
     data:{source:'m0-local-figma-parent',type,payload}});}
-  const scope={window,parent,location,URL,URLSearchParams,AbortController,AbortSignal,parseFigmaFilePath,captureVector,
+  const scope={window,parent,location,URL,URLSearchParams,AbortController,AbortSignal,...figmaFilePath,captureVector,
     crypto:{randomUUID},Option:class {},CustomEvent:class {},addEventListener(type,fn){listeners.set(type,fn);},dispatchEvent(){},
     setTimeout:()=>0,clearTimeout(){},
     document:{getElementById:get,createElement,querySelectorAll:()=>[],querySelector:()=>[...elements.values()].find(element=>element.open)},
@@ -98,7 +98,7 @@ globalThis.nativePage=(readOnly=false)=>{
   state.native=true;
   state.url='https://www.figma.com/design/${fileKey}?node-id=1-1';
   state.host={available:true,projectId:'${projectId}',mode:'remote-figma-web',url:state.url,fileKey:state.fileKey,nodeId:'1:1'};
-  nativeProbe={fileKey:state.fileKey,nodeId:'1:1',context:{source:'native-link',projectId:'${projectId}',fileKey:state.fileKey,
+  nativeProbe={...nativeLocation(state.url,state.fileKey),context:{source:'native-link',projectId:'${projectId}',fileKey:state.fileKey,
     url:state.url,targetKind:'page',pageId:'1:1',pageName:'验收页面',targetNodeIds:[],nodes:[],readOnly}};
   renderSelection();
 };`,scope);

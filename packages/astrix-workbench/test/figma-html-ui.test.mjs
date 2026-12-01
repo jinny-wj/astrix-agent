@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
-import {parseFigmaFilePath} from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
+import * as figmaFilePath from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
 
 const source=readFileSync(new URL('../../../网页端/workbench/frontend-tools/figma-workspace.js',import.meta.url),'utf8')
-  .replace(/^import \{parseFigmaFilePath\} from .*;\n/m,'');
+  .replace(/^import .* from .*figma-file-path\.mjs';\n/m,'');
 const html='<!doctype html><html><p>Figma 测试文字</p></html>';
 const fileKey='TestFile123';
 
@@ -17,7 +17,7 @@ function fixture({clipboardAvailable=true}={}){
     static revokeObjectURL(){}
   }
   const scope={
-    window,parent:window,location,URL:FixtureURL,URLSearchParams,parseFigmaFilePath,AbortController,AbortSignal,Blob,atob,Option:class{},
+    window,parent:window,location,URL:FixtureURL,URLSearchParams,...figmaFilePath,AbortController,AbortSignal,Blob,atob,Option:class{},
     document:{
       getElementById(id){
         if(!elements.has(id))elements.set(id,{
@@ -58,7 +58,7 @@ function fixture({clipboardAvailable=true}={}){
         state.native=true;
         state.url='https://www.figma.com/design/TestFile123/Draft?node-id='+id.replace(':','-');
         state.host={available:true,projectId:'12',mode:'remote-figma-web',url:state.url,fileKey:state.fileKey,nodeId:id};
-        nativeProbe={fileKey:state.fileKey,nodeId:id,context:{targetKind:'selection',nodes:[{id,name:id}]}};
+        nativeProbe={...nativeLocation(state.url,state.fileKey),context:{targetKind:'selection',nodes:[{id,name:id}]}};
         renderSelection();
       }
     };

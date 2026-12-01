@@ -88,7 +88,8 @@ async function manageLayer(input){
 
 export function prepareFigmaLayerManagement(args,node){
   const target=targetInput(node);
-  if(target.type==='PAGE'||!args||typeof args!=='object'||Array.isArray(args)||args.nodeId!==target.id)throw fail('只能调整消息发出时选中的 Figma 图层');
+  if(target.type==='PAGE'||!nodeId.test(target.id)||!args||typeof args!=='object'||Array.isArray(args)||args.nodeId!==target.id)
+    throw fail('只能调整消息发出时选中的普通 Figma 图层');
   const {action,name,destinationId}=args;
   if(typeof action!=='string'||!Object.hasOwn(actions,action)||
     Object.keys(args).some(key=>!['nodeId','action','name','destinationId'].includes(key)))throw fail('无效的图层结构操作');
