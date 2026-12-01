@@ -9,14 +9,18 @@ function createLocalServiceSupervisor({
   startupTimeoutMs=30000,
   recoveryTimeoutMs=5000,
   stopTimeoutMs=1500,
+  healthStopTimeoutMs=5000,
   probeIntervalMs=250,
+  healthIntervalMs=2500,
+  healthProbeTimeoutMs=1500,
+  healthMissLimit=4,
   retryDelays=[350,1000,2500],
   healthyResetMs=60000,
   now=Date.now,
 }){
   const lifetime=new AbortController();
   let child=null,startup=null,recovery=null,enabled=false,holds=0,attempts=0,readySince=null,lastError;
-  let state='starting';
+  let state='starting',reportedAttempt=0;
 
   function report(next,details={},error){
     state=next;
@@ -56,6 +60,51 @@ function createLocalServiceSupervisor({
     try{childProcess.kill('SIGTERM');}catch{}
   }
 
+  function reportRecovering(attempt,error){
+    if(state==='recovering'&&reportedAttempt===attempt)return;
+    reportedAttempt=attempt;
+    report('recovering',{attempt,maxAttempts:retryDelays.length,message:'本地服务已断开，正在恢复…'},error);
+  }
+
+  async function watchHealth(entry){
+    const signal=AbortSignal.any([lifetime.signal,entry.ended.signal]);
+    let misses=0;
+    try{
+      while(child===entry&&state==='ready'){
+        await delay(healthIntervalMs,undefined,{signal,ref:false});
+        if(holds){misses=0;continue;}
+        const probeSignal=AbortSignal.any([signal,AbortSignal.timeout(healthProbeTimeoutMs)]);
+        let ready=false;
+        try{ready=await probeReady(probeSignal);}
+        catch{} // A missed probe is counted alongside an incorrect health response.
+        signal.throwIfAborted();
+        if(ready||holds){misses=0;continue;}
+        if(++misses<healthMissLimit)continue;
+
+        // A process can survive after losing its HTTP listener or responsive
+        // event loop. Drain only the child owned by this supervisor, with the
+        // same graceful signal as normal application shutdown.
+        lastError=new Error('Local server stopped responding to its health check.');
+        reportRecovering(Math.min(attempts+1,retryDelays.length),lastError);
+        stopChild();
+        const exited=await Promise.race([
+          entry.exit.then(()=>true),
+          delay(healthStopTimeoutMs,undefined,{signal,ref:false}).then(()=>false),
+        ]);
+        if(!exited&&child===entry)report('failed',{message:'本地服务未能完成恢复。请保存工作后重开 Astrix。'},lastError);
+        return;
+      }
+    }catch(error){
+      if(!signal.aborted)report('failed',{message:'本地服务健康检查失败。请保存工作后重开 Astrix。'},error);
+    }
+  }
+
+  function markReady(entry,details){
+    readySince=now();
+    report('ready',details);
+    void watchHealth(entry);
+  }
+
   async function launchAndWait(timeoutMs){
     lifetime.signal.throwIfAborted();
     const entry=watch(launch());
@@ -88,7 +137,7 @@ function createLocalServiceSupervisor({
       return;
     }
     const attempt=attempts+1;
-    report('recovering',{attempt,maxAttempts,message:'本地服务已断开，正在恢复…'},lastError);
+    reportRecovering(attempt,lastError);
     recovery=(async()=>{
       await delay(retryDelays[attempts],undefined,{signal:lifetime.signal});
       if(holds||lifetime.signal.aborted)return;
@@ -96,8 +145,7 @@ function createLocalServiceSupervisor({
       const entry=await launchAndWait(recoveryTimeoutMs);
       if(entry.error)throw entry.error;
       lifetime.signal.throwIfAborted();
-      readySince=now();
-      report('ready',{message:'本地服务已恢复。刚才中断的操作请核对结果后再试。'});
+      markReady(entry,{message:'本地服务已恢复。刚才中断的操作请核对结果后再试。'});
     })().catch(error=>{
       if(lifetime.signal.aborted)return;
       lastError=error;
@@ -113,8 +161,7 @@ function createLocalServiceSupervisor({
       if(entry.error)throw entry.error;
       lifetime.signal.throwIfAborted();
       enabled=true;
-      readySince=now();
-      report('ready');
+      markReady(entry);
     });
     return startup;
   }

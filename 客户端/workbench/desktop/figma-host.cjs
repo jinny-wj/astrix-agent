@@ -12,6 +12,7 @@ const NEW_DRAFT_URL = 'https://figma.new/';
 const DRAFT_SIGN_IN_MAX_AGE_MS = 120_000;
 const NAVIGATION_TIMEOUT_MS = 30_000;
 const PASSIVE_PARAMETERS = new Set(['p', 't']);
+const DRAFT_PARAMETERS = new Set(['node-id', 'page-id', 'mode', 'viewport', 'scaling', 'content-scaling', 'hide-ui']);
 const FILE_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const WEB_PREFERENCES = Object.freeze({ partition: PARTITION, nodeIntegration: false, nodeIntegrationInSubFrames: false, contextIsolation: true, sandbox: true, webSecurity: true, webviewTag: false, allowRunningInsecureContent: false });
 const under = (candidate, root) => candidate === root || candidate.startsWith(root + path.sep);
@@ -35,10 +36,16 @@ function figmaAccountState(value) {
   return 'unknown';
 }
 function draftFromURL(value) {
-  const pathname = officialFigmaURL(value)?.pathname || '';
-  const [, kind, fileKey, route] = pathname.split('/');
+  const url = officialFigmaURL(value);
+  if (!url) return null;
+  const [, kind, fileKey, route] = url.pathname.split('/');
   if (!['design', 'file'].includes(kind) || !/^[a-zA-Z0-9]{12,128}$/.test(fileKey || '') || route === 'branch') return null;
-  return { url: `https://www.figma.com/design/${fileKey}`, fileKey };
+  url.hostname = 'www.figma.com';
+  url.pathname = url.pathname.replace(/^\/file\//, '/design/');
+  url.hash = '';
+  normalizeNodeParameter(url);
+  for (const key of [...url.searchParams.keys()]) if (!DRAFT_PARAMETERS.has(key)) url.searchParams.delete(key);
+  return { url: url.href, fileKey };
 }
 
 function waitForMainPage(popup, url, match, { timeoutMs, timeoutMessage, probe, failureHint = '请重新打开后重试' }) {
@@ -178,10 +185,23 @@ function normalizeBounds(value){if(!value||!['x','y','width','height'].every(k=>
 function permitsGesturePermission(permission,{trusted=false,visible=false,recentGesture=false,isMainFrame=false}={}){return trusted&&visible&&recentGesture&&isMainFrame&&['clipboard-read','clipboard-sanitized-write','fullscreen'].includes(permission);}
 function isTrustedLocalMainFrame(event,window,baseURL){try{const u=new URL(event.senderFrame?.url||'');return Boolean(window&&!window.isDestroyed()&&event.sender===window.webContents&&event.senderFrame===window.webContents.mainFrame&&u.origin===new URL(baseURL).origin&&!u.username&&!u.password);}catch{return false;}}
 
+function normalizeNodeParameter(url) {
+  const ids = [...url.searchParams.getAll('node-id'), ...url.searchParams.getAll('node_id')];
+  if (ids.length !== 1 || !/^\d+[:-]\d+$/.test(ids[0])) return;
+  url.searchParams.delete('node_id');
+  url.searchParams.set('node-id', ids[0].replace(':', '-'));
+}
+
 function sameLoadTarget(left, right, { ignoreHash = false } = {}) {
   if (!left || !right) return false;
   function target(value) {
     const url = new URL(value);
+    if (officialFigmaURL(value)) {
+      url.hostname = 'www.figma.com';
+      const design = /^\/(?:design|file)\/([A-Za-z0-9_-]{1,128})(?:\/([^/]+))?\/?$/.exec(url.pathname);
+      if (design && design[2] !== 'branch') url.pathname = '/design/' + design[1];
+      normalizeNodeParameter(url);
+    }
     for (const key of PASSIVE_PARAMETERS) url.searchParams.delete(key);
     url.searchParams.sort();
     if (ignoreHash) url.hash = '';
@@ -437,10 +457,12 @@ class FigmaHostManager {
       if(!isFigmaNavigation(next)||this.loading&&sameLoadTarget(next,this.requestedURL))return;
       this.beginNavigation(next);
     });
-    contents.on('did-finish-load',()=>{
-      if(current()&&this.committedNavigation===this.navigationGeneration&&
+    const documentReady=()=>{
+      if(current()&&this.committedNavigation===this.navigationGeneration&&sameLoadTarget(contents.getURL(),this.committedURL)&&
         (this.loading||this.timedOutNavigation===this.navigationGeneration))this.finishNavigation();
-    });
+    };
+    contents.on('dom-ready',documentReady);
+    contents.on('did-finish-load',documentReady);
     const location=(_event,url,httpStatus)=>{
       if(!current()||!this.updateLocation(url))return;
       this.canceledNavigation=false;
@@ -653,11 +675,12 @@ class FigmaHostManager {
     const nextBounds = normalizeBounds(bounds || this.bounds);
     this.projectId = nextProject;
     if (!(resumeCurrent && figmaAccountState(nextURL) === 'signed-out')) this.workspaceTarget = nextURL;
+    const reuseView=this.hasLivePage();
     this.initialize();
     this.visible = true;
     this.bounds = nextBounds;
-    const inFlight = this.loading && (sameLoadTarget(nextURL,this.initialNavigationURL) || sameLoadTarget(nextURL,this.requestedURL));
-    const loaded = this.committedNavigation===this.navigationGeneration && sameLoadTarget(nextURL,this.url) && this.view.webContents.getURL();
+    const inFlight = reuseView && this.loading && (sameLoadTarget(nextURL,this.initialNavigationURL) || sameLoadTarget(nextURL,this.requestedURL));
+    const loaded = reuseView && this.committedNavigation===this.navigationGeneration && sameLoadTarget(nextURL,this.url) && this.view.webContents.getURL();
     if (!inFlight && (!loaded || this.error)) this.navigate(nextURL);
     else {
       if(loaded)this.committedProject=nextProject;

@@ -380,13 +380,23 @@ async function checkChatWrite(sessionId) {
 async function screenshot(name){await fs.mkdir(path.join(root,'diagnostics'),{recursive:true});await fs.writeFile(path.join(root,'diagnostics',name+'.png'),(await win.capturePage()).toPNG());}
 async function finish(ok,error){if(finishing)return;finishing=true;clearTimeout(watchdog);clearInterval(pump);report.ok=ok;if(error)report.error={message:error.message,stack:error.stack};try{report.url=win?.webContents.getURL();report.host=win?.figmaHost?.status();report.text=await main('document.body.innerText.slice(-12000)');report.frames=await main('[...document.querySelectorAll("iframe")].map(f=>({src:f.src,width:f.offsetWidth,height:f.offsetHeight}))');if(win&&!win.isDestroyed())await screenshot('real-figma-final');const remote=win?.figmaHost?.view?.webContents;if(remote&&!remote.isDestroyed()){report.remoteDOM=await remote.executeJavaScript('({readyState:document.readyState,html:document.documentElement.outerHTML.slice(0,12000),text:document.body.innerText.slice(0,5000)})');await fs.writeFile(path.join(root,'diagnostics/real-figma-remote.png'),(await remote.capturePage()).toPNG());}}catch{}await fs.mkdir(path.join(root,'diagnostics'),{recursive:true});await fs.writeFile(path.join(root,'diagnostics/real-figma-integration.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({ok,assertions:report.assertions,error:report.error?.message}));app.once('will-quit',event=>{event.preventDefault();app.exit(ok?0:1);});app.quit();setTimeout(()=>app.exit(ok?0:1),2000).unref();}
 app.once('browser-window-created',(_event,created)=>{win=created;win.webContents.once('did-finish-load',async()=>{try{
+  // Electron can finish the home document before its first visible paint.
+  // A user can open Design only after the workbench is shown. Navigating the
+  // still-hidden test window early can suspend its animation-frame scheduler.
+  await until(()=>win.isVisible()&&main(`document.visibilityState==='visible'`),'Visible Astrix home');
   const project=await request('/api/project/v2/create',{projectName:'真实 Figma 接线验收',mode:'design'}),session=await request('/api/session/v2/create',{projectId:project.id});report.projectId=project.id;
   await win.loadURL(origin+'/aicode-v2?id='+project.id+'&mode=spark&autoOpenFigma=true&sessionId='+session.sessionId);
-  await until(()=>main(`!!document.querySelector('[data-m0-figma-workspace-frame]')`),'Original Design workspace');
-  await main(`[...document.querySelectorAll('button,[role="tab"],[role="button"],div,span')].find(e=>e.innerText?.trim()==='设计'&&e.offsetWidth)?.click()`);
-  console.log('Step: original Design selected');
+  // The same route used by New Design opens the Design panel itself. Do not
+  // click a text match during the recovered shell's own mode transition.
+  await until(()=>main(`(()=>{
+    const iframe=document.querySelector('[data-m0-figma-workspace-frame]');
+    const bounds=iframe?.getBoundingClientRect();
+    return document.visibilityState==='visible'&&bounds?.width>20&&bounds.height>20&&getComputedStyle(iframe).visibility==='visible';
+  })()`),'Visible initial Design workspace');
+  console.log('Step: original Design opened automatically');
   await until(()=>frame(`!!window.m0FigmaWorkspace&&window.m0FigmaWorkspace.getStatus().native`),'Native Figma capability');
-  await until(()=>win.figmaHost?.view&&!win.figmaHost.view.webContents.isLoadingMainFrame(),'Official Figma load',60000);
+  await until(()=>win.figmaHost?.view,'Native Figma view requested');
+  await until(()=>!win.figmaHost.view.webContents.isLoadingMainFrame(),'Official Figma load',60000);
   const host=win.figmaHost,remote=host.view.webContents;report.remoteURL=remote.getURL();report.remoteTitle=remote.getTitle();report.remoteText=await until(()=>remote.executeJavaScript('document.body.innerText.length>50?document.body.innerText.slice(0,2000):null'),'Official Figma rendered login',30000);
   console.log('Step: official Figma loaded '+report.remoteURL);
   report.assertions.realOfficialWebsite=/^https:\/\/(www\.)?figma\.com\//.test(report.remoteURL)&&report.remoteText.length>50;

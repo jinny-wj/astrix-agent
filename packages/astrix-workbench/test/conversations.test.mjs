@@ -296,6 +296,14 @@ test('a confirmed Figma receipt remains in the task and chat even if the stream 
   assert.equal(inFlight.status,'running');
   assert.match(inFlight.messages.at(-1).content,/Astrix Recovery Check（7:11）/);
 
+  const liveReplay=await f.post(body);
+  assert.equal(liveReplay.status,200);
+  assert.deepEqual(liveReplay.events.find(event=>event.name==='local-figma-result').value.nodes,[node]);
+  assert.equal(liveReplay.events.find(event=>event.type==='RUN_ERROR').code,'REQUEST_ALREADY_STARTED');
+  assert.equal((await f.post({...body,requestId:'another-in-flight'})).status,400);
+  assert.equal((await f.post({...body,message:'改另一份稿件'})).status,409);
+  assert.equal(writes,1);
+
   await reader.cancel();
   let snapshot;
   for(let i=0;i<100;i++){

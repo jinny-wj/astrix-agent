@@ -118,6 +118,48 @@ test('healthy service resets the burst recovery budget',async t=>{
   assert.deepEqual(f.events.filter(event=>event.state==='recovering').map(event=>event.attempt),[1,1]);
 });
 
+test('a single missed health probe does not interrupt a healthy backend',async t=>{
+  const samples=[false,true,false,true];
+  let checks=0;
+  const f=fixture(t,{
+    healthIntervalMs:5,healthMissLimit:2,
+    probeReady(){return checks++===0||samples.shift()!==false;},
+  });
+  await f.service.start();
+  await until(()=>checks>=6);
+  assert.equal(f.children.length,1);
+  assert.deepEqual(f.current().signals,[]);
+  assert.deepEqual(f.events.map(event=>event.state),['ready']);
+});
+
+test('a live but unresponsive backend is restarted only after any close hold is released',async t=>{
+  const f=fixture(t,{healthIntervalMs:5,healthMissLimit:2});
+  await f.service.start();
+  const first=f.current(),release=f.service.hold();
+  first.ready=false;
+  await delay(35);
+  assert.equal(f.children.length,1);
+  assert.deepEqual(first.signals,[]);
+  assert.equal(f.state(),'ready');
+
+  release();
+  await until(()=>f.children.length===2&&f.state()==='ready');
+  assert.deepEqual(first.signals,['SIGTERM']);
+  assert.deepEqual(f.events.map(event=>event.state),['ready','recovering','ready']);
+});
+
+test('an unresponsive backend that cannot drain never spawns a second worker',async t=>{
+  const f=fixture(t,{healthIntervalMs:5,healthMissLimit:2,healthStopTimeoutMs:15});
+  await f.service.start();
+  const first=f.current();
+  first.ready=false;
+  first.kill=signal=>{first.signals.push(signal);first.killed=true;return true;};
+  await until(()=>f.state()==='failed');
+  assert.deepEqual(f.events.map(event=>event.state),['ready','recovering','failed']);
+  assert.deepEqual(first.signals,['SIGTERM']);
+  assert.equal(f.children.length,1);
+});
+
 test('a child that keeps the port during a recovery timeout prevents overlapping launches',async t=>{
   const children=[];
   const f=fixture(t,{
@@ -162,18 +204,21 @@ test('startup failure and a borrowed service never start a recovery loop',async 
   assert.deepEqual(f.events,[]);
 });
 
-test('a real child rebinds the exact loopback origin and keeps the instance profile',async t=>{
+test('a still-running child with a hung HTTP handler releases its exact loopback origin for recovery',async t=>{
   const reservation=http.createServer().listen(0,'127.0.0.1');
   await once(reservation,'listening');
   const {port}=reservation.address();
   await new Promise((resolve,reject)=>reservation.close(error=>error?reject(error):resolve()));
   const origin='http://127.0.0.1:'+port;
   const source=`
-    const app=require('node:http').createServer((_req,res)=>{
+    let stalled=false;
+    const app=require('node:http').createServer((req,res)=>{
+      if(req.url==='/stall'){stalled=true;res.end('stalled');return;}
+      if(stalled)return;
       res.setHeader('content-type','application/json');
       res.end(JSON.stringify({instance:'isolated-supervisor',profile:'test-profile'}));
     }).listen(${port},'127.0.0.1');
-    process.on('SIGTERM',()=>app.close(()=>process.exit(0)));
+    process.on('SIGTERM',()=>{app.close(()=>process.exit(0));app.closeAllConnections();});
   `;
   const children=[],events=[];
   const service=createLocalServiceSupervisor({
@@ -191,12 +236,15 @@ test('a real child rebinds the exact loopback origin and keeps the instance prof
     },
     onState:status=>events.push(status),
     retryDelays:[20,30],probeIntervalMs:10,startupTimeoutMs:2000,recoveryTimeoutMs:2000,
+    healthIntervalMs:15,healthProbeTimeoutMs:40,healthMissLimit:3,
   });
   t.after(()=>service.stop());
   await service.start();
   const first=children[0];
-  first.kill('SIGTERM');
+  assert.equal(await (await fetch(origin+'/stall')).text(),'stalled');
+  assert.equal(first.exitCode,null);
   await until(()=>children.length===2&&events.at(-1)?.state==='ready');
+  assert.deepEqual(events.map(event=>event.state),['ready','recovering','ready']);
   assert.notEqual(first.pid,children[1].pid);
   assert.deepEqual(await (await fetch(origin+'/__local/health')).json(),{instance:'isolated-supervisor',profile:'test-profile'});
   const stopped=once(children[1],'exit');

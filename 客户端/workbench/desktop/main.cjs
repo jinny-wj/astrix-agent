@@ -279,6 +279,7 @@ async function serverIdentity(signal) {
     const timeout=AbortSignal.timeout(700);
     const response = await fetch(new URL('/__local/health', baseURL),{
       signal:signal?AbortSignal.any([signal,timeout]):timeout,
+      redirect:'error',
     });
     if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) return null;
     return await response.json();

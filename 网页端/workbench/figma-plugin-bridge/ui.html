@@ -132,7 +132,18 @@ async function acknowledge(message){
   const dispatch=pending.get(message.dispatchId);if(!dispatch||message.connectionId!==dispatch.ticket.origin)return;pending.delete(message.dispatchId);
   const value=dispatch.ticket,connection=value.connection;if(!current(value,true))return;
   if(!Array.isArray(message.results)||message.results.some(result=>!dispatch.ids.has(result.id)||result.fileKey!==value.fileKey||result.sessionId!==value.sessionId)){log(connection,'已拒绝不属于原连接的执行回执');return;}
-  try{await connection.upload;await request(value,'ack',{fileKey:value.fileKey,sessionId:value.sessionId,results:message.results});if(current(value,true))log(connection,'收到真实执行回执：'+message.results.map(result=>result.ok?'成功':'失败 '+(result.message||'')).join('；'));}
+  try{
+    await connection.upload;
+    const body={fileKey:value.fileKey,sessionId:value.sessionId,results:message.results};
+    try{await request(value,'ack',body);}
+    catch(error){
+      if(!current(value,true)||error.status&&error.status<500)throw error;
+      // Retry the receipt itself once. A lost response can follow a successful
+      // mutation, and the service keeps the original result for this ID.
+      await request(value,'ack',body);
+    }
+    if(current(value,true))log(connection,'收到真实执行回执：'+message.results.map(result=>result.ok?'成功':'失败 '+(result.message||'')).join('；'));
+  }
   catch(error){if(current(value,true))log(connection,'回执提交失败，将由原服务按相同命令 ID 重试');}
 }
 function restore(message){

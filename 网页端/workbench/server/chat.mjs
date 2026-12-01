@@ -160,7 +160,6 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
     if (api && !api.findSession(sessionId)) api.createSession({sessionId,projectId:body.projectId});
     if(api&&body.projectId!==undefined&&String(api.findSession(sessionId)?.projectId)!==String(body.projectId))throw Object.assign(new Error('会话不属于指定项目'),{status:409});
     const history=(api?.state.messages[sessionId]||[]).map(message=>({role:message.messageRole,content:message.messageContent}));
-    if(active.has(sessionId))throw new Error('该会话已有正在执行的任务');
     const session=api?.findSession(sessionId);
     const projectId=session?.projectId??body.projectId;
     const imageRows=Array.isArray(body.attachmentContext?.fileList)?body.attachmentContext.fileList:[];
@@ -172,7 +171,13 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
     if(imageIds.length>8)throw conversationError('一条消息最多附加 8 张图片',400);
     body={...body,figmaImageIds:imageIds.length?imageIds:undefined};
     const workspace=api?.findProject(session?.projectId)?.projectPath||getWorkspace?.();
-    const turn=beginConversationTurn(conversations.read(sessionId),{sessionId,projectId,workspace,prompt,body,history});
+    const previous=conversations.read(sessionId);
+    // A reconnect may fetch the same request's saved receipts even while its
+    // original stream is active. Only a different request would start a turn.
+    if(active.has(sessionId)&&(!body.requestId||!previous?.requests?.some(request=>request.id===body.requestId))){
+      throw conversationError('该会话已有正在执行的任务',400);
+    }
+    const turn=beginConversationTurn(previous,{sessionId,projectId,workspace,prompt,body,history});
     const record=turn.record;
     if(turn.replay){
       res.writeHead(200,{'content-type':'text/event-stream; charset=utf-8','cache-control':'no-cache'});

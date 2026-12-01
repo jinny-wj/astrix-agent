@@ -198,7 +198,8 @@ test('native Figma selection ignores tracking changes and drops results after th
   const cut=source.indexOf('new ResizeObserver');
   assert.ok(cut>0);
   const location=new URL('http://127.0.0.1:4317/figma-workspace.html?projectId=12');
-  const window={},elements=new Map(),requests=[];
+  const window={},elements=new Map(),requests=[],timers=new Map();
+  let nextTimer=0;
   let saved,saves=0;
   const scope={
     window,parent:window,location,URL,URLSearchParams,AbortController,AbortSignal,parseFigmaFilePath,
@@ -210,6 +211,8 @@ test('native Figma selection ignores tracking changes and drops results after th
       querySelectorAll:()=>[],
     },
     addEventListener(){},dispatchEvent(){},CustomEvent:class {},
+    setTimeout(callback,delay){const id=++nextTimer;timers.set(id,{callback,delay});return id;},
+    clearTimeout(id){timers.delete(id);},
     fetch(url,options){
       if(url.startsWith('/__local/figma/bridge/status?'))return Response.json({sessions:[]});
       if(url.startsWith('/__local/figma/workspace?')){
@@ -310,6 +313,37 @@ globalThis.workspaceCheck={
   reply(requests[6],{fileKey:'reviewBranch',page:true});
   await settle();
   assert.equal(scope.workspaceCheck.current().fileKey,'reviewBranch');
+
+  open('?node-id=4-5','4:5');
+  await settle();
+  requests[7].resolve(Response.json({error:'Temporary service failure'},{status:503}));
+  await settle();
+  assert.equal(scope.workspaceCheck.current(),null);
+  const retry=[...timers].find(([,timer])=>timer.delay===1200);
+  assert.ok(retry);
+  timers.delete(retry[0]);
+  retry[1].callback();
+  await settle();
+  assert.equal(requests[8].id,'4:5');
+  requests[8].resolve(Response.json({available:false}));
+  await settle();
+  assert.equal([...timers.values()].some(timer=>timer.delay===1200),false);
+
+  open('?node-id=4-6','4:6');
+  await settle();
+  requests[9].resolve(Response.json({available:false}));
+  await settle();
+  const obsolete=[...timers].find(([,timer])=>timer.delay===1200);
+  assert.ok(obsolete);
+  open('?node-id=4-7','4:7');
+  await settle();
+  assert.equal(timers.has(obsolete[0]),false);
+  obsolete[1].callback();
+  await settle();
+  assert.equal(requests.length,11);
+  reply(requests[10]);
+  await settle();
+  assert.equal(scope.workspaceCheck.current().nodes[0].id,'4:7');
 });
 
 test('Design chat can stage an original image while checking a draft and send only its local reference',async()=>{

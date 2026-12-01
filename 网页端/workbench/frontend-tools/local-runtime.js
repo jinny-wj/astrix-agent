@@ -437,6 +437,7 @@
     window.__M0_FIGMA_CONTEXT__=structuredClone(value);
     dispatchEvent(new CustomEvent('m0-local-figma-context',{detail:structuredClone(value)}));
   }
+  let latestDesktopServiceState;
   function installDesktopServiceStatus(){
     const desktop=window.m0LocalDesktop;
     if(typeof desktop?.getServiceStatus!=='function'||typeof desktop.onServiceStatus!=='function')return;
@@ -445,11 +446,11 @@
     banner.setAttribute('role','status');
     banner.hidden=true;
     document.body.appendChild(banner);
-    let latest,received=false,timer;
+    let received=false,timer;
     function display(status){
       if(!status||!['starting','ready','recovering','failed'].includes(status.state))return;
-      const previous=latest;
-      latest=status.state;
+      const previous=latestDesktopServiceState;
+      const latest=latestDesktopServiceState=status.state;
       clearTimeout(timer);
       banner.dataset.state=latest;
       banner.textContent=latest==='starting'?'':String(status.message||'');
@@ -527,7 +528,11 @@
       const expected=frameURL.searchParams.get('projectId')||'',payload=event.data.payload||{},type=event.data.type;
       if(expected&&String(payload.projectId??'')!==expected)return;
       const record=records.get(frame)||{projectId:expected||payload.projectId||null,url:'',requested:false,suspended:false,version:0};records.set(frame,record);
-      if(type==='ready'){send(frame,'capabilities',{nativeAvailable:available});schedule();return;}
+      if(type==='ready'){
+        send(frame,'capabilities',{nativeAvailable:available});
+        if(latestDesktopServiceState&&latestDesktopServiceState!=='starting')send(frame,'service-status',{state:latestDesktopServiceState});
+        schedule();return;
+      }
       if(type==='context'){
         const routeId=new URLSearchParams(location.search).get('id');
         if(!routeId||String(payload.projectId)!==routeId)return;

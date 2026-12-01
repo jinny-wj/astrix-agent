@@ -116,9 +116,11 @@ test('disposal after the native owner closes does not read a destroyed window we
 });
 test('workspace URLs admit official Figma documents, home and figma.new and reject credential/port/domain escapes',()=>{for(const url of ['https://www.figma.com/design/abc/title?node-id=1-2','https://figma.com/file/key/name','https://www.figma.com/files/recents','https://figma.new'])assert.ok(host.normalizeFigmaURL(url));for(const url of ['https://figma.com.evil.test/file/a','https://evil.test/','http://www.figma.com/design/a','https://name:secret@www.figma.com/design/a','https://www.figma.com:444/design/a','file:///tmp/x','javascript:alert(1)','https://www.figma.com/api/user'])assert.throws(()=>host.normalizeFigmaURL(url));assert.deepEqual(host.contextFromURL('https://www.figma.com/design/key/a?node-id=1-2'),{fileKey:'key',nodeId:'1:2'});assert.deepEqual(host.contextFromURL('https://evil.test/design/key/a'),{fileKey:null,nodeId:null});});
 test('only a real official design file URL identifies a completed draft',()=>{
-  const expected={url:'https://www.figma.com/design/DraftFixture123',fileKey:'DraftFixture123'};
-  assert.deepEqual(host.draftFromURL('https://www.figma.com/design/DraftFixture123/Untitled?node-id=0-1'),expected);
-  assert.deepEqual(host.draftFromURL('https://figma.com/file/DraftFixture123/Untitled'),expected);
+  const expected={url:'https://www.figma.com/design/DraftFixture123/Untitled',fileKey:'DraftFixture123'};
+  assert.deepEqual(host.draftFromURL('https://www.figma.com/design/DraftFixture123/Untitled?node-id=0-1&t=tracking&tracking=sensitive#extra'),
+    {...expected,url:expected.url+'?node-id=0-1'});
+  assert.deepEqual(host.draftFromURL('https://figma.com/file/DraftFixture123/Untitled?node_id=0%3A1'),
+    {...expected,url:expected.url+'?node-id=0-1'});
   for(const url of [
     'https://figma.new/','https://www.figma.com/design/new','https://www.figma.com/design/new?draft=true',
     'https://www.figma.com/new','https://www.figma.com/login?cont=%2Fdesign%2FDraftFixture123',
@@ -283,7 +285,7 @@ test('figma.new launches once and resolves only a committed main-frame Figma des
 
   commitOfficialNavigation(window,file);
   const result=await observed;
-  assert.deepEqual(result,{url:'https://www.figma.com/design/DraftFixture123',fileKey:'DraftFixture123'});
+  assert.deepEqual(result,{url:file,fileKey:'DraftFixture123'});
   assert.equal(window.isDestroyed(),true);
   assert.equal(f.windows.length,2);
   assert.equal(f.opened.length,0);
@@ -521,6 +523,64 @@ test('reopening the same in-flight or committed target never reloads it for trac
   const different=url.replace('1-2','1-3');
   f.manager.show({url:different,bounds,projectId:'1'});
   assert.deepEqual(contents.loads,[url,different]);
+});
+test('the same Figma file and node reuse the view across canonical URL changes',t=>{
+  const f=fixture(),url='https://www.figma.com/design/FixtureKey?node-id=1-2';
+  const canonical='https://figma.com/file/FixtureKey/Untitled?node_id=1%3A2&p=f&t=tracked';
+  t.after(()=>f.manager.dispose());
+  f.manager.show({url,bounds,projectId:'1'});
+  const view=f.manager.view;
+  commitOfficialNavigation(view,canonical);
+  f.manager.hide();
+  assert.equal(f.manager.show({url,bounds,projectId:'1'}).visible,true);
+  assert.deepEqual(view.webContents.loads,[url]);
+  assert.equal(f.manager.status().nodeId,'1:2');
+
+  const revision=url+'&version-id=version123';
+  f.manager.show({url:revision,bounds,projectId:'1'});
+  assert.deepEqual(view.webContents.loads,[url,revision]);
+  commitOfficialNavigation(view,revision);
+  const branch='https://www.figma.com/design/FixtureKey/branch/DraftBranch123/Untitled?node-id=1-2';
+  f.manager.show({url:branch,bounds,projectId:'1'});
+  assert.deepEqual(view.webContents.loads,[url,revision,branch]);
+});
+
+test('the committed top-level DOM can become usable before slow Figma subresources finish',t=>{
+  const f=fixture(),url='https://www.figma.com/design/FixtureKey/Fixture';
+  t.after(()=>f.manager.dispose());
+  f.manager.show({url,bounds,projectId:'1'});
+  const contents=f.manager.view.webContents;
+  contents.emit('dom-ready');
+  assert.equal(f.manager.status().loading,true);
+  contents.emit('did-navigate',event(),url,200);
+  assert.equal(f.manager.status().visible,true);
+  assert.equal(f.manager.status().loading,true);
+  contents.url='https://www.figma.com/design/PreviousFixture';
+  contents.emit('dom-ready');
+  assert.equal(f.manager.status().loading,true);
+  contents.url=url;
+  contents.emit('dom-ready');
+  assert.equal(f.manager.status().loading,false);
+  assert.equal(f.manager.status().visible,true);
+  assert.equal(f.manager.status().error,null);
+});
+
+test('reopening a draft replaces a destroyed in-flight renderer and navigates the new one',t=>{
+  const f=fixture(),url='https://www.figma.com/design/FixtureKey/Fixture';
+  t.after(()=>f.manager.dispose());
+  f.manager.show({url,bounds,projectId:'1'});
+  const oldView=f.manager.view,oldContents=oldView.webContents;
+  assert.equal(f.manager.status().loading,true);
+  delete oldView.webContents;
+  assert.equal(f.manager.show({url,bounds,projectId:'1'}).loading,true);
+  const replacement=f.manager.view;
+  assert.notEqual(replacement,oldView);
+  assert.deepEqual(replacement.webContents.loads,[url]);
+  oldContents.emit('did-navigate',event(),url,200);
+  assert.equal(f.manager.status().visible,false);
+  commitOfficialNavigation(replacement,url);
+  assert.equal(f.manager.status().loading,false);
+  assert.equal(f.manager.status().visible,true);
 });
 
 test('only top-level document loads change the busy state or accept load outcomes',t=>{

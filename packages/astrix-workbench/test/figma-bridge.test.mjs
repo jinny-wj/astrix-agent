@@ -233,8 +233,36 @@ test('native creation, explicit selection and context commands use the bound cur
   const select=await p.execute({id:'select',fileKey:FILE,sessionId:p.id,type:'select-node',nodeId:'1:1'});assert.equal(select.ok,true);assert.equal(p.page.selection[0].id,'1:1');const context=await p.execute({id:'context',fileKey:FILE,sessionId:p.id,type:'read-context'});assert.equal(context.data.content.nodes[0].id,'1:1');assert.equal(context.data.content.fileKey,FILE);
 });
 
-test('lost UI acknowledgement retries the same command receipt without repeating the Figma mutation',async t=>{
-  const f=await fixture(t,{leaseMs:5}),p=plugin();let lost=true;const ui=await createPluginUiHarness({plugin:p,baseUrl:f.origin,fetchImpl:async(url,options)=>{if(String(url).endsWith('/ack')&&lost){lost=false;return new Response(JSON.stringify({error:'simulated lost receipt'}),{status:502,headers:{'content-type':'application/json'}})}return fetch(url,options)}});
+test('a lost acknowledgement response retries only the receipt before the command lease expires',async t=>{
+  const f=await fixture(t,{leaseMs:8000,commandTimeoutMs:1000}),p=plugin(),ackBodies=[];
+  const ui=await createPluginUiHarness({plugin:p,baseUrl:f.origin,fetchImpl:async(url,options)=>{
+    const response=await fetch(url,options);
+    if(!String(url).endsWith('/ack'))return response;
+    ackBodies.push(JSON.parse(options.body));
+    if(ackBodies.length===1){await response.text();throw new TypeError('simulated lost acknowledgement response');}
+    return response;
+  }});
+  const code=(await f.request('pair',{action:'create',projectId:1})).data.code;
+  await ui.pair(code);
+  const context=await f.service.getContext({projectId:1,fileKey:FILE,sessionId:p.id});
+  const promise=f.service.execute({projectId:1,fileKey:FILE,sessionId:p.id,selectionRevision:context.selectionRevision,
+    type:'patch-nodes',targets:[{nodeId:'1:1',expectedType:'TEXT',patches:[{kind:'replace-text',value:'Only one write'}]}]});
+  await new Promise(resolve=>setTimeout(resolve,5));
+  await ui.tick();
+  const result=await promise;
+  for(let count=0;count<50&&ackBodies.length<2;count++)await new Promise(resolve=>setTimeout(resolve,2));
+  assert.equal(ackBodies.length,2);
+  assert.deepEqual(ackBodies[0],ackBodies[1]);
+  assert.equal(ui.requests.filter(url=>new URL(url).pathname.endsWith('/pull')).length,1);
+  assert.equal(p.undos,1);
+  assert.equal(p.text.characters,'Only one write');
+  const saved=(await f.request(`results/${result.id}?projectId=1&fileKey=${FILE}&sessionId=${p.id}`)).data;
+  assert.equal(saved.status,'completed');
+  assert.equal(saved.lateResult,undefined);
+});
+
+test('a lost receipt can still be recovered on command lease redelivery after a direct retry fails',async t=>{
+  const f=await fixture(t,{leaseMs:5}),p=plugin();let lost=2;const ui=await createPluginUiHarness({plugin:p,baseUrl:f.origin,fetchImpl:async(url,options)=>{if(String(url).endsWith('/ack')&&lost>0){lost--;return new Response(JSON.stringify({error:'simulated lost receipt'}),{status:502,headers:{'content-type':'application/json'}})}return fetch(url,options)}});
   const code=(await f.request('pair',{action:'create',projectId:1})).data.code;await ui.pair(code);await new Promise(resolve=>setTimeout(resolve,5));const context=await f.service.getContext({projectId:1,fileKey:FILE,sessionId:p.id});
   const promise=f.service.execute({projectId:1,fileKey:FILE,sessionId:p.id,selectionRevision:context.selectionRevision,type:'patch-nodes',targets:[{nodeId:'1:1',expectedType:'TEXT',patches:[{kind:'replace-text',value:'First execution'}]}]});await new Promise(resolve=>setTimeout(resolve,2));await ui.tick();await new Promise(resolve=>setTimeout(resolve,10));assert.equal(p.undos,1);p.text.characters='Peer change after execution';await ui.tick();const result=await promise;assert.equal(result.ok,true);assert.equal(p.undos,1);assert.equal(p.text.characters,'Peer change after execution');assert.match(ui.log,/回执提交失败/);
 });

@@ -12,11 +12,12 @@ let nativeProbe=null;
 let pendingOpen=null,openSequence=0;
 let selectionExport=null,assetDialogTarget=null,exportStatusTimer;
 let inspectedPrototype=null,inspectedAnnotations=null;
-let serviceAvailable=true;
+let serviceAvailable=true,serviceInitRetried=false;
 const assetFormats=Object.freeze({PNG:'image/png',SVG:'image/svg+xml'});
 const prototypeLabels=Object.freeze({NAVIGATE:'点击跳转',OVERLAY:'打开浮层',BACK:'返回上一屏'});
 let nextBridgePoll=0;
 const nativeProbeTimeout=20000;
+const nativeProbeRetryDelay=1200;
 const hostAcks=new Map();
 const query=extra=>{const params=new URLSearchParams(extra);if(projectId)params.set('projectId',projectId);return params.toString();};
 async function api(route,options={}){const response=await fetch(route,{...options,headers:{'content-type':'application/json',...options.headers}});const body=await response.json();if(!response.ok)throw Object.assign(Error(body.error?.message||body.error||`HTTP ${response.status}`),{status:response.status});return body;}
@@ -125,7 +126,10 @@ function nativeLinkTarget(){
 function clearNativeLink(){
   const previous=nativeProbe;
   nativeProbe=null;
-  previous?.controller.abort();
+  if(previous){
+    if(previous.retryTimer!==undefined)clearTimeout(previous.retryTimer);
+    previous.controller.abort();
+  }
   return Boolean(previous);
 }
 function verifiedNativeContext(value,target){
@@ -150,7 +154,7 @@ function verifiedNativeContext(value,target){
     ...readOnly,
   };
 }
-async function syncNativeLink(force=false,{keepCurrent=false}={}){
+async function syncNativeLink(force=false,{keepCurrent=false,retried=false}={}){
   const target=nativeLinkTarget();
   if(!target){if(clearNativeLink())renderSelection();return;}
   const sameTarget=sameNativeLocation(nativeProbe,target);
@@ -161,6 +165,7 @@ async function syncNativeLink(force=false,{keepCurrent=false}={}){
   nativeProbe=probe;
   renderSelection();
   const isCurrent=()=>nativeProbe===probe&&sameNativeLocation(nativeLinkTarget(),probe);
+  let retryable=false;
   try{
     await persistURL(probe.url);
     if(!isCurrent())return;
@@ -168,15 +173,26 @@ async function syncNativeLink(force=false,{keepCurrent=false}={}){
     const result=await api('/__local/figma/native-agent?'+query({nodeId:probe.nodeId}),{signal});
     if(!isCurrent())return;
     probe.context=result.available===true?verifiedNativeContext(result.context,probe):null;
-    if(!probe.context)probe.error='无法核对当前 Figma 页面或图层，请重新选择或刷新选区。';
+    if(!probe.context){
+      probe.error='无法核对当前 Figma 页面或图层，请重新选择或刷新选区。';
+      retryable=result.available===false;
+    }
   }catch(error){
     if(isCurrent()&&error.name!=='AbortError'){
       probe.context=null;
+      retryable=error.name==='TimeoutError'||error.name==='TypeError'||[502,503,504].includes(error.status);
       probe.error=error.name==='TimeoutError'?'聊天连接检查超时。画布可继续手动编辑，点击「刷新选区」重试。':error.message;
     }
   }
   finally{
-    if(nativeProbe===probe){probe.checking=false;renderSelection();}
+    if(isCurrent()&&retryable&&!retried){
+      probe.retryTimer=setTimeout(()=>{
+        if(isCurrent())void syncNativeLink(true,{keepCurrent,retried:true});
+      },nativeProbeRetryDelay);
+    }else if(nativeProbe===probe){
+      probe.checking=false;
+      renderSelection();
+    }
   }
 }
 function refreshWrittenLink(receipt){
@@ -380,6 +396,7 @@ function applyDesktopServiceStatus(status){
   $('refresh-selection').disabled=!state.ready||!available;
   $('create-pair').disabled=!state.ready||!available;
   if(!available){
+    serviceInitRetried=false;
     cancelBridgePoll();
     clearNativeLink();
     state.online=false;
@@ -388,8 +405,12 @@ function applyDesktopServiceStatus(status){
     $('bridge-status').textContent=status.state==='failed'?'本地服务不可用':'正在恢复本地连接…';
     return;
   }
+  if(!state.ready&&state.phase==='error'&&!serviceInitRetried){
+    serviceInitRetried=true;
+    void initialize();
+    return;
+  }
   if(!changed)return;
-  if(!state.ready&&state.phase==='error')void initialize();
   void pollOAuth();
   void poll();
 }
@@ -910,6 +931,7 @@ $('download-result').onclick=()=>{try{const data=state.exportData;if(!data)throw
 function projectControls(enabled){for(const id of ['file-url','open-file','open-external','connect-bridge','plugin-folder','refresh-selection','create-pair','reveal-plugin'])$(id).disabled=!enabled;}
 function requireProject(unavailable=false){state.phase='project-required';state.ready=false;$('workspace-title').textContent=unavailable?'请重新选择项目':'先选择 Astrix 项目';$('host-description').textContent=unavailable?'当前项目不存在或目录不可用，请回到工作台选择可用项目。':'Figma 文件与 Plugin Bridge 会绑定到当前项目。';$('workspace-help').textContent='创建或打开一个项目后，再切换到 Design 连接真实 Figma。';$('host-status').textContent='请先选择项目';$('bridge-status').textContent='选择项目后连接 Bridge';$('ai-status').textContent='选择项目后读取 AI 权限';$('selection-title').textContent='尚未选择项目';$('selection-summary').textContent='请先创建或打开 Astrix 项目。';$('choose-project').hidden=false;$('placeholder-open').hidden=true;projectControls(false);publishContext();emit('ready');}
 async function initialize(){
+  state.phase='loading';
   projectControls(false);
   let workspace;
   try{

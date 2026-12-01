@@ -320,7 +320,10 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const current=await scope(pairing.projectId);if(current.projectKey!==pairing.projectKey)throw fail('本地项目目录已改变，请重新配对',409);return pairing;
   }
   function complete(record,status,result){
-    if(record.status!=='pending'){if(result)record.lateResult=clone(result);return;}
+    if(record.status!=='pending'){
+      if(result&&record.status!=='completed')record.lateResult??=clone(result);
+      return;
+    }
     record.status=status;record.completedAt=Date.now();if(result)record.result=clone(result);clearTimeout(record.timer);
     const waiter=waiters.get(record.id);if(waiter){waiters.delete(record.id);waiter.cleanup();if(status==='completed')waiter.resolve({id:record.id,ok:result.ok,result:clone(result)});else waiter.reject(fail(status==='cancelled'?'Figma 任务已取消':'Figma 插件执行超时，未确认成功',status==='cancelled'?499:504,{commandId:record.id}));}
   }
