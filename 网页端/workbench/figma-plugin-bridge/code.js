@@ -283,6 +283,7 @@ function serializeFills(node) {
 
 function serializeSelectedNode(node) {
   const parent = node.parent
+  const imageFillIndices = replaceableImageFills(node)
   const snapshot = {
     id: node.id,
     name: typeof node.name === 'string' ? node.name.slice(0,200) : node.type,
@@ -302,6 +303,7 @@ function serializeSelectedNode(node) {
       prototypeActions: supportsPrototypeLinks(node),
       annotations: supportsAnnotations(node),
       ...(supportsNativeMotion(node) && {motion: true}),
+      ...(imageFillIndices.length > 0 && {imageFill: true}),
     },
   }
 
@@ -314,6 +316,7 @@ function serializeSelectedNode(node) {
 
   const fills = serializeFills(node)
   if (fills !== undefined) snapshot.fills = fills
+  if (imageFillIndices.length > 0) snapshot.imageFillIndices = imageFillIndices
   return snapshot
 }
 
@@ -348,7 +351,12 @@ function selectionSnapshot({documentChanged = false} = {}) {
   // Figma can emit a native selection event after a command has already
   // published its new selection. Only actual context changes and writes
   // invalidate the revision returned by that command's receipt.
-  const state = JSON.stringify([snapshot, selected.slice(100).map(node => node.id)])
+  // Image paints are not otherwise serialized. Keep the full paint stack's
+  // identity local to the plugin so reorderings and crop edits also invalidate
+  // a pending replacement, including when Figma sends no selection event.
+  const imageFillBasis = selected.length === 1 && snapshot.nodes[0]?.supports.imageFill
+    ? paintStackIdentity(selected[0].fills) : undefined
+  const state = JSON.stringify([snapshot, selected.slice(100).map(node => node.id), imageFillBasis])
   if (documentChanged || state !== lastSelectionState) selectionRevision += 1
   lastSelectionState = state
   return {
@@ -1598,6 +1606,138 @@ function validateLayoutGif(asset, bytes) {
   }
 }
 
+const IMAGE_FILL_BYTE_LIMIT = 3 * 1024 * 1024
+const IMAGE_FILL_EDGE_LIMIT = 4096
+const IMAGE_FILL_SCALE_MODES = ['FILL', 'FIT', 'CROP', 'TILE']
+
+function replaceableImageFills(node) {
+  if (figma.editorType !== 'figma' || !layoutImagesAvailable() || typeof figma.getImageByHash !== 'function') return []
+  try {
+    const paints = node.fills
+    if (!Array.isArray(paints) || paints.length > 1024 ||
+      node.fillStyleId || node.boundVariables?.fills?.length || paints.some(paint => paint.type === 'PATTERN')) return []
+    const indices = paints.flatMap((paint, index) => paint.type === 'IMAGE' ? [index] : [])
+    if (indices.length > 100 || indices.some(index => !IMAGE_FILL_SCALE_MODES.includes(paints[index].scaleMode))) return []
+    for (let ancestor = node; ancestor && ancestor.type !== 'PAGE'; ancestor = ancestor.parent) {
+      if (ancestor.locked || ancestor.removed) return []
+    }
+    return indices
+  } catch {
+    return []
+  }
+}
+
+function paintStackIdentity(paints) {
+  if (!Array.isArray(paints)) return null
+  const normalized = paints.map(paint => {
+    const result = {...paint, visible: paint.visible ?? true, opacity: paint.opacity ?? 1, blendMode: paint.blendMode ?? 'NORMAL'}
+    if (paint.type === 'IMAGE') {
+      result.rotation = paint.rotation ?? 0
+      result.filters = Object.fromEntries(Object.entries(paint.filters || {}).filter(([, value]) => value !== 0))
+    }
+    return result
+  })
+  return JSON.stringify(normalized, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value)
+}
+
+function decodeReplacementImage(asset) {
+  if (!asset || !/^[a-f\d]{64}$/.test(asset.id) ||
+    !['image/png', 'image/jpeg', 'image/gif'].includes(asset.contentType) ||
+    !['width', 'height'].every(edge => Number.isSafeInteger(asset[edge]) && asset[edge] > 0 && asset[edge] <= IMAGE_FILL_EDGE_LIMIT) ||
+    typeof asset.base64 !== 'string' || !asset.base64 || asset.base64.length % 4 !== 0 ||
+    asset.base64.length > 4 * Math.ceil(IMAGE_FILL_BYTE_LIMIT / 3) || !/^[A-Za-z0-9+/]+={0,2}$/.test(asset.base64)) {
+    throw new Error('图片填充素材无效或过大')
+  }
+  const bytes = figma.base64Decode(asset.base64)
+  if (!bytes?.length || bytes.length > IMAGE_FILL_BYTE_LIMIT) throw new Error('图片填充素材无效或过大')
+  if (asset.contentType === 'image/gif') validateLayoutGif(asset, bytes)
+  if (asset.contentType === 'image/png' && ![137, 80, 78, 71, 13, 10, 26, 10].every((byte, index) => bytes[index] === byte) ||
+    asset.contentType === 'image/jpeg' && ![255, 216, 255].every((byte, index) => bytes[index] === byte)) {
+    throw new Error('图片填充素材的格式与内容不符')
+  }
+  return bytes
+}
+
+function imageFillSelection(command) {
+  selectionSnapshot()
+  assertWriteRevision(command)
+  const page = figma.currentPage
+  const [source] = page.selection
+  if (page.id !== command.pageId || page.selection.length !== 1 || !source || source.id !== command.nodeId ||
+    command.expectedType !== source.type || source.removed || containingPage(source) !== page) {
+    throw new Error('请重新选择当前页面唯一的图片填充图层')
+  }
+  const indices = replaceableImageFills(source)
+  if (!indices.length) throw new Error('当前图层没有可替换的图片填充')
+  if (indices.length > 1 && command.fillIndex === undefined) throw new Error('图层有多个图片填充，请先指定要替换的填充')
+  const fillIndex = command.fillIndex === undefined ? indices[0] : command.fillIndex
+  if (!indices.includes(fillIndex)) throw new Error('指定的图片填充已变化，请重新选择')
+  return {page, source, fillIndex}
+}
+
+function imageFillLayerShape(node) {
+  return JSON.stringify([node.name, node.width, node.height, node.x, node.y, node.rotation, node.opacity,
+    node.relativeTransform, node.type === 'TEXT' ? node.characters : null])
+}
+
+async function replaceImageFill(command) {
+  const {page, source, fillIndex} = imageFillSelection(command)
+  const originalShape = imageFillLayerShape(source)
+  const before = source.fills
+  const originalPaints = paintStackIdentity(before)
+  const original = before[fillIndex]
+  const asset = command.imageAsset
+  const bytes = decodeReplacementImage(asset)
+  let image
+  try { image = figma.createImage(bytes) }
+  catch { throw new Error('Figma 无法读取这份图片填充素材') }
+  const imageHash = image?.hash
+  if (typeof imageHash !== 'string' || !imageHash.trim() || imageHash.length > 256)
+    throw new Error('Figma 未返回有效的图片资源')
+  imageFillSelection(command)
+  if (imageFillLayerShape(source) !== originalShape || paintStackIdentity(source.fills) !== originalPaints)
+    throw new Error('图片填充或图层属性已变化，请重新选择')
+  const changed = original.imageHash !== imageHash
+  const expected = before.map((paint, index) => index === fillIndex ? {...paint, imageHash} : paint)
+  const expectedPaints = paintStackIdentity(expected)
+  const readback = () => !source.removed && containingPage(source) === page &&
+    imageFillLayerShape(source) === originalShape && paintStackIdentity(source.fills) === expectedPaints
+  if (changed) {
+    recordBridgeActivity(source, {properties: ['fills']})
+    source.fills = expected
+    try { if (typeof figma.commitUndo === 'function') figma.commitUndo() }
+    catch { /* Verify the actual image even if Figma cannot mark the undo checkpoint. */ }
+  }
+  const unconfirmed = () => new Error('未能核对图片填充或图层属性，请先检查原稿')
+  if (!readback()) throw unconfirmed()
+  const actualImage = figma.getImageByHash(source.fills[fillIndex].imageHash)
+  if (actualImage?.hash !== imageHash) throw unconfirmed()
+  let writtenBytes
+  try { writtenBytes = await actualImage.getBytesAsync() }
+  catch { throw unconfirmed() }
+  if (!writtenBytes || writtenBytes.length !== bytes.length || !bytes.every((byte, index) => byte === writtenBytes[index]) ||
+    !readback()) throw unconfirmed()
+
+  let selectionRevisionAfter
+  if (changed && figma.currentPage === page && page.selection.length === 1 && page.selection[0] === source) {
+    try {
+      const snapshot = selectionSnapshot()
+      if (snapshot.revision === command.selectionRevision + 1) selectionRevisionAfter = snapshot.revision
+      figma.ui.postMessage({type: 'selection-snapshot', snapshot})
+    } catch { /* The verified receipt still describes the original written layer. */ }
+  }
+  return resultFor(command, {
+    ok: true, nodeId: source.id, pageId: page.id, selectionRevision: command.selectionRevision,
+    ...(selectionRevisionAfter !== undefined && {selectionRevisionAfter}),
+    changedNodeIds: changed ? [source.id] : [],
+    data: {
+      format: 'IMAGE_FILL', encoding: 'json', mimeType: 'application/json', nodeId: source.id,
+      content: {...prototypeNode(source), fillIndex, imageHash, scaleMode: original.scaleMode, changed, assetId: asset.id, bytesVerified: true},
+    },
+  })
+}
+
 function validateLayoutImages(nodes, assets = []) {
   const required = new Set(nodes.filter(node => node.imageId).map(node => node.imageId))
   if (!Array.isArray(assets) || assets.length > LAYOUT_IMAGE_COUNT || assets.length !== required.size) {
@@ -2204,6 +2344,7 @@ async function applyCommand(command) {
     return resultFor(command,{ok:true,nodeId:node.id,data})
   }
   if(command.type==='patch-nodes')return applyPatchCommand(command)
+  if(command.type==='replace-image-fill')return replaceImageFill(command)
   if(command.type==='create-layout')return applyCreateLayout(command)
   if(command.type==='get-prototype-links')return readPrototypeLinks(command)
   if(command.type==='set-prototype-link')return writePrototypeLink(command)

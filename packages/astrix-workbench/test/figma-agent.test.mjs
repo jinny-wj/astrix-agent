@@ -17,7 +17,7 @@ import {createHash} from 'node:crypto';
 
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn){for(let i=0;i<150;i++){const v=await fn();if(v)return v;await pause(5);}throw Error('Figma fixture timed out');}
-async function fixture(t,{initialSelection,prototype=false,images=false,...options}={}){
+async function fixture(t,{initialSelection,prototype=false,images=false,imageFills,...options}={}){
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'m0-figma-agent-')),project={id:1,projectPath:directory};
   const bridge=createFigmaBridge({dataDir:path.join(directory,'data'),port:4317,resolveProject:id=>String(id)==='1'?project:null,commandTimeoutMs:3000,...options});
   const server=http.createServer(async(req,res)=>{try{if(!await bridge.handle(req,res,new URL(req.url,'http://127.0.0.1'))){res.statusCode=404;res.end();}}catch(e){res.statusCode=e.status||500;res.end(JSON.stringify({error:e.message}));}});
@@ -32,6 +32,7 @@ async function fixture(t,{initialSelection,prototype=false,images=false,...optio
     plugin.frame.type='INSTANCE';
     plugin.frame.appendChild(plugin.text);
   }
+  if(imageFills)plugin.page.selection[0].fills=structuredClone(imageFills);
   const ui=await createPluginUiHarness({plugin,baseUrl:origin});
   const code=await(await fetch(origin+'/__local/figma/bridge/pair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'create',projectId:1})})).json();await ui.pair(code.code);
   const live=await until(async()=>{try{return await bridge.getContext({projectId:1,fileKey:plugin.figma.fileKey,sessionId:plugin.id})}catch{}});
@@ -44,6 +45,71 @@ async function fixture(t,{initialSelection,prototype=false,images=false,...optio
 }
 async function model(t,handler){const requests=[],server=http.createServer(async(req,res)=>{const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks));requests.push(body);let message;try{message=await handler(body)}catch(error){message={role:'assistant',content:'test error: '+error.message};}res.writeHead(200,{'content-type':body.stream?'text/event-stream':'application/json'});const base={id:'figma-test',object:'chat.completion',created:1,model:body.model,usage:{prompt_tokens:10,completion_tokens:10,total_tokens:20}};if(body.stream){res.end('data: '+JSON.stringify({...base,choices:[{index:0,delta:message,finish_reason:null}]})+'\n\ndata: '+JSON.stringify({...base,choices:[{index:0,delta:{},finish_reason:message.tool_calls?'tool_calls':'stop'}]})+'\n\ndata: [DONE]\n\n');}else res.end(JSON.stringify({...base,choices:[{index:0,message,finish_reason:message.tool_calls?'tool_calls':'stop'}]}));});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});return {requests,baseUrl:'http://127.0.0.1:'+server.address().port+'/v1',mode:'compatible',model:'figma-test',allowWriteTools:false,allowFigmaWriteTools:true};}
 const tool=(name,args)=>({role:'assistant',content:null,tool_calls:[{id:'call-'+Math.random(),type:'function',function:{name,arguments:JSON.stringify(args)}}]});
+
+const replaceImageTool='figma_replace_image_fill';
+const chatRaster={
+  id:'11111111-1111-4111-8111-111111111111',name:'封面.png',contentType:'image/png',
+  bytes:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC','base64'),
+};
+const croppedImagePaint={type:'IMAGE',imageHash:'a'.repeat(40),scaleMode:'CROP',opacity:.45,
+  imageTransform:[[.9,0,.1],[0,.8,.2]],filters:{contrast:.2}};
+
+test('Bridge Agent replaces one explicit image fill from the scoped attachment and links the same layer',async t=>{
+  const imageFills=[{type:'SOLID',color:{r:1,g:0,b:0}},croppedImagePaint,
+    {...croppedImagePaint,imageHash:'b'.repeat(40),scaleMode:'FIT'}];
+  const f=await fixture(t,{initialSelection:'frame',images:true,imageFills}),approvals=[],writes=[];
+  const scope=await createFigmaAgentScope({
+    bridge:f.bridge,workspaceService:f.workspaceService,projectId:1,context:f.context,allowWrite:true,
+    images:[chatRaster],confirmWrite:async summary=>approvals.push(summary),
+    onWrite:(receipt,authorship)=>writes.push({receipt,authorship}),
+  });
+  const node=f.plugin.frame,id=node.id;
+  assert.deepEqual(scope.context.nodes[0].imageFillIndices,[1,2]);
+  assert.deepEqual((await scope.call('figma_get_context')).images,[
+    {id:chatRaster.id,name:chatRaster.name,contentType:'image/png',size:chatRaster.bytes.length},
+  ]);
+  await assert.rejects(scope.call(replaceImageTool,{imageId:chatRaster.id}),/多个图片填充/);
+  await assert.rejects(scope.call(replaceImageTool,{imageId:'22222222-2222-4222-8222-222222222222',fillIndex:1}),/当前任务/);
+  await assert.rejects(scope.call(replaceImageTool,{imageId:chatRaster.id,fillIndex:1,nodeId:'not-the-selected-layer'}),/当前选区/);
+  await assert.rejects(scope.forRole(true).call(replaceImageTool,{imageId:chatRaster.id,fillIndex:1}),/只允许/);
+  assert.equal(f.plugin.undos,0);
+  assert.equal(approvals.length,0);
+
+  const result=await scope.call(replaceImageTool,{imageId:chatRaster.id,fillIndex:1});
+  assert.equal(result.acknowledged,true);
+  assert.equal(result.data.content.id,id);
+  assert.equal(result.data.content.bytesVerified,true);
+  const imageHash=createHash('sha1').update(chatRaster.bytes).digest('hex');
+  assert.deepEqual(JSON.parse(JSON.stringify(node.fills)),[
+    imageFills[0],{...croppedImagePaint,imageHash},imageFills[2],
+  ]);
+  assert.deepEqual(f.plugin.imageCreations[0].bytes,chatRaster.bytes);
+  assert.deepEqual(approvals[0].targets,[{name:node.name,changes:['将第 2 个填充中的图片替换为「封面.png」']}]);
+  assert.deepEqual(writes,[{receipt:{projectId:1,fileKey:f.context.fileKey,nodes:[{id,name:node.name}]},
+    authorship:{operation:'edit',nodeIds:[id]}}]);
+  assert.deepEqual(await scope.call(replaceImageTool,{imageId:chatRaster.id,fillIndex:1}),result);
+  assert.equal(f.plugin.undos,1);
+  assert.equal(approvals.length,1);
+});
+
+test('Bridge Agent keeps image tools scoped and refuses to replay a possibly executed replacement',async t=>{
+  const f=await fixture(t,{initialSelection:'frame',images:true,imageFills:[croppedImagePaint]});
+  const options={bridge:f.bridge,workspaceService:f.workspaceService,projectId:1,context:f.context,images:[chatRaster]};
+  const readOnly=await createFigmaAgentScope(options);
+  assert.equal(readOnly.tools.some(entry=>entry.function.name===replaceImageTool),false);
+  const noRaster=await createFigmaAgentScope({...options,images:[{...chatRaster,contentType:'image/svg+xml'}],allowWrite:true});
+  assert.equal(noRaster.tools.some(entry=>entry.function.name===replaceImageTool),false);
+
+  let reported=0;
+  const scope=await createFigmaAgentScope({...options,allowWrite:true,onWrite:()=>reported++});
+  const getImage=f.plugin.figma.getImageByHash;
+  f.plugin.figma.getImageByHash=hash=>({...getImage(hash),async getBytesAsync(){throw Error('readback lost');}});
+  await assert.rejects(scope.call(replaceImageTool,{imageId:chatRaster.id}),/核对.*原稿/);
+  assert.notEqual(f.plugin.frame.fills[0].imageHash,croppedImagePaint.imageHash);
+  await assert.rejects(scope.call(replaceImageTool,{imageId:chatRaster.id}),/已尝试写入/);
+  assert.equal(f.plugin.undos,1);
+  assert.equal(reported,0);
+});
 
 test('Agent writes use native receipts, continue after their own revision and reject changed user selection',async t=>{
   const f=await fixture(t),scope=await f.scope(true);

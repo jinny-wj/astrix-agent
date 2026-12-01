@@ -69,11 +69,15 @@ function jpegDimensions(bytes) {
   return null;
 }
 
+export function figmaRasterDimensions(bytes,contentType) {
+  return contentType==='image/png'?staticPngDimensions(bytes):contentType==='image/jpeg'?jpegDimensions(bytes):
+    contentType==='image/gif'?gifSize(bytes):null;
+}
+
 export function captureImageAssetFromBytes(bytes,contentType) {
   if(!Buffer.isBuffer(bytes))throw fail('网页图片缺少有效字节。');
   if(bytes.length>maxCaptureImageBytes)throw fail('单张网页图片超过 512 KiB。',413);
-  const dimensions=contentType==='image/png'?staticPngDimensions(bytes):contentType==='image/jpeg'?jpegDimensions(bytes):
-    contentType==='image/gif'?gifSize(bytes):null;
+  const dimensions=figmaRasterDimensions(bytes,contentType);
   if(!dimensions)throw fail('网页图片需要有效的 PNG、JPEG 或 GIF。',415);
   const {width,height}=dimensions;
   if(width>maxEdge||height>maxEdge||width*height>maxCaptureImagePixels)throw fail('网页图片尺寸超过 4096 像素或像素预算。',413);

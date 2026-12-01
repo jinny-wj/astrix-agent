@@ -105,19 +105,18 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
       if(!integration)throw new Error('真实 Figma 桥接服务尚未初始化');
       const mode=options.figmaContext.writeMode,confirm=mode==='ask_each_time'?options.confirmFigmaWrite:undefined;
       const allowWrite=Boolean(config.allowFigmaWriteTools)&&(mode===undefined||mode==='allow_all'||Boolean(confirm));
+      const images=[];
+      for(const imageId of options.figmaImageIds||[]){
+        signal?.throwIfAborted();
+        const image=await readChatImage?.(options.projectId,imageId);
+        if(!image)throw conversationError('当前项目中的聊天图片已不可用，请重新上传',409);
+        images.push(image);
+      }
       const scopeOptions={projectId:options.projectId,context:options.figmaContext,readPreview:options.figmaReadPreview,
-        allowWrite,confirmWrite:confirm,canWrite:()=>getModelConfig().allowFigmaWriteTools===true,onWrite:options.onFigmaWrite,signal};
+        images,allowWrite,confirmWrite:confirm,canWrite:()=>getModelConfig().allowFigmaWriteTools===true,onWrite:options.onFigmaWrite,signal};
       if(options.figmaContext.source==='native-link'){
         if(!integration.nativeAgent)throw new Error('当前工作区无法使用 Figma 图层链接写入');
-        const imageIds=options.figmaImageIds||[];
-        const images=[];
-        for(const imageId of imageIds){
-          signal?.throwIfAborted();
-          const image=await readChatImage?.(options.projectId,imageId);
-          if(!image)throw conversationError('当前项目中的聊天图片已不可用，请重新上传',409);
-          images.push(image);
-        }
-        figmaScope=await integration.nativeAgent.createScope({...scopeOptions,images});
+        figmaScope=await integration.nativeAgent.createScope(scopeOptions);
       }else figmaScope=await createFigmaAgentScope({...integration,...scopeOptions});
     }
     if(options.workflow==='multi'||config.workflow==='multi')return (await getWorkflow()).respond({prompt,history,onTool,signal,...options,figmaScope});

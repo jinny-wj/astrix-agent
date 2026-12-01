@@ -63,15 +63,19 @@ async function refreshBridgeSnapshot(f,p,pair){
   return state;
 }
 
-function pngAsset({pad=0,suffix=0}={}){
+function pngBytes({pad=0,suffix=0}={}){
   const base=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC','base64');
-  if(!pad)return captureImageAssetFromBytes(base,'image/png');
+  if(!pad)return base;
   const text=Buffer.concat([Buffer.from(`Fixture ${suffix}\0`),Buffer.alloc(pad,65)]);
   const typeAndData=Buffer.concat([Buffer.from('tEXt'),text]);
   const size=Buffer.alloc(4),crc=Buffer.alloc(4);
   size.writeUInt32BE(text.length);
   crc.writeUInt32BE(zlib.crc32?.(typeAndData)??0);
-  return captureImageAssetFromBytes(Buffer.concat([base.subarray(0,-12),size,typeAndData,crc,base.subarray(-12)]),'image/png');
+  return Buffer.concat([base.subarray(0,-12),size,typeAndData,crc,base.subarray(-12)]);
+}
+
+function pngAsset(options){
+  return captureImageAssetFromBytes(pngBytes(options),'image/png');
 }
 
 function imageLayout(assets,rectangles=assets.map(asset=>asset.id)){
@@ -1217,6 +1221,96 @@ test('a motion write rechecks the latest paired selection after an asynchronous 
   for(let attempt=0;attempt<30&&!calls;attempt++){
     assert.deepEqual((await f.pull(pair)).data.commands,[]);
   }
+  await rejected;
+  assert.equal(calls,1);
+});
+
+function imageFillSelection(indices=[2]){
+  return {...snapshot(),nodes:[{id:'1:2',type:'RECTANGLE',name:'原图层',supports:{imageFill:true},imageFillIndices:indices}]};
+}
+
+function imageFillInput(state,overrides={}){
+  return motionInput(state,'replace-image-fill',{imageAsset:{contentType:'image/png',base64:pngBytes().toString('base64')},...overrides});
+}
+
+function imageFillResult(command,contentOverrides={},overrides={}){
+  const {nodeId,pageId,selectionRevision,expectedType,fillIndex,imageAsset}=command;
+  return receipt(command,{nodeId,pageId,selectionRevision,changedNodeIds:[nodeId],data:{
+    nodeId,format:'IMAGE_FILL',encoding:'json',mimeType:'application/json',
+    content:{id:nodeId,type:expectedType,name:'原图层',fillIndex,scaleMode:'CROP',changed:true,
+      imageHash:'native-image',assetId:imageAsset.id,bytesVerified:true,...contentOverrides},
+  },...overrides});
+}
+
+test('image fill replacement is limited to the internal entry, explicit matching paints and valid local raster bytes',async t=>{
+  const f=await fixture(t),selection=imageFillSelection([0,2]),pair=await f.pair({selection});
+  const route=imageFillInput(selection,{fillIndex:2});
+  assert.equal((await f.request('commands',route)).status,403);
+  assert.equal((await f.request('manual-commands',route)).status,403);
+  await assert.rejects(f.service.execute(imageFillInput(selection)),/多个图片填充/);
+  await assert.rejects(f.service.execute({...route,fillIndex:1}),/序号无效/);
+  await assert.rejects(f.service.execute({...route,fillIndex:null}),/序号无效/);
+  await assert.rejects(f.service.execute({...route,selectionRevision:selection.revision+1}),/选区版本已改变/);
+  await assert.rejects(f.service.execute({...route,targetNodeIds:[route.nodeId,'1:3']}),/唯一选区/);
+  await assert.rejects(f.service.execute({...route,imageAsset:{...route.imageAsset,contentType:'image/jpeg'}}),error=>error.status===415);
+  await assert.rejects(f.service.execute({...route,imageAsset:{contentType:'image/png',url:'https://outside.invalid/image.png'}}),
+    /来自本地附件/);
+  const malformed={...selection,revision:selection.revision+1,nodes:[{...selection.nodes[0],imageFillIndices:[2,2]}]};
+  const send=state=>f.request('selection',{fileKey:FILE,sessionId:SESSION,snapshot:state},{plugin:true,token:pair.token});
+  assert.equal((await send(malformed)).status,200);
+  const context=await f.service.getContext({projectId:1,fileKey:FILE,sessionId:SESSION});
+  assert.equal(context.nodes[0].supports.imageFill,undefined);
+  assert.equal(context.nodes[0].imageFillIndices,undefined);
+  await assert.rejects(f.service.execute(imageFillInput(malformed,{fillIndex:2})),/没有可替换/);
+  assert.deepEqual((await f.pull(pair)).data.commands,[]);
+});
+
+test('a full-size attachment gets one lease and only a receipt proving the expected bytes and target confirms it',async t=>{
+  const f=await fixture(t,{leaseMs:5,commandTimeoutMs:3000});
+  const selection=imageFillSelection(),pair=await f.pair({selection});
+  const bytes=pngBytes({pad:3*1024*1024-pngBytes().length-22});
+  assert.equal(bytes.length,3*1024*1024);
+  const imageAsset={contentType:'image/png',base64:bytes.toString('base64')};
+  await assert.rejects(f.service.execute(imageFillInput(selection,{imageAsset:{...imageAsset,base64:imageAsset.base64+'AAAA'}})),
+    error=>error.status===413);
+  const applying=f.service.execute(imageFillInput(selection,{imageAsset}));
+  const command=await pullCommand(f,pair);
+  assert.equal(command.fillIndex,2);
+  assert.equal(command.imageAsset.width,1);
+  assert.equal(command.imageAsset.height,1);
+  assert.equal(command.imageAsset.id,createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(command.imageAsset.base64,imageAsset.base64);
+  await new Promise(resolve=>setTimeout(resolve,10));
+  assert.deepEqual((await f.pull(pair)).data.commands,[]);
+  for(const bad of [
+    imageFillResult(command,{bytesVerified:false}),
+    imageFillResult(command,{assetId:'wrong'}),
+    imageFillResult(command,{fillIndex:1}),
+    imageFillResult(command,{changed:false}),
+    imageFillResult(command,{}, {pageId:'0:9'}),
+    imageFillResult(command,{}, {selectionRevisionAfter:selection.revision+2}),
+  ])assert.equal((await submitAck(f,pair,bad)).status,409);
+  const matching=imageFillResult(command,{extraBase64:'omit'},{selectionRevisionAfter:selection.revision+1});
+  assert.equal((await submitAck(f,pair,matching)).status,200);
+  const verified=await applying;
+  assert.equal(verified.result.selectionRevisionAfter,selection.revision+1);
+  assert.equal(verified.result.data.content.assetId,command.imageAsset.id);
+  assert.equal(verified.result.data.content.extraBase64,undefined);
+  assert.equal((await submitAck(f,pair,matching)).status,200,'A retried receipt does not need retained image bytes');
+});
+
+test('image fill writes revalidate the exact selection after an asynchronous dispatch guard',async t=>{
+  const f=await fixture(t),selection=imageFillSelection(),pair=await f.pair({selection});
+  let calls=0;
+  const applying=f.service.execute(imageFillInput(selection),{
+    async beforeDispatch(){
+      calls++;
+      const moved={...selection,revision:selection.revision+1,pageId:'0:9'};
+      assert.equal((await f.request('selection',{fileKey:FILE,sessionId:SESSION,snapshot:moved},{plugin:true,token:pair.token})).status,200);
+    },
+  });
+  const rejected=assert.rejects(applying,error=>error.status===409&&/图片填充选区已变化/.test(error.message));
+  for(let attempt=0;attempt<30&&!calls;attempt++)assert.deepEqual((await f.pull(pair)).data.commands,[]);
   await rejected;
   assert.equal(calls,1);
 });

@@ -3,9 +3,10 @@ import {constants} from 'node:fs';
 import path from 'node:path';
 import layoutConfig from '../../../packages/astrix-workbench/layout.cjs';
 import {createHash,randomBytes,randomUUID,timingSafeEqual} from 'node:crypto';
-import {maxCaptureImageCount,maxCaptureImageTotalBytes,maxCaptureImagePixels,normalizeCaptureImageAsset} from './web-capture-images.mjs';
+import {figmaRasterDimensions,maxCaptureImageCount,maxCaptureImageTotalBytes,maxCaptureImagePixels,normalizeCaptureImageAsset} from './web-capture-images.mjs';
 import {maxCaptureVectors,maxCaptureVectorBytes,maxCaptureVectorTotalBytes,serializeCaptureVector} from '../frontend-tools/web-capture-vector.mjs';
 import {createMotionRuntime} from '../figma-plugin-bridge/motion-runtime.mjs';
+import {maxChatImageBytes} from './chat-images.mjs';
 
 const fail=(message,status=400,extra={})=>Object.assign(new Error(message),{status,...extra});
 const PREFIX='/__local/figma/bridge/';
@@ -13,6 +14,8 @@ const sha=value=>createHash('sha256').update(value).digest('hex');
 const clone=value=>JSON.parse(JSON.stringify(value));
 const bytes=value=>Buffer.byteLength(JSON.stringify(value));
 const maxPullBytes=4*1024*1024;
+const maxImageFillEncodedBytes=4*Math.ceil(maxChatImageBytes/3);
+const maxImageFillPullBytes=maxImageFillEncodedBytes+64*1024;
 const maxQueuedImageBytes=8*1024*1024;
 const maxQueuedVectorBytes=4*maxCaptureVectorTotalBytes;
 const maxVectorEditableLeaves=512;
@@ -20,6 +23,7 @@ const authorshipGeometryType='get-authorship-geometry';
 const authorshipViewportType='get-authorship-viewport';
 const readMotionType='get-motion',applyMotionType='apply-motion';
 const motionTypes=new Set([readMotionType,applyMotionType]);
+const replaceImageFillType='replace-image-fill';
 const motionStatuses=new Set(['ready','invalid-target','unavailable','changed-scope','changed','incompatible']);
 const motionRuntime=createMotionRuntime();
 const maxMotionStateBytes=256*1024;
@@ -36,7 +40,7 @@ const string=(value,field,max=500)=>{if(typeof value!=='string'||!value.trim()||
 const number=(value,name,min,max)=>{if(typeof value!=='number'||!Number.isFinite(value)||value<min||value>max)throw fail(name+' 数值超出范围');return value;};
 const isObject=value=>value&&typeof value==='object'&&!Array.isArray(value);
 const sourceDir=path.join(layoutConfig.getLayout().webRoot,'figma-plugin-bridge');
-const writeTypes=new Set(['create-frame','create-text','create-layout','patch-nodes','set-prototype-link','append-annotation',applyMotionType]);
+const writeTypes=new Set(['create-frame','create-text','create-layout','patch-nodes','set-prototype-link','append-annotation',applyMotionType,replaceImageFillType]);
 const manualWriteTypes=new Set(['patch-nodes','set-prototype-link','append-annotation']);
 const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema','get-prototype-links','get-annotations',authorshipGeometryType,authorshipViewportType,readMotionType]);
 const safeEqual=(left,right)=>typeof left==='string'&&left.length===right.length&&timingSafeEqual(Buffer.from(left),Buffer.from(right));
@@ -51,11 +55,89 @@ function layerId(value,field){
   return value;
 }
 
-function motionContextMatches(command,selection){
+function scopedSingleNode(command,selection){
   if(!selection||selection.selectionTruncated||selection.nodes.length!==1||
-    selection.revision!==command.selectionRevision||selection.pageId!==command.pageId)return false;
+    selection.revision!==command.selectionRevision||selection.pageId!==command.pageId)return;
   const [node]=selection.nodes;
-  return node.id===command.nodeId&&node.type===command.expectedType&&node.supports?.motion===true;
+  if(node.id===command.nodeId&&node.type===command.expectedType)return node;
+}
+
+function motionContextMatches(command,selection){
+  return scopedSingleNode(command,selection)?.supports?.motion===true;
+}
+
+function validImageFillIndices(indices){
+  return Array.isArray(indices)&&indices.length>=1&&indices.length<=100&&indices.every((index,i)=>
+    Number.isSafeInteger(index)&&index>=0&&index<=1023&&(!i||index>indices[i-1]));
+}
+
+function normalizeReplaceImageAsset(value){
+  if(!isObject(value)||typeof value.base64!=='string'||!value.base64)
+    throw fail('需要来自本地附件的有效图片');
+  if(value.base64.length>maxImageFillEncodedBytes)throw fail('替换图片不能超过 3 MB',413);
+  const raw=Buffer.from(value.base64,'base64');
+  if(raw.length>maxChatImageBytes)throw fail('替换图片不能超过 3 MB',413);
+  if(!raw.length||raw.toString('base64')!==value.base64)throw fail('替换图片编码无效');
+  const dimensions=figmaRasterDimensions(raw,value.contentType);
+  if(!dimensions)throw fail('Figma Bridge 需要格式有效的 PNG、JPEG 或 GIF 图片',415);
+  if(dimensions.width>4096||dimensions.height>4096)throw fail('Figma 图片宽高不能超过 4096 像素',413);
+  return {asset:{id:sha(raw),contentType:value.contentType,...dimensions,base64:value.base64},imageBytes:raw.length};
+}
+
+function imageFillContextMatches(command,selection){
+  const node=scopedSingleNode(command,selection);
+  return node?.supports?.imageFill===true&&node.locked!==true&&
+    validImageFillIndices(node.imageFillIndices)&&node.imageFillIndices.includes(command.fillIndex);
+}
+
+function normalizeImageFillCommand(input,session,command){
+  const {selection}=session,[node]=selection.nodes;
+  if(input.sessionId!==session.sessionId||!Number.isSafeInteger(input.selectionRevision)||
+    !Array.isArray(input.targetNodeIds)||input.targetNodeIds.length!==1||input.targetNodeIds[0]!==input.nodeId)
+    throw fail('替换图片需要明确的 Figma 插件会话和唯一选区',409);
+  command.nodeId=layerId(input.nodeId,'图片图层');
+  command.pageId=binding(input.pageId,'页面');
+  command.selectionRevision=input.selectionRevision;
+  command.expectedType=node?.type;
+  const scoped=scopedSingleNode(command,selection);
+  if(scoped?.supports?.imageFill!==true||scoped.locked===true||!validImageFillIndices(scoped.imageFillIndices))
+    throw fail('当前选区已变化，或当前图层没有可替换的图片填充',409);
+  if(input.fillIndex===undefined&&scoped.imageFillIndices.length!==1)
+    throw fail('当前图层有多个图片填充，请指明要替换的填充序号',409);
+  command.fillIndex=input.fillIndex===undefined?scoped.imageFillIndices[0]:input.fillIndex;
+  if(!imageFillContextMatches(command,selection))throw fail('所选图片填充已变化或序号无效',409);
+  const {asset,imageBytes}=normalizeReplaceImageAsset(input.imageAsset);
+  command.imageAsset=asset;
+  return {id:asset.id,imageBytes};
+}
+
+function verifiedImageFillReceipt(record,result){
+  const {command,imageFillAsset}=record,{data,changedNodeIds,selectionRevisionAfter}=result,content=data?.content;
+  const invalid=()=>fail('Figma 图片替换回执无效或与原选区不符',409);
+  if(!record.leasedUntil)throw invalid();
+  const receipt={id:result.id,ok:result.ok,fileKey:command.fileKey,sessionId:command.sessionId,changedNodeIds:[],
+    ...(typeof result.message==='string'&&{message:result.message.slice(0,500)})};
+  if(!result.ok){
+    if(data!==undefined||changedNodeIds.length||selectionRevisionAfter!==undefined)throw invalid();
+    return receipt;
+  }
+  if(result.nodeId!==command.nodeId||result.pageId!==command.pageId||result.selectionRevision!==command.selectionRevision||
+    data?.nodeId!==command.nodeId||data.format!=='IMAGE_FILL'||data.encoding!=='json'||data.mimeType!=='application/json'||
+    !isObject(content)||content.id!==command.nodeId||content.type!==command.expectedType||typeof content.name!=='string'||
+    content.name.length>200||content.fillIndex!==command.fillIndex||content.assetId!==imageFillAsset.id||
+    content.bytesVerified!==true||typeof content.changed!=='boolean'||typeof content.imageHash!=='string'||
+    !content.imageHash.trim()||content.imageHash.length>256||!['FILL','FIT','CROP','TILE'].includes(content.scaleMode))
+    throw invalid();
+  if(content.changed
+    ? changedNodeIds.length!==1||changedNodeIds[0]!==command.nodeId||selectionRevisionAfter!==undefined&&
+      (!Number.isSafeInteger(selectionRevisionAfter)||selectionRevisionAfter<command.selectionRevision||
+        selectionRevisionAfter-command.selectionRevision>1)
+    : changedNodeIds.length||selectionRevisionAfter!==undefined)throw invalid();
+  const {id,type,name,fillIndex,imageHash,scaleMode,changed,assetId,bytesVerified}=content;
+  return {...receipt,nodeId:command.nodeId,pageId:command.pageId,selectionRevision:command.selectionRevision,changedNodeIds,
+    ...(selectionRevisionAfter!==undefined&&{selectionRevisionAfter}),
+    data:{nodeId:id,format:'IMAGE_FILL',encoding:'json',mimeType:'application/json',
+      content:{id,type,name,fillIndex,imageHash,scaleMode,changed,assetId,bytesVerified}}};
 }
 
 function normalizeMotionCommand(input,session,command){
@@ -647,6 +729,10 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(result&&record.status!=='completed')record.lateResult??=clone(result);
       return;
     }
+    if(record.imageFillAsset){
+      queuedImageBytes-=record.imageFillAsset.imageBytes;
+      delete record.command.imageAsset;
+    }
     if(record.layoutAssets){
       queuedImageBytes-=record.layoutAssets.imageBytes;
       queuedVectorBytes-=record.layoutAssets.vectorBytes;
@@ -699,6 +785,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(type==='get-prototype-links'||type==='set-prototype-link')normalizePrototypeCommand(input,session.selection,command);
     if(type==='get-annotations'||type==='append-annotation')normalizeAnnotationCommand(input,session.selection,command);
     if(motionTypes.has(type))normalizeMotionCommand(input,session,command);
+    const imageFillAsset=type===replaceImageFillType?normalizeImageFillCommand(input,session,command):undefined;
     if(type===authorshipGeometryType)normalizeAuthorshipGeometry(input,session,command);
     if(type===authorshipViewportType)normalizeAuthorshipViewport(input,session,command);
     if(type==='patch-nodes'){
@@ -743,18 +830,18 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       else {if(typeof input.characters!=='string'||input.characters.length>20000)throw fail('文字无效或过长');command.characters=input.characters;command.fontSize=input.fontSize===undefined?16:number(input.fontSize,'fontSize',1,1000);}
     }
     if([...commands.values()].filter(value=>value.status==='pending'&&value.projectKey===project.projectKey).length>=100)throw fail('Figma 待执行队列已满',429);
-    if(layoutAssets&&queuedImageBytes+layoutAssets.imageBytes>maxQueuedImageBytes)throw fail('待写入网页图片过多，请等待当前导入完成',429);
+    const imageBytes=layoutAssets?.imageBytes||imageFillAsset?.imageBytes||0;
+    if(imageBytes&&queuedImageBytes+imageBytes>maxQueuedImageBytes)throw fail('待写入的 Figma 图片过多，请等待当前操作完成',429);
     if(layoutAssets&&queuedVectorBytes+layoutAssets.vectorBytes>maxQueuedVectorBytes)throw fail('待写入网页 SVG 过多，请等待当前导入完成',429);
     const commandBytes=bytes(command);
-    if(commandBytes+bytes({commands:[]})>maxPullBytes)throw fail('Figma 命令超过桥接传输限制',413);
+    if(commandBytes+bytes({commands:[]})>(imageFillAsset?maxImageFillPullBytes:maxPullBytes))throw fail('Figma 命令超过桥接传输限制',413);
     if(closed)throw fail('Figma 桥接已关闭',503);if(input.signal?.aborted)throw fail('Figma 任务已取消',499);
     const createdAt=Date.now();
-    const record={id:command.id,projectId:project.projectId,projectKey:project.projectKey,pairingId:session.pairingId,command,commandBytes,layoutAssets,manual,status:'pending',createdAt,leasedUntil:0};
+    const record={id:command.id,projectId:project.projectId,projectKey:project.projectKey,pairingId:session.pairingId,
+      command,commandBytes,layoutAssets,imageFillAsset,manual,status:'pending',createdAt,leasedUntil:0};
     if((writeTypes.has(type)||type===readMotionType)&&typeof beforeDispatch==='function')record.beforeDispatch=beforeDispatch;
-    if(layoutAssets){
-      queuedImageBytes+=layoutAssets.imageBytes;
-      queuedVectorBytes+=layoutAssets.vectorBytes;
-    }
+    queuedImageBytes+=imageBytes;
+    if(layoutAssets)queuedVectorBytes+=layoutAssets.vectorBytes;
     const timeout=type===authorshipViewportType?Math.min(commandTimeoutMs,viewportCommandTimeoutMs):commandTimeoutMs;
     record.timer=setTimeout(()=>complete(record,'timeout'),timeout);record.timer.unref();commands.set(record.id,record);
     if(type===authorshipViewportType){
@@ -810,9 +897,14 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(selection.supportsAuthorshipGeometry!==true)delete selection.supportsAuthorshipGeometry;
     if(selection.supportsAuthorshipActivity!==true)delete selection.supportsAuthorshipActivity;
     if(selection.supportsAuthorshipViewport!==true)delete selection.supportsAuthorshipViewport;
-    for(const {supports} of selection.nodes){
+    for(const node of selection.nodes){
+      const {supports}=node;
       if(isObject(supports)&&(supports.prototype!==true||supports.prototypeActions!==true))delete supports.prototypeActions;
       if(isObject(supports)&&supports.motion!==true)delete supports.motion;
+      if(supports?.imageFill!==true||!validImageFillIndices(node.imageFillIndices)){
+        if(isObject(supports))delete supports.imageFill;
+        delete node.imageFillIndices;
+      }
     }
     const viewportTracking=selection.supportsAuthorshipViewport&&previous?.selection.pageId===selection.pageId?previous?.viewportTracking:undefined;
     sessions.set(key,{pairingId:pairing.id,projectId:pairing.projectId,projectKey:pairing.projectKey,fileKey:pairing.fileKey,sessionId:pairing.sessionId,selection,seen:Date.now(),viewportTracking});return {ok:true};
@@ -824,14 +916,16 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     session.seen=now;
     let size=bytes({commands:[]});
     for(const value of commands.values()){
-      const priorLease=value.leasedUntil,motion=motionTypes.has(value.command.type);
+      const priorLease=value.leasedUntil,type=value.command.type;
+      const motion=motionTypes.has(type),imageFill=type===replaceImageFillType;
+      const oneShot=type===applyMotionType||imageFill;
       if(value.status!=='pending'||value.pairingId!==pairing.id||value.command.fileKey!==body.fileKey||
         value.command.sessionId!==body.sessionId||priorLease>Date.now()||
-        value.command.type===applyMotionType&&priorLease>0)continue;
+        oneShot&&priorLease>0)continue;
       const encoded=value.commandBytes+Number(batch.length>0);
-      if(batch.length>=10||size+encoded>maxPullBytes)break;
+      if(batch.length>=10||size+encoded>(imageFill?maxImageFillPullBytes:maxPullBytes))break;
       const guard=value.beforeDispatch;
-      if(guard||motion){
+      if(guard||motion||imageFill){
         // Send this write as soon as its asynchronous validation completes.
         // Another pending write must not extend the post-validation window.
         if(batch.length)break;
@@ -839,12 +933,13 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
         let dispatchError;
         try{
           if(guard)await guard({redelivery});
-          if(motion){
+          if(motion||imageFill){
             const current=sessions.get(sessionKey(pairing.fileKey,pairing.sessionId));
-            if(current?.pairingId!==pairing.id||Date.now()-current.seen>=selectionTTL||
-              !motionContextMatches(value.command,current.selection)||
-              value.command.type===applyMotionType&&current.selection.nodes[0].locked===true)
-              throw fail('Figma 动效选区已变化，请重新读取轨道',409);
+            if(current?.pairingId!==pairing.id||Date.now()-current.seen>=selectionTTL)throw fail('Figma 插件会话已变化',409);
+            const matches=imageFill?imageFillContextMatches(value.command,current.selection):
+              motionContextMatches(value.command,current.selection)&&
+                (type!==applyMotionType||current.selection.nodes[0].locked!==true);
+            if(!matches)throw fail(imageFill?'Figma 图片填充选区已变化，请重新确认':'Figma 动效选区已变化，请重新读取轨道',409);
           }
         }
         catch(error){dispatchError=error?.message||'无法重新校验 Figma 写入目标';}
@@ -858,12 +953,13 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       size+=encoded;
       value.leasedUntil=Date.now()+leaseMs;
       batch.push(clone(value.command));
-      if(guard||motion)break;
+      if(guard||motion||imageFill)break;
     }
     return {commands:batch,...(session.viewportTracking?.until>now&&{pollAfterMs:viewportPollAfterMs})};
   }
   async function ack(body,token){
     const pairing=await authenticate(body,token);if(!Array.isArray(body.results)||body.results.length>10||bytes(body)>4.5*1024*1024)throw fail('执行回执无效或过大');const accepted=[];
+    const imageFillReceipts=new Map();
     // Validate the complete batch before completing any waiters.
     for(const result of body.results){const record=commands.get(result?.id);if(!record||record.pairingId!==pairing.id||record.command.fileKey!==body.fileKey||record.command.sessionId!==body.sessionId)throw fail('回执不属于该配对/文件/会话',403);if(result.fileKey!==body.fileKey||result.sessionId!==body.sessionId||typeof result.ok!=='boolean')throw fail('回执文件/会话不匹配',403);if(!Array.isArray(result.changedNodeIds)||result.changedNodeIds.length>100)throw fail('回执变更列表无效');}
     for(const result of body.results){
@@ -878,6 +974,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(result.ok&&['get-annotations','append-annotation'].includes(record.command.type))
         assertAnnotationReceipt(record.command,result);
       if(motionTypes.has(record.command.type))assertMotionReceipt(record,result);
+      if(record.command.type===replaceImageFillType)imageFillReceipts.set(result,verifiedImageFillReceipt(record,result));
       if(record.command.type===authorshipGeometryType)assertAuthorshipGeometryReceipt(record.command,result);
       if(record.command.type===authorshipViewportType)assertAuthorshipViewportReceipt(record,result);
       if(record.command.type==='create-layout'&&result.ok)assertLayoutReceipt(record,result);
@@ -885,7 +982,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     for(const result of body.results){
       const record=commands.get(result.id);
       const {command}=record;
-      let receipt=record.layoutAssets?assetLayoutReceipt(result,command):result;
+      let receipt=imageFillReceipts.get(result)||(record.layoutAssets?assetLayoutReceipt(result,command):result);
       if((command.type===authorshipGeometryType||command.type===authorshipViewportType)&&result.ok){
         const current=sessions.get(sessionKey(command.fileKey,command.sessionId));
         const viewport=command.type===authorshipViewportType;
@@ -943,11 +1040,13 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(route==='selection'&&req.method==='GET'&&owner){const context=await getContext(input);return send({...context,selection:context.selection});}
       if(route==='manual-commands'&&req.method==='POST'&&owner){
         if(req.headers['sec-fetch-site']==='cross-site')throw fail('仅可在本机工作区执行手动操作',403);
+        if(input.type===replaceImageFillType)throw fail('替换图片填充仅可通过 Agent 素材操作启动',403);
         if(motionTypes.has(input.type))throw fail('Figma 动效操作仅可通过动效工作区启动',403);
         const record=await enqueue(input,{manual:true});
         return send({id:record.id,commandId:record.id,status:'pending',pending:true},202);
       }
       if(route==='commands'&&req.method==='POST'&&owner){
+        if(input.type===replaceImageFillType)throw fail('替换图片填充仅可通过 Agent 素材操作启动',403);
         if(motionTypes.has(input.type))throw fail('Figma 动效操作仅可通过动效工作区启动',403);
         if(input.type===authorshipGeometryType)throw fail('AI 热区只读取本机服务已确认的图层记录',403);
         if(input.type===authorshipViewportType)throw fail('Figma 视口定位仅可通过本机工作区启动',403);
