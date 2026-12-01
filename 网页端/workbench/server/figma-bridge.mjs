@@ -3,12 +3,15 @@ import {constants} from 'node:fs';
 import path from 'node:path';
 import layoutConfig from '../../../packages/astrix-workbench/layout.cjs';
 import {createHash,randomBytes,randomUUID,timingSafeEqual} from 'node:crypto';
+import {maxCaptureImageCount,maxCaptureImageTotalBytes,maxCaptureImagePixels,normalizeCaptureImageAsset} from './web-capture-images.mjs';
 
 const fail=(message,status=400,extra={})=>Object.assign(new Error(message),{status,...extra});
 const PREFIX='/__local/figma/bridge/';
 const sha=value=>createHash('sha256').update(value).digest('hex');
 const clone=value=>JSON.parse(JSON.stringify(value));
 const bytes=value=>Buffer.byteLength(JSON.stringify(value));
+const maxPullBytes=4*1024*1024;
+const maxQueuedImageBytes=8*1024*1024;
 const binding=(value,field)=>{if(typeof value!=='string'||!/^[-A-Za-z0-9_:]{1,256}$/.test(value))throw fail(field+' 无效');return value;};
 const string=(value,field,max=500)=>{if(typeof value!=='string'||!value.trim()||value.length>max||value.includes('\0'))throw fail(field+' 无效');return value;};
 const number=(value,name,min,max)=>{if(typeof value!=='number'||!Number.isFinite(value)||value<min||value>max)throw fail(name+' 数值超出范围');return value;};
@@ -231,6 +234,12 @@ export function normalizeLayoutNodes(values){
       node.height=number(value.height,'高度',0.01,100000);
     }
     if(value.fill!==undefined)node.fill=color(value.fill);
+    if(value.imageId!==undefined||value.imageScaleMode!==undefined){
+      if(type!=='RECTANGLE'||value.fill!==undefined||typeof value.imageId!=='string'||!/^[a-f0-9]{64}$/.test(value.imageId)||
+        !['FIT','FILL'].includes(value.imageScaleMode))throw fail('网页图片必须是具有有效图片填充的矩形');
+      node.imageId=value.imageId;
+      node.imageScaleMode=value.imageScaleMode;
+    }
     if(value.cornerRadius!==undefined){
       if(type==='TEXT')throw fail('文字图层无法设置圆角');
       node.cornerRadius=number(value.cornerRadius,'圆角',0,10000);
@@ -258,6 +267,70 @@ export function normalizeLayoutNodes(values){
   });
 }
 
+function normalizeLayoutImages(values,nodes){
+  const referenced=new Set(nodes.flatMap(node=>node.imageId?[node.imageId]:[]));
+  if(values===undefined&&!referenced.size)return {assets:[],imageBytes:0};
+  if(!Array.isArray(values)||values.length>maxCaptureImageCount||values.length!==referenced.size)
+    throw fail('布局图片必须与画布使用的资产一一对应，最多 4 张');
+  const assets=[],seen=new Set();
+  let imageBytes=0,pixels=0;
+  for(const value of values){
+    const asset=normalizeCaptureImageAsset(value);
+    if(!referenced.has(asset.id)||seen.has(asset.id))throw fail('布局图片资产重复或未被引用');
+    seen.add(asset.id);
+    imageBytes+=Buffer.byteLength(asset.base64,'base64');
+    pixels+=asset.width*asset.height;
+    if(imageBytes>maxCaptureImageTotalBytes||pixels>maxCaptureImagePixels)throw fail('布局图片超过总大小限制',413);
+    assets.push(asset);
+  }
+  return {assets,imageBytes};
+}
+
+function assertLayoutReceipt(record,result){
+  const {command,layoutImages}=record;
+  const nodes=result.data?.content?.nodes;
+  if(!Array.isArray(nodes)||nodes.length!==command.nodes.length||result.changedNodeIds.length!==nodes.length||
+    result.nodeId!==nodes[0]?.id||new Set(result.changedNodeIds).size!==nodes.length)throw fail('布局回执缺少已创建的真实图层',409);
+  const imageHashes=new Map();
+  for(const [index,node] of nodes.entries()){
+    const expected=command.nodes[index];
+    if(!node||!isFigmaLayerId(node.id)||node.id!==result.changedNodeIds[index]||node.type!==expected.type||
+      (expected.clipsContent!==undefined&&node.clipsContent!==expected.clipsContent)||
+      (expected.clipsContent===true&&!['width','height'].every(field=>Number.isFinite(node[field])&&Math.abs(node[field]-expected[field])<=0.02)))
+      throw fail('布局回执缺少已创建的真实图层',409);
+    if(!layoutImages)continue;
+    const parentId=index===0?(command.parentId||command.pageId):nodes[expected.parentIndex].id;
+    if(node.name!==expected.name||node.parentId!==parentId||node.id===command.pageId||node.id===command.parentId||layoutImages.previousIds.has(node.id))
+      throw fail('网页图片布局回执中的图层或父级不匹配',409);
+    if(!expected.imageId){
+      if(node.imageId!==undefined||node.imageHash!==undefined||node.imageScaleMode!==undefined)
+        throw fail('网页图片布局回执包含未请求的图片填充',409);
+      continue;
+    }
+    const previousHash=imageHashes.get(expected.imageId);
+    if(node.imageId!==expected.imageId||node.imageScaleMode!==expected.imageScaleMode||typeof node.imageHash!=='string'||
+      !node.imageHash.trim()||node.imageHash.length>256||(previousHash!==undefined&&previousHash!==node.imageHash))
+      throw fail('Figma 未确认图片哈希或缩放模式',409);
+    imageHashes.set(expected.imageId,node.imageHash);
+  }
+}
+
+function imageLayoutReceipt(result,command){
+  const {id,ok,fileKey,sessionId,selectionRevision,completedAt}=result;
+  const value={id,ok,fileKey,sessionId,selectionRevision:Number.isSafeInteger(selectionRevision)?selectionRevision:undefined,
+    completedAt:Number.isFinite(completedAt)?completedAt:undefined,changedNodeIds:[],
+    ...(typeof result.summary==='string'&&{summary:result.summary.slice(0,500)}),
+    ...(typeof result.message==='string'&&{message:result.message.slice(0,500)})};
+  if(!ok)return value;
+  const nodes=result.data.content.nodes.map(({id,name,type,parentId,imageId,imageHash,imageScaleMode,clipsContent,width,height},index)=>({
+    id,name,type,parentId,...(imageId&&{imageId,imageHash,imageScaleMode}),
+    ...(command.nodes[index].clipsContent!==undefined&&{clipsContent,
+      ...(Number.isFinite(width)&&{width}),...(Number.isFinite(height)&&{height})}),
+  }));
+  return {...value,nodeId:result.nodeId,changedNodeIds:result.changedNodeIds,
+    data:{format:'CONTEXT',mimeType:'application/json',encoding:'json',content:{nodes}}};
+}
+
 /** Paired loopback transport. Only a Figma Plugin API execution receipt can
  * complete a command; accepting an HTTP command never represents a write. */
 export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeoutMs=45000,selectionTTL=15000,leaseMs=8000}={}){
@@ -266,7 +339,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
   const bridgePorts=[...new Set([4317,5273,port])],endpoints=bridgePorts.map(value=>`http://127.0.0.1:${value}`);
   const pluginDirectory=path.resolve(dataDir,'figma-plugin'),storeDir=path.resolve(dataDir,'figma-bridge');
   const codes=new Map(),sessions=new Map(),commands=new Map(),waiters=new Map(),attempts=new Map();
-  let storePromise,storeQueue=Promise.resolve(),pluginPreparation,closed=false;
+  let storePromise,storeQueue=Promise.resolve(),pluginPreparation,closed=false,queuedImageBytes=0;
   async function directory(full){await fs.mkdir(full,{recursive:true,mode:0o700});const stat=await fs.lstat(full);if(!stat.isDirectory()||stat.isSymbolicLink())throw fail('桥接目录不允许符号链接',403);return full;}
   async function regular(file){try{const stat=await fs.lstat(file);if(!stat.isFile()||stat.isSymbolicLink())throw fail('桥接文件不允许符号链接',403);}catch(error){if(error.code!=='ENOENT')throw error;}}
   async function storage(){
@@ -328,6 +401,10 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(result&&record.status!=='completed')record.lateResult??=clone(result);
       return;
     }
+    if(record.layoutImages){
+      queuedImageBytes-=record.layoutImages.imageBytes;
+      delete record.command.imageAssets;
+    }
     record.status=status;record.completedAt=Date.now();if(result)record.result=clone(result);clearTimeout(record.timer);
     const waiter=waiters.get(record.id);if(waiter){waiters.delete(record.id);waiter.cleanup();if(status==='completed')waiter.resolve({id:record.id,ok:result.ok,result:clone(result)});else waiter.reject(fail(status==='cancelled'?'Figma 任务已取消':'Figma 插件执行超时，未确认成功',status==='cancelled'?499:504,{commandId:record.id}));}
   }
@@ -346,6 +423,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(closed)throw fail('Figma 桥接已关闭',503);if(input.signal?.aborted)throw input.signal.reason||fail('Figma 任务已取消',499);
     const {project,session}=await findSession(input),type=input.type;if(!readTypes.has(type)&&!writeTypes.has(type))throw fail('不支持的桥接命令');
     const command={id:randomUUID(),type,fileKey:session.fileKey,sessionId:session.sessionId};
+    let layoutImages;
     if(writeTypes.has(type)){
       if(!Number.isSafeInteger(input.selectionRevision)||input.selectionRevision!==session.selection.revision)throw fail('选区版本已改变，请刷新上下文后重试',409);
       command.selectionRevision=input.selectionRevision;
@@ -374,6 +452,13 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(command.nodes.some(node=>node.clipsContent!==undefined)&&session.selection.supportsLayoutClipping!==true){
         throw fail('请在当前 Figma 稿件重新运行最新版 Astrix Bridge，再导入网页选区',409);
       }
+      if(command.nodes.some(node=>node.imageId)&&session.selection.supportsLayoutImages!==true)
+        throw fail('请在当前 Figma 稿件重新运行最新版 Astrix Bridge，再导入网页图片',409);
+      const {assets,imageBytes}=normalizeLayoutImages(input.imageAssets,command.nodes);
+      if(assets.length){
+        command.imageAssets=assets;
+        layoutImages={imageBytes,previousIds:new Set(session.selection.nodes.map(node=>node.id))};
+      }
     }
     if(type==='create-frame'||type==='create-text'){
       command.name=input.name===undefined?'Astrix '+(type==='create-frame'?'Frame':'Text'):string(input.name,'名称');
@@ -384,8 +469,12 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       else {if(typeof input.characters!=='string'||input.characters.length>20000)throw fail('文字无效或过长');command.characters=input.characters;command.fontSize=input.fontSize===undefined?16:number(input.fontSize,'fontSize',1,1000);}
     }
     if([...commands.values()].filter(value=>value.status==='pending'&&value.projectKey===project.projectKey).length>=100)throw fail('Figma 待执行队列已满',429);
+    if(layoutImages&&queuedImageBytes+layoutImages.imageBytes>maxQueuedImageBytes)throw fail('待写入网页图片过多，请等待当前导入完成',429);
+    const commandBytes=bytes(command);
+    if(commandBytes+bytes({commands:[]})>maxPullBytes)throw fail('Figma 命令超过桥接传输限制',413);
     if(closed)throw fail('Figma 桥接已关闭',503);if(input.signal?.aborted)throw fail('Figma 任务已取消',499);
-    const record={id:command.id,projectId:project.projectId,projectKey:project.projectKey,pairingId:session.pairingId,command,status:'pending',createdAt:Date.now(),leasedUntil:0};
+    const record={id:command.id,projectId:project.projectId,projectKey:project.projectKey,pairingId:session.pairingId,command,commandBytes,layoutImages,status:'pending',createdAt:Date.now(),leasedUntil:0};
+    if(layoutImages)queuedImageBytes+=layoutImages.imageBytes;
     record.timer=setTimeout(()=>complete(record,'timeout'),commandTimeoutMs);record.timer.unref();commands.set(record.id,record);
     // Expired results contain no credentials and are bounded in memory.
     while(commands.size>500){const oldest=[...commands.values()].find(value=>value.status!=='pending');if(!oldest)break;commands.delete(oldest.id);}
@@ -429,12 +518,29 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const ids=new Set();for(const node of snapshot.nodes){layerId(node.id,'node.id');binding(node.type,'node.type');if(ids.has(node.id))throw fail('选区节点重复');ids.add(node.id);}
     const key=sessionKey(pairing.fileKey,pairing.sessionId),previous=sessions.get(key);if(previous&&previous.pairingId!==pairing.id)throw fail('该插件会话已绑定其他项目',409);if(previous&&snapshot.revision<previous.selection.revision)throw fail('选区版本已过期',409);
     const selection=clone(snapshot);
+    if(selection.supportsLayoutImages!==true)delete selection.supportsLayoutImages;
     for(const {supports} of selection.nodes){
       if(isObject(supports)&&(supports.prototype!==true||supports.prototypeActions!==true))delete supports.prototypeActions;
     }
     sessions.set(key,{pairingId:pairing.id,projectId:pairing.projectId,projectKey:pairing.projectKey,fileKey:pairing.fileKey,sessionId:pairing.sessionId,selection,seen:Date.now()});return {ok:true};
   }
-  async function pull(body,token){const pairing=await authenticate(body,token);const session=sessions.get(sessionKey(pairing.fileKey,pairing.sessionId));if(!session||session.pairingId!==pairing.id)throw fail('请先上报当前选区',409,{code:'SELECTION_REQUIRED'});session.seen=Date.now();const batch=[...commands.values()].filter(value=>value.status==='pending'&&value.pairingId===pairing.id&&value.command.fileKey===body.fileKey&&value.command.sessionId===body.sessionId&&value.leasedUntil<=Date.now()).slice(0,10);for(const value of batch)value.leasedUntil=Date.now()+leaseMs;return {commands:batch.map(value=>clone(value.command))};}
+  async function pull(body,token){
+    const pairing=await authenticate(body,token),session=sessions.get(sessionKey(pairing.fileKey,pairing.sessionId));
+    if(!session||session.pairingId!==pairing.id)throw fail('请先上报当前选区',409,{code:'SELECTION_REQUIRED'});
+    const now=Date.now(),batch=[];
+    session.seen=now;
+    let size=bytes({commands:[]});
+    for(const value of commands.values()){
+      if(value.status!=='pending'||value.pairingId!==pairing.id||value.command.fileKey!==body.fileKey||
+        value.command.sessionId!==body.sessionId||value.leasedUntil>now)continue;
+      const encoded=value.commandBytes+Number(batch.length>0);
+      if(batch.length>=10||size+encoded>maxPullBytes)break;
+      size+=encoded;
+      value.leasedUntil=now+leaseMs;
+      batch.push(clone(value.command));
+    }
+    return {commands:batch};
+  }
   async function ack(body,token){
     const pairing=await authenticate(body,token);if(!Array.isArray(body.results)||body.results.length>10||bytes(body)>4.5*1024*1024)throw fail('执行回执无效或过大');const accepted=[];
     // Validate the complete batch before completing any waiters.
@@ -450,21 +556,14 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
         assertPrototypeReceipt(record.command,result);
       if(result.ok&&['get-annotations','append-annotation'].includes(record.command.type))
         assertAnnotationReceipt(record.command,result);
-      if(record.command.type!=='create-layout'||!result.ok)continue;
-      const nodes=result.data?.content?.nodes;
-      if(!Array.isArray(nodes)||nodes.length!==record.command.nodes.length||result.changedNodeIds.length!==nodes.length||
-        result.nodeId!==nodes[0]?.id||new Set(result.changedNodeIds).size!==nodes.length||
-        nodes.some((node,index)=>{
-          const expected=record.command.nodes[index];
-          return !node||typeof node.id!=='string'||node.id!==result.changedNodeIds[index]||node.type!==expected.type||
-            (expected.clipsContent!==undefined&&node.clipsContent!==expected.clipsContent)||
-            (expected.clipsContent===true&&!['width','height'].every(field=>
-              Number.isFinite(node[field])&&Math.abs(node[field]-expected[field])<=0.02));
-        })){
-        throw fail('布局回执缺少已创建的真实图层',409);
-      }
+      if(record.command.type==='create-layout'&&result.ok)assertLayoutReceipt(record,result);
     }
-    for(const result of body.results){const record=commands.get(result.id);complete(record,'completed',result);accepted.push(result.id);}return {ok:true,accepted};
+    for(const result of body.results){
+      const record=commands.get(result.id);
+      complete(record,'completed',record.layoutImages?imageLayoutReceipt(result,record.command):result);
+      accepted.push(result.id);
+    }
+    return {ok:true,accepted};
   }
   async function status(input={}){
     const project=await scope(input.projectId),store=await storage();return {localOnly:true,paired:store.state.pairings.some(value=>value.projectKey===project.projectKey&&!value.revoked),pluginDirectory,manifestPath:path.join(pluginDirectory,'manifest.json'),sessions:[...sessions.values()].filter(value=>value.projectKey===project.projectKey&&(!input.fileKey||input.fileKey===value.fileKey)).map(value=>({projectId:value.projectId,pairingId:value.pairingId,fileKey:value.fileKey,sessionId:value.sessionId,documentName:value.selection.documentName,online:Date.now()-value.seen<selectionTTL,selection:clone(value.selection)})),pairings:store.state.pairings.filter(value=>value.projectKey===project.projectKey).map(({id,fileKey,createdAt,revoked})=>({id,fileKey,createdAt,revoked}))};

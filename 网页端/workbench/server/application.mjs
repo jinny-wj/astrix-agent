@@ -19,7 +19,7 @@ import {createFigmaNativeAgent} from './figma-native-agent.mjs';
 import {createFigmaAuthorship} from './figma-authorship.mjs';
 import {createFigmaMotion} from './figma-motion.mjs';
 import {createFigmaWebCapture} from './figma-web-capture.mjs';
-import {fetchCaptureDocument,fetchCaptureStylesheets} from './public-web-capture.mjs';
+import {fetchCaptureDocument,fetchCaptureImages,fetchCaptureStylesheets} from './public-web-capture.mjs';
 import {createFigmaCodexMcp} from './figma-codex-mcp.mjs';
 import {createFigmaCatalogOpen,figmaCatalogLaunchURL} from './figma-catalog-open.mjs';
 import {createCanvasCollaboration} from './canvas-collaboration.mjs';
@@ -187,7 +187,7 @@ async function handle(req,res) {
         return json(res,{error:'请指定当前 Astrix 项目和 Figma 文件'},400);
       return json(res,await figmaAuthorship.list(url.searchParams.get('projectId'),url.searchParams.get('fileKey'),figmaWorkspace.get));
     }
-    const captureRoute=/^\/__local\/figma\/web-capture\/(document|stylesheets|preview|region|import)$/.exec(url.pathname)?.[1];
+    const captureRoute=/^\/__local\/figma\/web-capture\/(document|stylesheets|images|preview|region|import)$/.exec(url.pathname)?.[1];
     if(captureRoute){
       if(surface!=='desktop'||req.headers['sec-fetch-site']==='cross-site')return json(res,{error:'请在 Astrix 客户端操作网页捕获'},403);
       if(req.method!=='POST')return json(res,{error:'Method not allowed'},405);
@@ -199,6 +199,7 @@ async function handle(req,res) {
         let result;
         if(captureRoute==='document')result=await fetchCaptureDocument(body?.url,{signal:controller.signal});
         else if(captureRoute==='stylesheets')result=await fetchCaptureStylesheets(body?.url,body?.urls,{signal:controller.signal});
+        else if(captureRoute==='images')result=await fetchCaptureImages(body?.url,body?.urls,{signal:controller.signal});
         else{
           const projectId=url.searchParams.get('projectId');
           if(url.searchParams.size!==1||!projectId)return json(res,{error:'请先选择要导入的项目'},400);

@@ -211,6 +211,7 @@ function selectionSnapshot({documentChanged = false} = {}) {
     totalSelectedNodes: selected.length,
     selectionTruncated: selected.length>100,
     supportsLayoutClipping: true,
+    supportsLayoutImages: layoutImagesAvailable(),
   }
   // Figma can emit a native selection event after a command has already
   // published its new selection. Only actual context changes and writes
@@ -1301,6 +1302,11 @@ async function writePrototypeLink(command) {
 }
 
 const LAYOUT_NODE_TYPES = ['FRAME', 'RECTANGLE', 'TEXT']
+const LAYOUT_IMAGE_ID = /^[a-f0-9]{64}$/
+const LAYOUT_IMAGE_COUNT = 4
+const LAYOUT_IMAGE_BYTES = 512 * 1024
+const LAYOUT_IMAGE_TOTAL_BYTES = 2 * 1024 * 1024
+const LAYOUT_IMAGE_PIXELS = 16 * 1024 * 1024
 const LAYOUT_FONT_STYLES = {
   regular: ['Regular'],
   medium: ['Medium'],
@@ -1343,6 +1349,12 @@ function validateLayoutNodes(nodes) {
       for (const channel of ['r', 'g', 'b']) requireLayoutNumber(node.fill[channel], 0, 1)
       requireLayoutNumber(node.fill.a ?? 1, 0, 1)
     }
+    if (node.imageId !== undefined || node.imageScaleMode !== undefined) {
+      if (node.type !== 'RECTANGLE' || node.fill !== undefined || typeof node.imageId !== 'string' ||
+          !LAYOUT_IMAGE_ID.test(node.imageId) || !['FIT', 'FILL'].includes(node.imageScaleMode)) {
+        throw new Error('网页图片只能作为矩形的图片填充')
+      }
+    }
     if (node.cornerRadius !== undefined) {
       if (node.type === 'TEXT') throw new Error('文本图层不支持圆角')
       requireLayoutNumber(node.cornerRadius, 0, 10000)
@@ -1366,6 +1378,37 @@ function validateLayoutNodes(nodes) {
       requireLayoutNumber(node.padding ?? 0, 0, 10000)
     }
   }
+}
+
+function layoutImagesAvailable() {
+  return typeof figma.createImage === 'function' && typeof figma.base64Decode === 'function'
+}
+
+function validateLayoutImages(nodes, assets = []) {
+  const required = new Set(nodes.filter(node => node.imageId).map(node => node.imageId))
+  if (!Array.isArray(assets) || assets.length > LAYOUT_IMAGE_COUNT || assets.length !== required.size) {
+    throw new Error('布局图片资产与图层不匹配')
+  }
+  if (required.size && !layoutImagesAvailable()) throw new Error('当前环境无法创建 Figma 图片填充')
+  let totalBytes = 0
+  let totalPixels = 0
+  for (const asset of assets) {
+    if (!asset || !required.delete(asset.id) || !['image/png', 'image/jpeg'].includes(asset.contentType) ||
+        !Number.isSafeInteger(asset.width) || asset.width < 1 || !Number.isSafeInteger(asset.height) || asset.height < 1 ||
+        typeof asset.base64 !== 'string' || !asset.base64 || asset.base64.length % 4 !== 0 ||
+        asset.base64.length > 4 * Math.ceil(LAYOUT_IMAGE_BYTES / 3)) {
+      throw new Error('布局图片资产无效或过大')
+    }
+    const encoded = asset.base64.replace(/={1,2}$/, '')
+    if (!encoded || /[^A-Za-z0-9+/]/.test(encoded)) throw new Error('布局图片编码无效')
+    const size = asset.base64.length / 4 * 3 - (asset.base64.length - encoded.length)
+    totalBytes += size
+    totalPixels += asset.width * asset.height
+    if (size > LAYOUT_IMAGE_BYTES || totalBytes > LAYOUT_IMAGE_TOTAL_BYTES || totalPixels > LAYOUT_IMAGE_PIXELS) {
+      throw new Error('布局图片超过体积或像素限制')
+    }
+  }
+  return assets
 }
 
 async function loadLayoutFont(weight) {
@@ -1401,7 +1444,7 @@ function layoutParent(command, page) {
   return selected
 }
 
-function configureLayoutNode(node, spec, font) {
+function configureLayoutNode(node, spec, font, imageHash) {
   if (font) {
     node.fontName = font
     node.fontSize = spec.fontSize ?? 16
@@ -1418,6 +1461,7 @@ function configureLayoutNode(node, spec, font) {
   if (spec.width !== undefined) node.resize(spec.width, spec.height)
   node.name = spec.name
   if (spec.fill) node.fills = [solidPaint(spec.fill)]
+  if (spec.imageId) node.fills = [{ type: 'IMAGE', imageHash, scaleMode: spec.imageScaleMode }]
   if (spec.cornerRadius !== undefined) node.cornerRadius = spec.cornerRadius
   if (spec.clipsContent !== undefined) {
     node.clipsContent = spec.clipsContent
@@ -1436,11 +1480,37 @@ function placeLayoutNode(node, parent, spec, absolute = false) {
   node.y = spec.y ?? 0
 }
 
+function readLayoutReceipt(nodes, specs, parent, imageHashes) {
+  const ids = new Set()
+  return nodes.map((node, index) => {
+    const { id, name, type, clipsContent, width, height } = node
+    const spec = specs[index]
+    const receipt = { id, name, type, ...(spec.clipsContent !== undefined && { clipsContent, width, height }) }
+    if (!imageHashes.size) return receipt
+    const actualParent = node.parent
+    const expectedParent = index === 0 ? parent : nodes[spec.parentIndex]
+    if (!id || ids.has(id) || node.removed || actualParent?.id !== expectedParent.id || name !== spec.name || type !== spec.type) {
+      throw new Error('Figma 图层或父级回读与网页图片布局不匹配')
+    }
+    ids.add(id)
+    receipt.parentId = actualParent.id
+    if (spec.imageId) {
+      const fills = node.fills
+      const paint = Array.isArray(fills) && fills.length === 1 ? fills[0] : null
+      if (!paint || paint.type !== 'IMAGE' || !paint.imageHash || paint.imageHash !== imageHashes.get(spec.imageId) ||
+          paint.scaleMode !== spec.imageScaleMode) throw new Error('Figma 未应用网页图片填充')
+      Object.assign(receipt, { imageId: spec.imageId, imageHash: paint.imageHash, imageScaleMode: paint.scaleMode })
+    }
+    return receipt
+  })
+}
+
 async function applyCreateLayout(command) {
   const page = figma.currentPage
   layoutParent(command, page)
   validateLayoutNodes(command.nodes)
   const specs = command.nodes
+  const imageAssets = validateLayoutImages(specs, command.imageAssets)
   const fonts = new Map()
   for (const spec of specs) {
     const weight = spec.fontWeight ?? 'regular'
@@ -1455,21 +1525,29 @@ async function applyCreateLayout(command) {
     }, 0)}
     : specs[0]
   const nodes = []
-  let staging
+  let staging, receiptNodes
   try {
     // Complete the entire tree before attaching anything to the selected frame.
     staging = figma.createFrame()
     staging.visible = false
+    const imageHashes = new Map()
+    for (const asset of imageAssets) {
+      const image = figma.createImage(figma.base64Decode(asset.base64))
+      if (typeof image?.hash !== 'string' || !image.hash.trim()) throw new Error('Figma 未创建有效的图片资产')
+      imageHashes.set(asset.id, image.hash)
+    }
     for (const spec of specs) {
       let node
       if (spec.type === 'FRAME') node = figma.createFrame()
       else if (spec.type === 'RECTANGLE') node = figma.createRectangle()
       else node = figma.createText()
       nodes.push(node)
-      configureLayoutNode(node, spec, spec.type === 'TEXT' ? fonts.get(spec.fontWeight ?? 'regular') : undefined)
+      configureLayoutNode(node, spec, spec.type === 'TEXT' ? fonts.get(spec.fontWeight ?? 'regular') : undefined,
+        imageHashes.get(spec.imageId))
       placeLayoutNode(node, nodes[spec.parentIndex] || staging, spec)
     }
     placeLayoutNode(nodes[0], parent, rootSpec, true)
+    receiptNodes = readLayoutReceipt(nodes, specs, parent, imageHashes)
     staging.remove()
     staging = undefined
     if (typeof figma.commitUndo === 'function') figma.commitUndo()
@@ -1499,8 +1577,7 @@ async function applyCreateLayout(command) {
       format: 'CONTEXT',
       mimeType: 'application/json',
       encoding: 'json',
-      content: { nodes: nodes.map(({ id, name, type, clipsContent, width, height }, index) => ({ id, name, type,
-        ...(specs[index].clipsContent !== undefined && { clipsContent, width, height }) })) },
+      content: { nodes: receiptNodes },
     },
   })
 }

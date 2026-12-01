@@ -83,11 +83,11 @@ function fixture({embedded=false,holdCancel=false}={}){
 state.ready=true;
 globalThis.openFile=key=>setTargetURL('https://www.figma.com/design/'+key);
 openFile('${fileKey}');
-globalThis.bridgePage=(pageId,ids=[])=>{
+globalThis.bridgePage=(pageId,ids=[],supportsLayoutImages=false)=>{
   state.online=true;
   state.sessionId='${sessionId}';
   state.sessions=[{sessionId:state.sessionId,fileKey:state.fileKey,online:true}];
-  state.selection={pageId,pageName:'验收页面',revision:(state.selection?.revision||0)+1,
+  state.selection={pageId,pageName:'验收页面',revision:(state.selection?.revision||0)+1,supportsLayoutImages,
     nodes:ids.map(id=>({id,name:'现有图层',type:'FRAME'}))};
   renderSelection();
 };
@@ -117,11 +117,13 @@ test('the Design entry renders inert nested layers, imports once and locates the
   await f.open();
   assert.equal(f.get('figma-web-capture-dialog').open,true);
   assert.equal(f.get('figma-web-capture-import').disabled,true);
+  assert.equal(f.get('figma-web-capture-images').disabled,true);
   const loading=f.submit();
   const measure=f.measures[0];
   assert.match(measure.id,/^[\da-f-]{36}$/);
   assert.equal(measure.width,1280);
   assert.equal(measure.url,'https://example.com/start');
+  assert.equal(measure.includeImages,undefined);
   measure.reply(capture);
   await tick();
   assert.deepEqual(f.reads[0].body,{capture,target:{source:'bridge',projectId,fileKey,sessionId,pageId,
@@ -157,6 +159,44 @@ test('the Design entry renders inert nested layers, imports once and locates the
   await f.get('figma-web-capture-locate').onclick();
   assert.equal(f.get('figma-web-capture-dialog').open,false);
   assert.deepEqual(f.commands,[{type:'select-node',projectId,fileKey,sessionId,nodeId:rootId}]);
+});
+
+test('a capable Bridge previews image bytes locally and requires the Figma image receipt',async()=>{
+  const f=fixture();
+  f.bridgePage(pageId,[],true);
+  await f.open();
+  const option=f.get('figma-web-capture-images');
+  assert.equal(option.disabled,false);
+  assert.equal(option.checked,true);
+  const asset={id:'1'.repeat(64),contentType:'image/png',width:1,height:1,
+    base64:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC'};
+  const picture={type:'RECTANGLE',name:'Illustration',x:10,y:40,width:160,height:100,imageId:asset.id,imageScaleMode:'FIT'};
+  const measured={...capture,images:[asset],nodes:[capture.nodes[0],picture]};
+  const loading=f.submit();
+  assert.equal(f.measures[0].includeImages,true);
+  f.measures[0].reply(measured);
+  await tick();
+  f.reads[0].reply(preview({...measured,totalLayers:4}));
+  await loading;
+  const image=f.get('figma-web-capture-viewport').children[0].children[1].children[0];
+  assert.equal(image.tag,'img');
+  assert.equal(image.src,`data:image/png;base64,${asset.base64}`);
+  assert.equal(image.style.objectFit,'contain');
+  const writing=f.import();
+  f.writes[0].reply({...receipt,nodes:[...receipt.nodes,{id:'9:4',name:picture.name,type:'RECTANGLE',imageId:asset.id,imageScaleMode:'FIT'}]});
+  await writing;
+  assert.match(f.get('figma-web-capture-feedback').textContent,/未收到与当前导入目标匹配的图层回执/);
+  assert.equal(f.get('figma-web-capture-locate').hidden,true);
+
+  option.checked=false;
+  option.oninput();
+  const retry=f.submit();
+  assert.equal(f.measures[1].includeImages,undefined);
+  f.measures[1].reply(capture);
+  await tick();
+  f.reads[1].reply(preview());
+  await retry;
+  assert.equal(f.get('figma-web-capture-import').disabled,false);
 });
 
 test('a new preview cancels desktop measurement and changing page or closing aborts live preview reads',async()=>{

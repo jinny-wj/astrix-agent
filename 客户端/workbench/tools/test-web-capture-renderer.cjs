@@ -1,11 +1,12 @@
 'use strict';
 
 const assert=require('node:assert/strict');
+const {createHash}=require('node:crypto');
 const http=require('node:http');
 const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
-const {app,BrowserWindow,session}=require('electron');
+const {app,BrowserWindow,nativeImage,session}=require('electron');
 const {createWebCaptureRenderer}=require('../desktop/web-capture-renderer.cjs');
 
 const profile=fs.mkdtempSync(path.join(os.tmpdir(),'astrix-capture-test-'));
@@ -17,6 +18,13 @@ process.on('exit',()=>fs.rmSync(profile,{recursive:true,force:true}));
 
 const flatten=nodes=>nodes.flatMap(node=>[node,...flatten(node.children||[])]);
 const maxDepth=nodes=>Math.max(0,...nodes.map(node=>1+maxDepth(node.children||[])));
+
+function fixtureImage(url,format){
+  const width=12,height=8;
+  const image=nativeImage.createFromBitmap(Buffer.alloc(width*height*4,255),{width,height});
+  const bytes=format==='jpeg'?image.toJPEG(90):image.toPNG();
+  return {url,id:createHash('sha256').update(bytes).digest('hex'),contentType:'image/'+format,width,height,base64:bytes.toString('base64')};
+}
 
 async function test(){
   const requests=[];
@@ -52,6 +60,7 @@ async function test(){
     assert.equal(first.width,1000);
     assert.equal(first.fill,'#e6f0ff');
     assert.deepEqual(first.stylesheetUrls,[address+'/story/story.css']);
+    assert.deepEqual(first.imageUrls,[address+'/image']);
     assert.ok(first.warnings.includes('部分样式表未加载'));
     const enhanced=await capture({...page,stylesheets:[{
       url:first.stylesheetUrls[0],
@@ -91,6 +100,70 @@ async function test(){
     const textHeavy=await capture({...page,html:`<pre style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px">${'a'.repeat(25100)}</pre>`});
     assert.equal(flatten(textHeavy.nodes).reduce((sum,node)=>sum+(node.text?.length||0),0),24000);
     assert.ok(textHeavy.warnings.includes('部分长文字因容量限制已截取'));
+
+    const png=fixtureImage(address+'/hero.png','png'),jpeg=fixtureImage(address+'/thumb.jpg','jpeg');
+    const cssData='data:image/png;base64,'+png.base64;
+    const imagePage={url:page.url,width:1000,html:`<!doctype html><base href="https://ignored.invalid/images/">
+      <style>body{margin:0} main{width:500px;height:300px;position:relative}
+        img{position:absolute;display:block} .warning{left:180px;width:120px;height:60px;object-fit:cover}
+        #contain{left:19px;top:23px;width:100px;height:74px;padding:5px 9px 11px 7px;border:2px solid;object-fit:contain}
+        #cover{left:35px;top:124px;width:80px;height:40px;object-fit:cover;border-radius:6px}
+        #natural{left:45px;top:186px}
+        .anim{animation: move 8s linear infinite}@keyframes move {to {transform: translateX(12px)}}
+        .marker{position:absolute;top:248px} .pseudo{--raw:u\\72l("${cssData}")}
+        .pseudo::before{content:var(--raw);display:block}
+      </style><main>
+        <img id="contain" alt="Contain" src="../hero.png#paint">
+        <img id="cover" alt="Cover" src="/hero.png">
+        <img id="natural" alt="Natural" src="/thumb.jpg" width="60">
+        <img class="warning" alt="Noncenter" src="/hero.png" style="object-position:left top">
+        <img class="warning" alt="Warp" src="/hero.png" style="transform:scaleX(2)">
+        <img class="warning anim" alt="Animated" src="/hero.png">
+        <img class="warning" alt="Stretched" src="/hero.png" style="object-fit:fill">
+        <img class="warning" alt="Srcset" src="/ignored.png" srcset="/ignored2.png 2x">
+        <picture><source srcset="/ignored3.png"><img class="warning" alt="Picture" src="/ignored.png"></picture>
+        <img class="warning" alt="Data" src="${cssData}" onload="fetch('/event')">
+        <img class="warning" alt="Foreign" src="http://localhost:${server.address().port}/foreign.png">
+        <img style="display:none" alt="Hidden" src="/hidden.png">
+        <div class="marker pseudo" style="left:20px">Pseudo CSS blocked</div>
+        <div class="marker" style="left:200px">Reference text</div>
+      </main>`};
+    const imageProbe=await capture(imagePage);
+    assert.deepEqual(imageProbe.imageUrls,[png.url,jpeg.url]);
+    assert.ok(!flatten(imageProbe.nodes).some(node=>node.imageId));
+    const offlineImages=await capture({...imagePage,images:[png,jpeg]});
+    const imageNodes=flatten(offlineImages.nodes);
+    assert.deepEqual(imageNodes.filter(node=>node.imageId).map(
+      ({type,name,x,y,width,height,imageId,imageScaleMode,cornerRadius})=>[type,name,x,y,width,height,imageId,imageScaleMode,cornerRadius]),[
+      ['RECTANGLE','Contain',28,30,100,74,png.id,'FIT',undefined],
+      ['RECTANGLE','Cover',35,124,80,40,png.id,'FILL',6],
+      ['RECTANGLE','Natural',45,186,60,40,jpeg.id,'FIT',undefined],
+    ]);
+    assert.equal(imageNodes.find(node=>node.text==='Pseudo CSS blocked').y,imageNodes.find(node=>node.text==='Reference text').y);
+    for(const warning of ['响应式图片暂未纳入捕获','跨站或非公开图片未纳入捕获','包含动画或 CSS 变形的图片未纳入捕获',
+      '非居中定位的图片未纳入捕获','拉伸填充的图片未纳入捕获'])
+      assert.ok(offlineImages.warnings.includes(warning),warning);
+    assert.ok(!offlineImages.warnings.includes('部分网页图片未加载'));
+    await assert.rejects(capture({...imagePage,images:[{...png,id:'0'.repeat(64)}]}),/校验失败/);
+    await assert.rejects(capture({...imagePage,images:[{...png,width:13}]}),/校验失败/);
+    await assert.rejects(capture({...imagePage,images:[{...jpeg,contentType:'image/png'}]}),/校验失败/);
+    await assert.rejects(capture({...imagePage,images:[{...jpeg,url:'https://elsewhere.invalid/image.png'}]}),/同一公开来源/);
+    const pngBytes=Buffer.from(png.base64,'base64');
+    const animationChunk=Buffer.alloc(12);
+    animationChunk.write('acTL',4,'ascii');
+    const animatedBytes=Buffer.concat([pngBytes.subarray(0,33),animationChunk,pngBytes.subarray(33)]);
+    const animated={...png,base64:animatedBytes.toString('base64'),
+      id:createHash('sha256').update(animatedBytes).digest('hex')};
+    await assert.rejects(capture({...imagePage,images:[animated]}),/包含动画/);
+
+    // Declared decompressed sizes are checked before anything reaches Chromium.
+    pngBytes.writeUInt32BE(4096,16);
+    pngBytes.writeUInt32BE(4096,20);
+    const fullPixelBudget={...png,width:4096,height:4096,base64:pngBytes.toString('base64'),
+      id:createHash('sha256').update(pngBytes).digest('hex')};
+    await assert.rejects(capture({...imagePage,images:[fullPixelBudget,jpeg]}),error=>error.status===413);
+    const urlsLimited=await capture({...imagePage,html:Array.from({length:6},(_,i)=>`<img src="/image-${i}.png" width="14" height="14">`).join('')});
+    assert.deepEqual(urlsLimited.imageUrls,Array.from({length:4},(_,i)=>address+`/image-${i}.png`));
     assert.deepEqual(requests,[]);
 
     const controller=new AbortController();
@@ -108,7 +181,7 @@ async function test(){
 }
 
 app.whenReady().then(test).then(()=>{
-  console.log('Electron layout capture, stylesheet injection and isolation passed');
+  console.log('Electron layout capture, offline raster images and isolation passed');
   app.quit();
 },error=>{
   console.error(error);

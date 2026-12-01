@@ -8,7 +8,8 @@ const fs=require('node:fs/promises'),path=require('node:path');
 const root=path.resolve(__dirname,'..'),port=4361,origin='http://127.0.0.1:'+port;
 const checkDesignPanelsOnly=process.argv.includes('--design-panels');
 const checkWebCaptureRegion=process.argv.includes('--web-capture-region');
-const checkPublicWebCapture=checkWebCaptureRegion||process.argv.includes('--web-capture');
+const checkWebCaptureImages=process.argv.includes('--web-capture-images');
+const checkPublicWebCapture=checkWebCaptureRegion||checkWebCaptureImages||process.argv.includes('--web-capture');
 process.env.M0_LOCAL_PROFILE='real-figma-integration';process.env.M0_LOCAL_PORT=String(port);
 process.env.M0_LOCAL_DATA_DIR=path.join(root,'.local-data/real-figma-integration');process.env.M0_LOCAL_WORKSPACE=path.join(process.env.M0_LOCAL_DATA_DIR,'workspace');delete process.env.M0_LOCAL_URL;
 const report={mode:'real-website-desktop-and-plugin-api-fixture',assertions:{},steps:[]};let win,finishing=false,pump,ui,plugin;
@@ -69,9 +70,12 @@ async function checkEditableWebCapture() {
   })()`);
   if(!toolbarOpened)await frame("document.getElementById('open-web-capture').click()");
   await until(()=>frame("document.getElementById('figma-web-capture-dialog').open"),'The design workbench opens the editable web capture dialog');
+  if(checkWebCaptureImages)await until(()=>frame("!document.getElementById('figma-web-capture-images').disabled&&document.getElementById('figma-web-capture-images').checked"),
+    'The paired Bridge enables the webpage image option');
+  const address=checkWebCaptureImages?'https://www.w3.org/Graphics/PNG/':'https://example.com/';
   await frame(`(() => {
     const url=document.getElementById('figma-web-capture-url');
-    url.value='https://example.com/';
+    url.value=${JSON.stringify(address)};
     url.dispatchEvent(new Event('input',{bubbles:true}));
     document.getElementById('figma-web-capture-form').requestSubmit();
   })()`);
@@ -80,14 +84,16 @@ async function checkEditableWebCapture() {
       enabled:!document.getElementById('figma-web-capture-import').disabled,
       feedback:document.getElementById('figma-web-capture-feedback').textContent,
       texts:[...document.querySelectorAll('#figma-web-capture-viewport [data-text]')].map(element=>element.textContent),
+      images:[...document.querySelectorAll('#figma-web-capture-viewport img')].filter(element=>element.naturalWidth>0).map(element=>element.src),
       title:document.getElementById('figma-web-capture-page-title').textContent,
     }))()`);
-    return status.enabled?status:null;
+    return status.enabled&&(!checkWebCaptureImages||status.images.length)?status:null;
   },'Public test page preview is ready for an explicit import',35000).catch(async error=>{
     throw Error(error.message+' '+await frame("document.getElementById('figma-web-capture-feedback').textContent"));
   });
-  report.assertions.publicCapturePreviewWithoutWrite=ready.texts.some(text=>text.includes('documentation'))&&
-    ready.title==='Example Domain'&&plugin.page.children.length===startingNodes.size;
+  report.assertions.publicCapturePreviewWithoutWrite=(checkWebCaptureImages
+    ? ready.images.length>0&&/PNG|Portable Network Graphics/i.test(ready.title)
+    : ready.texts.some(text=>text.includes('documentation'))&&ready.title==='Example Domain')&&plugin.page.children.length===startingNodes.size;
   let region;
   if(checkWebCaptureRegion){
     region=await frame(`(() => {
@@ -95,9 +101,10 @@ async function checkEditableWebCapture() {
       const zoom=document.getElementById('figma-web-capture-zoom');
       zoom.value='1';zoom.dispatchEvent(new Event('change',{bubbles:true}));
       const preview=document.getElementById('figma-web-capture-viewport');
-      const text=[...preview.querySelectorAll('[data-text]')].find(node=>node.textContent.includes('documentation'));
-      if(!text)return null;
-      const stage=preview.firstElementChild.getBoundingClientRect(),box=text.getBoundingClientRect();
+      const layer=${checkWebCaptureImages}?preview.querySelector('img'):
+        [...preview.querySelectorAll('[data-text]')].find(node=>node.textContent.includes('documentation'));
+      if(!layer)return null;
+      const stage=preview.firstElementChild.getBoundingClientRect(),box=layer.getBoundingClientRect();
       const region={x:Math.ceil(box.left-stage.left+box.width/3),y:Math.floor(box.top-stage.top),
         width:Math.max(1,Math.floor(box.width/2)),height:Math.max(1,Math.floor(box.height))};
       for(const [field,value] of Object.entries(region)){
@@ -107,7 +114,7 @@ async function checkEditableWebCapture() {
       document.getElementById('figma-web-capture-region-preview').click();
       return region;
     })()`);
-    if(!region)throw Error('No visible paragraph in the public preview');
+    if(!region)throw Error('No visible target layer in the public preview');
     await until(()=>frame("!document.getElementById('figma-web-capture-region-output').hidden&&!document.getElementById('figma-web-capture-import').disabled"),
       'The server confirms the webpage region preview',15000).catch(async error=>{
       throw Error(error.message+' '+await frame("document.getElementById('figma-web-capture-feedback').textContent"));
@@ -123,15 +130,22 @@ async function checkEditableWebCapture() {
   const children=root?[...root.children]:[];
   const imported=[];
   while(children.length){const node=children.shift();imported.push(node);children.push(...(node.children||[]));}
+  const raster=imported.find(node=>node.type==='RECTANGLE'&&node.fills?.some(paint=>paint.type==='IMAGE'));
+  const text=imported.find(node=>node.type==='TEXT'&&node.characters.includes('documentation')&&ready.texts.includes(node.characters));
   report.assertions.publicCaptureRealEditableLayers=root?.type==='FRAME'&&root.parent===plugin.page&&
-    imported.some(node=>node.type==='TEXT'&&node.characters.includes('documentation')&&ready.texts.includes(node.characters))&&
+    Boolean(checkWebCaptureImages?raster:text)&&
     plugin.page.children.length===startingNodes.size+1;
+  if(checkWebCaptureImages){
+    const paint=raster?.fills.find(paint=>paint.type==='IMAGE');
+    const applied=plugin.imageCreations.find(image=>image.hash===paint?.imageHash);
+    report.assertions.publicCaptureRasterMatchesPreview=Boolean(applied)&&ready.images.includes('data:image/png;base64,'+applied.bytes.toString('base64'));
+  }
   if(region){
-    const text=imported.find(node=>node.type==='TEXT'&&node.characters.includes('documentation'));
+    const clippedLayer=checkWebCaptureImages?raster:text;
     let relativeX=0;
-    for(let node=text;node&&node!==root;node=node.parent)relativeX+=node.x;
+    for(let node=clippedLayer;node&&node!==root;node=node.parent)relativeX+=node.x;
     report.assertions.publicCaptureRegionClipsGeometry=root?.clipsContent===true&&root.width===region.width&&
-      root.height===region.height&&relativeX<0&&text.width>region.width;
+      root.height===region.height&&relativeX<0&&clippedLayer?.width>region.width;
   }
   await frame("document.getElementById('figma-web-capture-locate').click()");
   await until(()=>plugin.page.selection[0]?.id===root?.id,'Correct imported Figma frame is selected');
@@ -511,7 +525,7 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   const metadata=await request('/__local/figma/metadata?projectId='+project.id);
   const access=JSON.parse(await fs.readFile(metadata.manifestPath,'utf8')).networkAccess;
   report.assertions.materializedPlugin=access.allowedDomains?.length===1&&access.allowedDomains[0]==='none'&&access.devAllowedDomains?.includes('http://localhost:'+port);
-  const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly,annotations:checkDesignPanelsOnly});ui=await harness.createPluginUiHarness({plugin,baseUrl:origin});await ui.pair(code);let busy=false;pump=setInterval(async()=>{if(busy)return;busy=true;try{await ui.tick()}catch(error){report.pumpError=error.message}finally{busy=false}},80);
+  const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly,annotations:checkDesignPanelsOnly,images:checkWebCaptureImages});ui=await harness.createPluginUiHarness({plugin,baseUrl:origin});await ui.pair(code);let busy=false;pump=setInterval(async()=>{if(busy)return;busy=true;try{await ui.tick()}catch(error){report.pumpError=error.message}finally{busy=false}},80);
   await frame(`document.getElementById('pair-dialog').close()`);
   await until(()=>host.visible,'Login page resumes after pairing dialog');report.assertions.loginResumesAfterModal=true;
   // The official sign-in page above is real. This disposable draft is paired

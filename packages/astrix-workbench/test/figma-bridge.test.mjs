@@ -4,8 +4,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
+import * as zlib from 'node:zlib';
 import {createPluginHarness as plugin,createPluginUiHarness} from '../../../网页端/workbench/figma-plugin-bridge/test-harness.mjs';
 import {createFigmaBridge} from '../../../网页端/workbench/server/figma-bridge.mjs';
+import {captureImageAssetFromBytes} from '../../../网页端/workbench/server/web-capture-images.mjs';
 
 const FILE='FigmaFile_123',OTHER='OtherFile_456',SESSION='figma-session-one';
 const selected={id:'1:1',name:'Text',type:'TEXT',supports:{text:true,fill:true,resize:true},characters:'Initial'};
@@ -22,6 +24,25 @@ async function fixture(t,options={}){
   return {request,pair,command,pull,dataDir,projects,origin,get service(){return service},async restart(){service.close();service=createFigmaBridge(config)}};
 }
 function receipt(command,values={}){return {id:command.id,ok:true,fileKey:command.fileKey,sessionId:command.sessionId,changedNodeIds:['1:1'],...values};}
+
+function pngAsset({pad=0,suffix=0}={}){
+  const base=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC','base64');
+  if(!pad)return captureImageAssetFromBytes(base,'image/png');
+  const text=Buffer.concat([Buffer.from(`Fixture ${suffix}\0`),Buffer.alloc(pad,65)]);
+  const typeAndData=Buffer.concat([Buffer.from('tEXt'),text]);
+  const size=Buffer.alloc(4),crc=Buffer.alloc(4);
+  size.writeUInt32BE(text.length);
+  crc.writeUInt32BE(zlib.crc32?.(typeAndData)??0);
+  return captureImageAssetFromBytes(Buffer.concat([base.subarray(0,-12),size,typeAndData,crc,base.subarray(-12)]),'image/png');
+}
+
+function imageLayout(assets,rectangles=assets.map(asset=>asset.id)){
+  return {type:'create-layout',pageId:'0:1',imageAssets:assets,nodes:[
+    {type:'FRAME',name:'网页区域',width:120,height:80,clipsContent:true},
+    ...rectangles.map((imageId,index)=>({type:'RECTANGLE',parentIndex:0,name:`网页图片 ${index+1}`,x:index*8,y:0,width:40,height:30,
+      cornerRadius:3,imageId,imageScaleMode:index%2?'FIT':'FILL'})),
+  ]};
+}
 
 test('opaque plugin pairs once with a local owner code, persisted tokens are hashes and owner status contains no secrets',async t=>{
   const f=await fixture(t),created=await f.request('pair',{action:'create',projectId:1});assert.equal(created.status,200);assert.match(created.data.code,/^[A-F0-9]{12}$/);
@@ -81,6 +102,116 @@ test('cropped layouts require a capable Bridge and a receipt with the exact clip
   assert.equal((await send({width:120,height:80})).status,409);
   assert.equal((await send({width:121,height:80,clipsContent:true})).status,409);
   assert.equal((await send({width:120,height:80,clipsContent:true})).status,200);
+});
+
+test('image layouts require exact validated assets and a fresh image-capable Bridge before enqueue',async t=>{
+  const f=await fixture(t),asset=pngAsset(),args=imageLayout([asset]);
+  const paired=await f.pair({selection:{...snapshot(),supportsLayoutClipping:true}});
+  assert.match((await f.command(args)).data.error,/重新运行最新版.*网页图片/);
+  assert.deepEqual((await f.pull(paired)).data.commands,[]);
+  const selection={...snapshot(FILE,SESSION,2),supportsLayoutClipping:true,supportsLayoutImages:true};
+  assert.equal((await f.request('selection',{fileKey:FILE,sessionId:SESSION,snapshot:selection},{plugin:true,token:paired.token})).status,200);
+  for(const invalid of [
+    {imageAssets:undefined},
+    {imageAssets:[{...asset,width:2}]},
+    {imageAssets:[{...asset,id:'a'.repeat(64)}]},
+    {imageAssets:[{...asset,contentType:'image/svg+xml'}]},
+    {imageAssets:[asset,asset]},
+    {nodes:[args.nodes[0],{...args.nodes[1],imageScaleMode:'CROP'}]},
+    {nodes:[args.nodes[0],{...args.nodes[1],type:'FRAME'}]},
+  ]){
+    assert.ok((await f.command({...args,selectionRevision:2,...invalid})).status>=400);
+  }
+  assert.deepEqual((await f.pull(paired)).data.commands,[]);
+});
+
+test('one layout stages image fills once per asset, keeps editable nodes, and only confirms exact parent and paint receipts',async t=>{
+  const f=await fixture(t),p=plugin(FILE,{images:true}),asset=pngAsset();
+  const selection=p.snapshot();
+  assert.equal(selection.supportsLayoutImages,true);
+  const paired=await f.pair({sessionId:p.id,selection});
+  const queued=await f.command({...imageLayout([asset],[asset.id,asset.id]),sessionId:p.id,selectionRevision:selection.revision});
+  assert.equal(queued.status,202);
+  const [command]=(await f.pull(paired)).data.commands;
+  assert.equal(command.imageAssets.length,1);
+  const actual=await p.execute(command);
+  assert.equal(actual.ok,true,actual.message);
+  const [root,first,second]=actual.data.content.nodes;
+  assert.equal(root.parentId,p.page.id);
+  assert.equal(root.clipsContent,true);
+  assert.equal(first.parentId,root.id);
+  assert.equal(second.parentId,root.id);
+  assert.equal(first.imageId,asset.id);
+  assert.equal(second.imageId,asset.id);
+  assert.equal(first.imageHash,second.imageHash);
+  assert.equal(first.imageScaleMode,'FILL');
+  assert.equal(second.imageScaleMode,'FIT');
+  assert.equal(p.nodes.get(first.id).type,'RECTANGLE');
+  assert.equal(p.nodes.get(first.id).cornerRadius,3);
+  assert.deepEqual(JSON.parse(JSON.stringify(p.nodes.get(first.id).fills)),[{type:'IMAGE',imageHash:first.imageHash,scaleMode:'FILL'}]);
+  assert.equal(p.imageCreations.length,1);
+  assert.equal(p.imageCreations[0].bytes.toString('base64'),asset.base64);
+  assert.equal(p.undos,1);
+  assert.deepEqual(await p.execute(command),actual);
+  assert.equal(p.imageCreations.length,1);
+
+  const send=(result)=>f.request('ack',{fileKey:FILE,sessionId:p.id,results:[result]},{plugin:true,token:paired.token});
+  const changeNode=(position,fields)=>({ ...actual,data:{...actual.data,content:{nodes:actual.data.content.nodes.map((node,index)=>
+    index===position?{...node,...fields}:node)}} });
+  for(const forged of [changeNode(1,{parentId:p.page.id}),changeNode(1,{imageHash:''}),changeNode(1,{imageId:'a'.repeat(64)}),
+    changeNode(1,{imageScaleMode:'FIT'}),changeNode(2,{imageHash:'different-asset-hash'})]){
+    assert.equal((await send(forged)).status,409);
+  }
+  assert.equal((await send({...actual,imageAssets:[asset],data:{...actual.data,raw:asset.base64}})).status,200);
+  const result=await f.request('results/'+command.id+'?'+new URLSearchParams({projectId:1,fileKey:FILE,sessionId:p.id}));
+  assert.deepEqual(result.data.result,actual);
+  assert.ok(!JSON.stringify(result.data).includes(asset.base64));
+  assert.deepEqual((await f.pull(paired)).data.commands,[]);
+});
+
+test('a native image fill mismatch removes the whole staging tree and leaves the existing page intact',async()=>{
+  const p=plugin(FILE,{images:true}),asset=pngAsset();
+  const createRectangle=p.figma.createRectangle;
+  let rectangles=0;
+  p.figma.createRectangle=()=>{
+    const node=createRectangle();
+    if(++rectangles===2){
+      const fills=node.fills;
+      Object.defineProperty(node,'fills',{get(){return fills;},set(){}});
+    }
+    return node;
+  };
+  const command={...imageLayout([asset],[asset.id,asset.id]),id:'image-mismatch',fileKey:FILE,sessionId:p.id,selectionRevision:p.snapshot().revision};
+  const failed=await p.execute(command);
+  assert.equal(failed.ok,false);
+  assert.match(failed.message,/未应用网页图片填充/);
+  assert.deepEqual(failed.changedNodeIds,[]);
+  assert.deepEqual(p.page.children.map(node=>node.id),[p.text.id,p.frame.id]);
+  assert.equal(p.nodes.size,2);
+  assert.equal(p.imageCreations.length,1);
+  assert.equal(p.undos,0);
+});
+
+test('image-heavy pulls stay within the encoded batch budget and release capacity after acknowledgement',async t=>{
+  const f=await fixture(t),assets=Array.from({length:4},(_,suffix)=>pngAsset({pad:510*1024,suffix}));
+  const paired=await f.pair({selection:{...snapshot(),supportsLayoutClipping:true,supportsLayoutImages:true}});
+  const commands=[];
+  for(let n=0;n<4;n++){
+    const queued=await f.command(imageLayout(assets));
+    assert.equal(queued.status,202);
+    commands.push(queued.data.commandId);
+  }
+  assert.equal((await f.command(imageLayout(assets))).status,429);
+  const first=await f.pull(paired);
+  assert.deepEqual(first.data.commands.map(command=>command.id),commands.slice(0,1));
+  assert.ok(Buffer.byteLength(JSON.stringify(first.data))<=4*1024*1024);
+  const [command]=first.data.commands;
+  assert.equal((await f.request('ack',{fileKey:FILE,sessionId:SESSION,results:[receipt(command,{ok:false,changedNodeIds:[]})]},
+    {plugin:true,token:paired.token})).status,200);
+  assert.equal((await f.command(imageLayout(assets))).status,202);
+  const second=await f.pull(paired);
+  assert.deepEqual(second.data.commands.map(command=>command.id),commands.slice(1,2));
+  assert.ok(Buffer.byteLength(JSON.stringify(second.data))<=4*1024*1024);
 });
 
 test('prototype bridge validates a single selected source and requires an exact applied link receipt',async t=>{

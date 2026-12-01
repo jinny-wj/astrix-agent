@@ -278,8 +278,9 @@ function installBridge() {
     }
     const senderURL=new URL(event.senderFrame.url);
     if(method!=='measure'||!canShowSurface(event)||!['/aicode-v2','/figma-workspace.html'].includes(senderURL.pathname))throw new Error('请从设计工作区打开网页捕获。');
-    const {url,width}=input;
+    const {url,width,includeImages=false}=input;
     if(typeof url!=='string'||url.length>2048||!Number.isInteger(width)||width<320||width>1920)throw new Error('请填写有效的公开网页链接和预览宽度。');
+    if(typeof includeImages!=='boolean')throw new Error('网页图片选项无效。');
     requireLocalService();
     if(webCaptureRequest)throw new Error('另一次网页预览仍在读取，请稍候。');
     let release;
@@ -290,14 +291,29 @@ function installBridge() {
       const document=await fetchWebCapturePart('document',{url},signal);
       const captured=await renderWebCapture({...document,width},{signal});
       const stylesheetUrls=captured.stylesheetUrls||[];
-      if(!stylesheetUrls.length){
-        const {stylesheetUrls:_urls,...result}=captured;
-        return {...result,url:document.url};
+      const imageUrls=includeImages?captured.imageUrls||[]:[];
+      const [css,pictures]=await Promise.all([
+        stylesheetUrls.length?fetchWebCapturePart('stylesheets',{url:document.url,urls:stylesheetUrls},signal):{stylesheets:[],skipped:0},
+        imageUrls.length?fetchWebCapturePart('images',{url:document.url,urls:imageUrls},signal):{images:[],skipped:0},
+      ]);
+      const measured=css.stylesheets.length||pictures.images.length
+        ? await renderWebCapture({...document,stylesheets:css.stylesheets,images:pictures.images,width},{signal})
+        : captured;
+      const {stylesheetUrls:_styles,imageUrls:_images,warnings=[],...result}=measured;
+      const usedImages=new Set();
+      function collect(nodes){
+        for(const node of nodes){
+          if(node.imageId)usedImages.add(node.imageId);
+          if(node.children)collect(node.children);
+        }
       }
-      const {stylesheets,skipped}=await fetchWebCapturePart('stylesheets',{url:document.url,urls:stylesheetUrls},signal);
-      const styled=stylesheets.length?await renderWebCapture({...document,stylesheets,width},{signal}):captured;
-      const {stylesheetUrls:_urls,warnings=[],...result}=styled;
-      return {...result,url:document.url,warnings:skipped?[...warnings,'部分网页样式未能读取，预览采用可用样式。']:warnings};
+      collect(result.nodes);
+      const assets=new Map(pictures.images.filter(image=>usedImages.has(image.id)).map(({url:_source,...image})=>[image.id,image]));
+      return {...result,url:document.url,
+        ...(assets.size&&{images:[...assets.values()]}),
+        warnings:[...warnings,...(css.skipped?['部分网页样式未能读取，预览采用可用样式。']:[]),
+          ...(pictures.skipped?['部分网页图片未能读取，预览保留可用图片。']:[])],
+      };
     }catch(error){
       if(signal.aborted)throw new Error(signal.reason?.name==='TimeoutError'?'读取网页超时，请重新预览。':'已取消网页预览。');
       throw error;

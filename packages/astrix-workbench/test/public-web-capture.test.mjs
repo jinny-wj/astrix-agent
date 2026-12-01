@@ -1,20 +1,44 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import {Readable} from 'node:stream';
 import test from 'node:test';
-import {brotliCompressSync,gzipSync} from 'node:zlib';
+import * as zlib from 'node:zlib';
 import {createPublicWebCapture} from '../../../网页端/workbench/server/public-web-capture.mjs';
+import {normalizeCaptureImageAsset} from '../../../网页端/workbench/server/web-capture-images.mjs';
+
+const {brotliCompressSync,deflateSync,gzipSync}=zlib;
 
 const PUBLIC_IPV4={address:'93.184.216.34',family:4};
 const PUBLIC_IPV6={address:'2606:4700::1111',family:6};
 const PRIVATE_IPV4={address:'10.24.30.40',family:4};
 const PAGE_URL='https://capture.example.org/base/index.html';
 const markup='<main>测试设计</main>';
+const PNG=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC','base64');
 const response=(data,headers={},statusCode=200)=>Object.assign(Readable.from([Buffer.from(data)]),{headers,statusCode});
 const html=(data=markup,headers={})=>response(data,{'content-type':'text/html; charset=UTF-8',...headers});
 const css=(data,headers={})=>response(data,{'content-type':'text/css',...headers});
+const raster=(data=PNG,headers={})=>response(data,{'content-type':'image/png',...headers});
 const redirect=location=>response('',{location},302);
 const privateDestination=error=>error.status===400&&error.message.includes('内网');
+const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
+
+function pngChunk(type,data){
+  const chunk=Buffer.alloc(data.length+12);
+  chunk.writeUInt32BE(data.length,0);
+  chunk.write(type,4,'ascii');
+  data.copy(chunk,8);
+  if(zlib.crc32)chunk.writeUInt32BE(zlib.crc32(chunk.subarray(4,-4)),chunk.length-4);
+  return chunk;
+}
+function syntheticPng(width,height,{animated=false}={}){
+  const header=Buffer.alloc(13);
+  header.writeUInt32BE(width,0);header.writeUInt32BE(height,4);header[8]=1;
+  const pixels=Buffer.alloc(height*(1+Math.ceil(width/8)));
+  return Buffer.concat([PNG.subarray(0,8),pngChunk('IHDR',header),
+    ...(animated?[pngChunk('acTL',Buffer.from([0,0,0,2,0,0,0,0]))]:[]),
+    pngChunk('IDAT',deflateSync(pixels)),pngChunk('IEND',Buffer.alloc(0))]);
+}
 
 function fixture({dns={},routes={},lookup,timeoutMs}={}) {
   const lookups=[],requests=[];
@@ -153,4 +177,67 @@ test('CSS enforces the four-file cap and per-file and total decompressed size bu
   const partial=await f.fetchCaptureStylesheets(PAGE_URL,['/too-large.css','/1.css','/2.css','/3.css']);
   assert.equal(partial.stylesheets.length,1,'bytes consumed by the rejected stylesheet count toward the total');
   assert.equal(partial.skipped,3);
+});
+
+test('same-origin raster capture uses pinned anonymous transport and keeps the original image URL identity',async()=>{
+  const f=fixture({routes:{
+    'capture.example.org/base/card.png?v=2':()=>redirect('/assets/card.png'),
+    'capture.example.org/assets/card.png':()=>raster(gzipSync(PNG),{'content-encoding':'gzip','set-cookie':'fixture-ignored'}),
+    'capture.example.org/other.png':()=>redirect('https://other.example.org/skip.png'),
+  }});
+  const result=await f.fetchCaptureImages(PAGE_URL,['card.png?v=2#asset','https://other.example.org/skip.png','/other.png','card.png?v=2','/fifth.png']);
+  const image={id:sha256(PNG),contentType:'image/png',width:1,height:1,base64:PNG.toString('base64')};
+  assert.deepEqual(result,{images:[{url:'https://capture.example.org/base/card.png?v=2',...image}],skipped:4});
+  assert.deepEqual(normalizeCaptureImageAsset(result.images[0]),image);
+  assert.deepEqual(f.requests.map(request=>request.path),['/base/card.png?v=2','/assets/card.png','/other.png']);
+  assert.ok(f.requests.every(request=>request.hostname===PUBLIC_IPV4.address&&request.headers.Accept==='image/png, image/jpeg'&&
+    !Object.hasOwn(request.headers,'Cookie')&&!Object.hasOwn(request.headers,'Authorization')&&!Object.hasOwn(request.headers,'Referer')));
+  assert.ok(f.lookups.every(item=>item.host==='capture.example.org.'));
+});
+
+test('image fetching rejects restricted DNS answers and caller cancellation before making any request',async()=>{
+  const f=fixture({dns:{'capture.example.org.':[PUBLIC_IPV4,PRIVATE_IPV4]}});
+  assert.deepEqual(await f.fetchCaptureImages(PAGE_URL,['/image.png']),{images:[],skipped:1});
+  assert.equal(f.requests.length,0);
+  const pending=fixture({lookup:()=>new Promise(()=>{})});
+  const controller=new AbortController();
+  const reading=pending.fetchCaptureImages(PAGE_URL,['/image.png'],{signal:controller.signal});
+  controller.abort();
+  await assert.rejects(reading,error=>error.name==='AbortError');
+  assert.equal(pending.requests.length,0);
+});
+
+test('skips MIME mismatches, large decoded bodies and images over the aggregate pixel limit',async()=>{
+  const large=syntheticPng(4096,3072),second=syntheticPng(4096,1025),huge=syntheticPng(4097,1);
+  const f=fixture({routes:{
+    'capture.example.org/large.png':()=>raster(large),
+    'capture.example.org/second.png':()=>raster(second),
+    'capture.example.org/normal.png':()=>raster(),
+    'capture.example.org/huge.png':()=>raster(huge),
+    'capture.example.org/expanded.png':()=>raster(gzipSync(Buffer.alloc(512*1024+1)),{'content-encoding':'gzip'}),
+    'capture.example.org/wrong.png':()=>raster(PNG,{'content-type':'image/jpeg'}),
+    'capture.example.org/vector.svg':()=>raster('<svg/>',{'content-type':'image/svg+xml'}),
+  }});
+  const first=await f.fetchCaptureImages(PAGE_URL,['/large.png','/second.png','/normal.png','/huge.png']);
+  assert.deepEqual(first.images.map(({width,height})=>[width,height]),[[4096,3072],[1,1]]);
+  assert.equal(first.skipped,2);
+  assert.deepEqual(await f.fetchCaptureImages(PAGE_URL,['/expanded.png','/wrong.png','/vector.svg']),{images:[],skipped:3});
+});
+
+test('asset normalization verifies actual bytes, hashes, dimensions, MIME and canonical base64',()=>{
+  // The same small 3×2 baseline JPEG used to exercise the chat image reader.
+  const jpeg=Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAACAAMDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAABv/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AIABIIv/2Q==','base64');;
+  const asset=(bytes,contentType,width,height)=>({id:sha256(bytes),contentType,width,height,base64:bytes.toString('base64')});
+  const valid=asset(jpeg,'image/jpeg',3,2);
+  assert.deepEqual(normalizeCaptureImageAsset({...valid,url:'https://capture.example.org/photo.jpg'}),valid);
+  for(const invalid of [{...valid,base64:valid.base64.trimEnd()+'\n'},
+    {...valid,base64:valid.base64.replace(/=+$/,'')},{...valid,id:valid.id.toUpperCase()},
+    {...valid,id:'0'.repeat(64)},{...valid,width:2},{...valid,contentType:'image/png'}]){
+    assert.throws(()=>normalizeCaptureImageAsset(invalid),error=>[400,415].includes(error.status));
+  }
+  const invalidPng=Buffer.from(PNG);invalidPng[50]^=1;
+  if(zlib.crc32)assert.throws(()=>normalizeCaptureImageAsset(asset(invalidPng,'image/png',1,1)),error=>error.status===415);
+  assert.throws(()=>normalizeCaptureImageAsset(asset(syntheticPng(1,1,{animated:true}),'image/png',1,1)),error=>error.status===415);
+  assert.throws(()=>normalizeCaptureImageAsset(asset(Buffer.concat([jpeg,Buffer.from([0xff,0xd9])]),'image/jpeg',3,2)),error=>error.status===415);
+  assert.throws(()=>normalizeCaptureImageAsset({...valid,base64:Buffer.alloc(512*1024+1).toString('base64')}),error=>error.status===413);
 });

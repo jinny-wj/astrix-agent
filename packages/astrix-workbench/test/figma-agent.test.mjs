@@ -13,15 +13,16 @@ import {createChatService} from '../../../网页端/workbench/server/chat.mjs';
 import {createWorkflowService} from '../../../网页端/workbench/server/workflow.mjs';
 import {createOriginalOpenCode,originalBinary} from '../../../网页端/workbench/server/opencode.mjs';
 import {existsSync} from 'node:fs';
+import {createHash} from 'node:crypto';
 
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn){for(let i=0;i<150;i++){const v=await fn();if(v)return v;await pause(5);}throw Error('Figma fixture timed out');}
-async function fixture(t,{initialSelection,prototype=false,...options}={}){
+async function fixture(t,{initialSelection,prototype=false,images=false,...options}={}){
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'m0-figma-agent-')),project={id:1,projectPath:directory};
   const bridge=createFigmaBridge({dataDir:path.join(directory,'data'),port:4317,resolveProject:id=>String(id)==='1'?project:null,commandTimeoutMs:3000,...options});
   const server=http.createServer(async(req,res)=>{try{if(!await bridge.handle(req,res,new URL(req.url,'http://127.0.0.1'))){res.statusCode=404;res.end();}}catch(e){res.statusCode=e.status||500;res.end(JSON.stringify({error:e.message}));}});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const origin='http://127.0.0.1:'+server.address().port;
-  const plugin=createPluginHarness(undefined,{prototype});
+  const plugin=createPluginHarness(undefined,{prototype,images});
   if(initialSelection==='page')plugin.page.selection=[];
   if(initialSelection==='frame')plugin.page.selection=[plugin.frame];
   if(initialSelection==='instance-sublayer'){
@@ -148,6 +149,37 @@ test('invalid capture geometry and changed selection prevent any Bridge write',a
   await assert.rejects(capture.importPreview('1',{previewId:plan.id}),/选区已变化/);
   await assert.rejects(capture.importPreview('1',{previewId:plan.id}),/已提交/);
   assert.equal(f.plugin.undos,0);
+});
+
+test('a webpage crop sends only in-range image layers and preserves independent Figma image fills',async t=>{
+  const f=await fixture(t,{initialSelection:'frame',images:true});
+  const capture=createFigmaWebCapture({workspaceService:f.workspaceService,bridge:f.bridge});
+  const target={...f.context,source:'bridge'};
+  const base64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC';
+  const image={id:createHash('sha256').update(Buffer.from(base64,'base64')).digest('hex'),contentType:'image/png',width:1,height:1,base64};
+  const picture={type:'RECTANGLE',name:'Web picture',x:320,y:190,width:80,height:90,imageId:image.id,imageScaleMode:'FILL'};
+  const measured={...publicWebsite,images:[image],nodes:[...publicWebsite.nodes,picture,{...picture,name:'Outside',x:860}]};
+  await assert.rejects(capture.preview('1',{capture:{...measured,images:[]},target}),/缺少对应的已验证素材/);
+  await assert.rejects(capture.preview('1',{capture:measured,target:{...target,source:'native-link'}}),/运行新版 Astrix Bridge/);
+  const whole=await capture.preview('1',{capture:measured,target});
+  const withoutPictures=await capture.region('1',{previewId:whole.id,region:{x:230,y:96,width:80,height:38}});
+  assert.equal(withoutPictures.images,undefined);
+  const crop=await capture.region('1',{previewId:whole.id,region:{x:348,y:195,width:40,height:45}});
+  assert.deepEqual(crop.images,[image]);
+  assert.equal(f.plugin.undos,0);
+  const result=await capture.importPreview('1',{previewId:crop.id});
+  const root=f.plugin.nodes.get(result.rootId);
+  assert.deepEqual([root.clipsContent,root.width,root.height],[true,40,45]);
+  const reported=result.nodes.filter(node=>node.imageId);
+  assert.equal(reported.length,1);
+  const raster=f.plugin.nodes.get(reported[0].id);
+  assert.equal(raster.parent,root);
+  assert.deepEqual([raster.type,raster.x,raster.width],['RECTANGLE',-28,80]);
+  assert.deepEqual([raster.fills[0].type,raster.fills[0].scaleMode,raster.fills[0].imageHash],['IMAGE','FILL',reported[0].imageHash]);
+  assert.equal(f.plugin.imageCreations.length,1);
+  assert.equal(f.plugin.imageCreations[0].bytes.toString('base64'),base64);
+  assert.equal(f.plugin.undos,1);
+  await assert.rejects(capture.importPreview('1',{previewId:whole.id}),/已提交/);
 });
 
 test('the native web import uses the verified page and accepts only a complete same-file receipt',async()=>{

@@ -6,6 +6,7 @@ import {Transform,Writable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {checkServerIdentity} from 'node:tls';
 import {createBrotliDecompress,createGunzip,createInflate} from 'node:zlib';
+import {captureImageAssetFromBytes,maxCaptureImageBytes,maxCaptureImageCount,maxCaptureImagePixels,maxCaptureImageTotalBytes} from './web-capture-images.mjs';
 
 const MAX_URL_LENGTH=4096;
 const MAX_REDIRECTS=4;
@@ -17,6 +18,8 @@ const REQUEST_TIMEOUT_MS=8000;
 const REDIRECT_STATUSES=new Set([301,302,303,307,308]);
 const RESERVED_SUFFIXES=new Set(['localhost','local','internal','lan','corp','home','onion','test','invalid','example']);
 const LEGACY_PRIVATE_HOST_PREFIX=/^(?:10\.|127\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[0-1])\.)/;
+const contentTypes={html:['text/html','application/xhtml+xml'],css:['text/css'],image:['image/png','image/jpeg']};
+const mimeErrors={html:'该链接未返回 HTML 网页。',css:'该链接未返回 CSS 样式表。',image:'该链接未返回 PNG 或 JPEG 图片。'};
 
 const restricted=new BlockList();
 for(const [address,prefix] of [
@@ -84,7 +87,7 @@ function requestResponse(url,target,kind,signal,request) {
   // Preserve the original HTTP Host and independently verify TLS identity.
   const options={protocol:url.protocol,hostname:target.address,family:target.family,port:secure?443:80,
     path:url.pathname+url.search,method:'GET',agent:false,signal,maxHeaderSize:16*1024,
-    headers:{Host:url.host,Accept:kind==='html'?'text/html, application/xhtml+xml;q=0.9':'text/css',
+    headers:{Host:url.host,Accept:kind==='html'?'text/html, application/xhtml+xml;q=0.9':contentTypes[kind].join(', '),
       'Accept-Encoding':'gzip, br, deflate','User-Agent':'Astrix-WebCapture/1.0'},
     ...(secure?{servername:isIP(host)?'':host,rejectUnauthorized:true,checkServerIdentity:(_peer,cert)=>checkServerIdentity(host,cert)}:{}),
   };
@@ -109,9 +112,9 @@ const decompressors=new Map([['gzip',createGunzip],['br',createBrotliDecompress]
 async function readBody(response,kind,maxBytes,signal,budget) {
   const type=String(response.headers['content-type']??'');
   const mime=type.split(';',1)[0].trim().toLowerCase();
-  if(!(kind==='html'?['text/html','application/xhtml+xml'].includes(mime):mime==='text/css')){
+  if(!contentTypes[kind].includes(mime)){
     response.destroy();
-    throw captureError(415,kind==='html'?'该链接未返回 HTML 网页。':'该链接未返回 CSS 样式表。');
+    throw captureError(415,mimeErrors[kind]);
   }
   const encoding=String(response.headers['content-encoding']??'identity').trim().toLowerCase();
   if(encoding!=='identity'&&!decompressors.has(encoding)){
@@ -123,17 +126,19 @@ async function readBody(response,kind,maxBytes,signal,budget) {
   const decode=decompressors.get(encoding);
   const readers=decode?[limitBytes(maxBytes),decode(),limitBytes(maxBytes,budget)]:[limitBytes(maxBytes,budget)];
   await pipeline(response,...readers,sink,{signal});
-  const body=Buffer.concat(chunks),charset=type.match(/;\s*charset\s*=\s*["']?([a-z\d._:-]+)/i)?.[1];
+  const body=Buffer.concat(chunks);
+  if(kind==='image')return {bytes:body,contentType:mime};
+  const charset=type.match(/;\s*charset\s*=\s*["']?([a-z\d._:-]+)/i)?.[1];
   let decoder;
   try{decoder=new TextDecoder(charset);}catch{decoder=new TextDecoder();}
-  return decoder.decode(body);
+  return {text:decoder.decode(body)};
 }
 
 export function createPublicWebCapture({lookup=dnsLookup,request=optionsRequest,timeoutMs=REQUEST_TIMEOUT_MS}={}) {
   async function download(url,{kind,maxBytes,signal,origin,budget}) {
     let target=url;
     for(let redirects=0;redirects<=MAX_REDIRECTS;redirects++){
-      if(origin&&target.origin!==origin)throw captureError(400,'样式表必须与网页同源。');
+      if(origin&&target.origin!==origin)throw captureError(400,'网页资源必须与网页同源。');
       signal.throwIfAborted();
       const address=await resolveTarget(target,lookup,signal);
       const response=await requestResponse(target,address,kind,signal,request);
@@ -147,7 +152,7 @@ export function createPublicWebCapture({lookup=dnsLookup,request=optionsRequest,
         continue;
       }
       if(!(response.statusCode>=200&&response.statusCode<300)){response.destroy();throw captureError(502,'网页暂不可读取，请确认链接可公开访问。');}
-      return {url:target.href,text:await readBody(response,kind,maxBytes,signal,budget)};
+      return {url:target.href,...await readBody(response,kind,maxBytes,signal,budget)};
     }
   }
   return {
@@ -184,6 +189,30 @@ export function createPublicWebCapture({lookup=dnsLookup,request=optionsRequest,
       signal?.throwIfAborted();
       return {stylesheets,skipped:urls.length-stylesheets.length};
     },
+    async fetchCaptureImages(pageUrl,urls,{signal}={}){
+      signal?.throwIfAborted();
+      const page=parseURL(pageUrl);
+      if(!Array.isArray(urls))throw captureError(400,'图片链接格式无效。');
+      const deadline=AbortSignal.timeout(timeoutMs),scope=signal?AbortSignal.any([signal,deadline]):deadline;
+      const images=[],seen=new Set(),budget={remaining:maxCaptureImageTotalBytes};
+      let pixels=0;
+      for(const value of urls.slice(0,maxCaptureImageCount)){
+        if(!budget.remaining||pixels>=maxCaptureImagePixels||scope.aborted)break;
+        try{
+          const url=parseURL(value,page);
+          if(seen.has(url.href))continue;
+          seen.add(url.href);
+          const {bytes,contentType}=await download(url,{kind:'image',maxBytes:maxCaptureImageBytes,origin:page.origin,signal:scope,budget});
+          const asset=captureImageAssetFromBytes(bytes,contentType);
+          const size=asset.width*asset.height;
+          if(size>maxCaptureImagePixels-pixels)continue;
+          pixels+=size;
+          images.push({url:url.href,...asset});
+        }catch{signal?.throwIfAborted();}
+      }
+      signal?.throwIfAborted();
+      return {images,skipped:urls.length-images.length};
+    },
   };
 }
 
@@ -191,4 +220,4 @@ function optionsRequest(options,onResponse) {
   return (options.protocol==='https:'?httpsRequest:httpRequest)(options,onResponse);
 }
 
-export const {fetchCaptureDocument,fetchCaptureStylesheets}=createPublicWebCapture();
+export const {fetchCaptureDocument,fetchCaptureStylesheets,fetchCaptureImages}=createPublicWebCapture();

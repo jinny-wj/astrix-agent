@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isFigmaLayerId } from './figma-bridge.mjs';
+import { maxCaptureImageCount, maxCaptureImagePixels, maxCaptureImageTotalBytes, normalizeCaptureImageAsset } from './web-capture-images.mjs';
 
 const layerTypes = new Set(['FRAME', 'RECTANGLE', 'TEXT']);
 const fontStyles = { regular: 'Regular', medium: 'Medium', semibold: 'Semi Bold', bold: 'Bold' };
@@ -20,6 +21,21 @@ function paint(value) {
   return value.toLowerCase();
 }
 
+function captureImages(values = []) {
+  if (!Array.isArray(values) || values.length > maxCaptureImageCount) throw fail('网页图片数量超出导入上限');
+  const images = new Map();
+  let bytes = 0, pixels = 0;
+  for (const value of values) {
+    const image = normalizeCaptureImageAsset(value);
+    if (images.has(image.id)) throw fail('网页图片清单包含重复资源');
+    bytes += Buffer.byteLength(image.base64, 'base64');
+    pixels += image.width * image.height;
+    if (bytes > maxCaptureImageTotalBytes || pixels > maxCaptureImagePixels) throw fail('网页图片合计超出导入上限', 413);
+    images.set(image.id, image);
+  }
+  return images;
+}
+
 function captureLayout(value, { region = false } = {}) {
   let url;
   try { url = new URL(value?.url); } catch { throw fail('网页预览缺少有效的网址'); }
@@ -30,6 +46,7 @@ function captureLayout(value, { region = false } = {}) {
   const width = finite(value.width, region ? 1 : 320, 1920);
   const height = finite(value.height, 1, 12000);
   const fill = value.fill === undefined ? '#ffffff' : paint(value.fill);
+  const images = captureImages(value.images), usedImages = new Set();
   const flat = [{ type: 'FRAME', name: '网页 · ' + title, width, height, fill, ...(region && { clipsContent: true }) }];
   let characters = 0;
   function layers(nodes, parentIndex, depth) {
@@ -43,6 +60,15 @@ function captureLayout(value, { region = false } = {}) {
         width: finite(node.width, 0.01, 100000), height: finite(node.height, 0.01, 100000),
         ...(node.fill !== undefined && { fill: paint(node.fill) }),
       };
+      if (node.imageId !== undefined || node.imageScaleMode !== undefined) {
+        if (type !== 'RECTANGLE' || !images.has(node.imageId) || !['FIT', 'FILL'].includes(node.imageScaleMode)) {
+          throw fail('网页图片图层缺少对应的已验证素材');
+        }
+        properties.imageId = node.imageId;
+        properties.imageScaleMode = node.imageScaleMode;
+        delete properties.fill;
+        usedImages.add(node.imageId);
+      }
       if (type === 'TEXT') {
         if (typeof node.text !== 'string' || !node.text.trim() || node.text.length > 2000 || node.text.includes('\0')) {
           throw fail('网页预览中的文字无效');
@@ -70,7 +96,9 @@ function captureLayout(value, { region = false } = {}) {
   const warnings = Array.isArray(value.warnings)
     ? value.warnings.filter(warning => typeof warning === 'string').slice(0, 8).map(warning => warning.slice(0, 200))
     : [];
-  return { url: url.href, title, width, height, fill, nodes, warnings, flat };
+  return { url: url.href, title, width, height, fill, nodes, warnings, flat,
+    ...(usedImages.size && { images: [...usedImages].map(id => images.get(id)) }),
+  };
 }
 
 function captureRegion(bounds, page) {
@@ -115,12 +143,20 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
       !['bridge', 'native-link'].includes(target.source)) throw fail('请先连接要导入的 Figma 页面', 409);
   }
 
-  async function verifyTarget(projectId, target, signal, { fresh = false } = {}) {
+  async function verifyTarget(projectId, target, signal, { fresh = false, requireImages = false } = {}) {
     checkTarget(projectId, target);
     signal?.throwIfAborted();
+    if (requireImages && target.source !== 'bridge') throw fail('请在当前稿件运行新版 Astrix Bridge 保留网页图片', 409);
     if (target.source === 'bridge') {
       const captured = await workspaceService.capture(projectId, target);
       if (captured.pageId !== target.pageId) throw fail('Figma 页面已变更，请重新预览', 409);
+      if (requireImages) {
+        const live = await bridge.getContext(captured);
+        if (live.selectionRevision !== captured.selectionRevision || live.pageId !== captured.pageId) {
+          throw fail('Figma 页面或选区已变更，请重新预览', 409);
+        }
+        if (live.selection?.supportsLayoutImages !== true) throw fail('请在当前稿件重新运行新版 Astrix Bridge 保留网页图片', 409);
+      }
       return { ...captured, source: 'bridge' };
     }
     const targetId = target.targetKind === 'page' ? target.pageId : target.targetNodeIds?.[0];
@@ -156,7 +192,7 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
     const { capture, target } = body || {};
     checkTarget(projectId, target);
     const { flat, ...content } = captureLayout(capture);
-    const verified = await verifyTarget(projectId, target, signal);
+    const verified = await verifyTarget(projectId, target, signal, { requireImages: Boolean(content.images?.length) });
     signal?.throwIfAborted();
     return savePreview({ projectId, target: verified, flat, content, submission: { state: 'ready' }, expiresAt: Date.now() + previewTTL });
   }
@@ -180,7 +216,7 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
     if (original.preview.region) throw fail('请使用原始整页预览重新框选', 409);
     const { bounds, nodes } = captureRegion(body?.region, original.preview);
     const { flat, ...content } = captureLayout({ ...original.preview, width: bounds.width, height: bounds.height, nodes }, { region: true });
-    const target = await verifyTarget(projectId, original.target, signal, { fresh: true });
+    const target = await verifyTarget(projectId, original.target, signal, { fresh: true, requireImages: Boolean(content.images?.length) });
     signal?.throwIfAborted();
     checkUnsubmitted(requirePreview(projectId, id));
     return savePreview({
@@ -206,7 +242,8 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
       dispatched = true;
     };
     try {
-      const target = await verifyTarget(projectId, entry.target, signal, { fresh: true });
+      const imageAssets = entry.preview.images;
+      const target = await verifyTarget(projectId, entry.target, signal, { fresh: true, requireImages: Boolean(imageAssets?.length) });
       const operationSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000);
       let nodes;
       if (target.source === 'bridge') {
@@ -215,7 +252,9 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
           ...(text !== undefined && { characters: text }),
         }));
         beforeWrite();
-        const reply = await bridge.execute({ ...target, type: 'create-layout', nodes: layout, placement: 'after-content', signal: operationSignal });
+        const reply = await bridge.execute({ ...target, type: 'create-layout', nodes: layout,
+          ...(imageAssets?.length && { imageAssets }), placement: 'after-content', signal: operationSignal,
+        });
         const actual = reply?.result;
         if (!reply?.ok || actual?.fileKey !== target.fileKey || actual.sessionId !== target.sessionId) {
           throw fail(typeof reply?.error === 'string' ? reply.error : 'Figma 插件未确认网页导入，请核对原稿', 409);
@@ -235,11 +274,17 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
         nodes = reply.data?.nodes;
       }
       if (!Array.isArray(nodes) || nodes.length !== entry.flat.length || new Set(nodes.map(node => node?.id)).size !== nodes.length ||
-        nodes.some((node, index) => !isFigmaLayerId(node?.id, 200) || node.name !== entry.flat[index].name || node.type !== entry.flat[index].type)) {
+        nodes.some((node, index) => {
+          const expected = entry.flat[index];
+          return !isFigmaLayerId(node?.id, 200) || node.name !== expected.name || node.type !== expected.type ||
+            (expected.imageId && (node.imageId !== expected.imageId || node.imageScaleMode !== expected.imageScaleMode ||
+              typeof node.imageHash !== 'string' || !node.imageHash));
+        })) {
         throw fail('Figma 未返回完整的图层回执，请核对原稿', 502);
       }
       entry.receipt = { acknowledged: true, source: target.source, projectId, fileKey: target.fileKey, pageId: target.pageId,
-        rootId: nodes[0].id, nodes: nodes.map(({ id, name, type }) => ({ id, name, type })) };
+        rootId: nodes[0].id, nodes: nodes.map(({ id, name, type, imageId, imageScaleMode, imageHash }) =>
+          ({ id, name, type, ...(imageId && { imageId, imageScaleMode, imageHash }) })) };
       return entry.receipt;
     } finally {
       // Once dispatched, a disconnect may hide a real Figma write. Only

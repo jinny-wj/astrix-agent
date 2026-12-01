@@ -992,6 +992,9 @@ function webCaptureTargetKey(target){
   return target&&JSON.stringify([target.source,target.projectId,target.fileKey,target.pageId,target.sessionId,
     target.selectionRevision,target.url,target.targetNodeIds]);
 }
+function webCaptureSupportsImages(target){
+  return target?.source==='bridge'&&state.selection?.supportsLayoutImages===true;
+}
 function webCaptureFeedback(text,error=false){
   const status=$('figma-web-capture-feedback');
   status.textContent=text;
@@ -1051,6 +1054,9 @@ function renderWebCaptureControls(){
   $('figma-web-capture-close').disabled=writing;
   $('figma-web-capture-url').disabled=writing;
   $('figma-web-capture-width').disabled=writing;
+  const supportsImages=webCaptureSupportsImages(target);
+  $('figma-web-capture-images').disabled=writing||!supportsImages;
+  $('figma-web-capture-image-note').textContent=supportsImages?'同源 PNG、JPEG':'需要在当前稿件运行新版 Astrix Bridge';
   const previewButton=$('figma-web-capture-preview');
   previewButton.disabled=writing||!target||!available;
   previewButton.textContent=panel.read&&!panel.read.region?'重新预览':'生成预览';
@@ -1073,7 +1079,7 @@ function publicCaptureURL(value){
 function webCapturePaint(value,fallback='transparent'){
   return typeof value==='string'&&/^#[\da-f]{6}(?:[\da-f]{2})?$/i.test(value)?value:fallback;
 }
-function appendWebCaptureNodes(parent,nodes,scale,budget,depth=1){
+function appendWebCaptureNodes(parent,nodes,scale,budget,images,depth=1){
   if(!Array.isArray(nodes)||depth>7)throw Error('网页预览的图层层级无效。');
   for(const node of nodes){
     if(--budget.remaining<0||!['FRAME','RECTANGLE','TEXT'].includes(node?.type)||
@@ -1090,11 +1096,20 @@ function appendWebCaptureNodes(parent,nodes,scale,budget,depth=1){
       layer.style.color=webCapturePaint(node.fill,'#1b2432');
       layer.style.fontSize=px(Number.isFinite(node.fontSize)?Math.max(1,Math.min(1000,node.fontSize)):16);
       layer.style.fontWeight=String(Object.hasOwn(webCaptureFontWeights,node.fontWeight)?webCaptureFontWeights[node.fontWeight]:400);
+    }else if(node.imageId!==undefined){
+      const source=images.get(node.imageId);
+      if(node.type!=='RECTANGLE'||!source||!['FIT','FILL'].includes(node.imageScaleMode))throw Error('网页图片预览缺少对应素材。');
+      const image=document.createElement('img');
+      image.src=source;
+      image.alt='';
+      image.draggable=false;
+      image.style.objectFit=node.imageScaleMode==='FIT'?'contain':'cover';
+      layer.append(image);
     }else{
       layer.style.backgroundColor=webCapturePaint(node.fill);
       if(Number.isFinite(node.cornerRadius))layer.style.borderRadius=px(Math.min(10000,Math.max(0,node.cornerRadius)));
     }
-    if(node.type==='FRAME'&&node.children?.length)appendWebCaptureNodes(layer,node.children,scale,budget,depth+1);
+    if(node.type==='FRAME'&&node.children?.length)appendWebCaptureNodes(layer,node.children,scale,budget,images,depth+1);
     parent.append(layer);
   }
 }
@@ -1114,7 +1129,18 @@ function buildWebCaptureStage(detail,viewport,zoom='fit'){
   stage.style.height=`${detail.height*scale}px`;
   stage.style.backgroundColor=webCapturePaint(detail.fill,'#ffffff');
   const budget={remaining:detail.totalLayers-1};
-  appendWebCaptureNodes(stage,detail.nodes,scale,budget);
+  const assets=detail.images??[];
+  if(!Array.isArray(assets)||assets.length>4)throw Error('网页预览的图片清单无效。');
+  const images=new Map();
+  for(const asset of assets){
+    if(typeof asset?.id!=='string'||!/^[0-9a-f]{64}$/.test(asset.id)||images.has(asset.id)||
+      !['image/png','image/jpeg'].includes(asset.contentType)||typeof asset.base64!=='string'||
+      !asset.base64.length||asset.base64.length>699052||asset.base64.length%4!==0||!/^[A-Za-z0-9+/]+={0,2}$/.test(asset.base64)){
+      throw Error('网页预览的图片数据无效。');
+    }
+    images.set(asset.id,`data:${asset.contentType};base64,${asset.base64}`);
+  }
+  appendWebCaptureNodes(stage,detail.nodes,scale,budget,images);
   if(budget.remaining!==0)throw Error('网页预览的图层数量不匹配。');
   return stage;
 }
@@ -1307,6 +1333,7 @@ async function openWebCapture(){
   if(!await showDialog('figma-web-capture-dialog')){webCapturePanel=null;return;}
   $('figma-web-capture-url').value='';
   $('figma-web-capture-width').value='1280';
+  $('figma-web-capture-images').checked=webCaptureSupportsImages(webCaptureTarget());
   clearWebCapturePreview(panel);
   webCaptureFeedback('');
   renderWebCaptureControls();
@@ -1325,6 +1352,7 @@ async function previewWebCapture(event){
     if(!Number.isInteger(width)||width<320||width>1920)throw Error('捕获宽度须为 320 至 1920 的整数。');
   }catch(error){webCaptureFeedback(error.message,true);renderWebCaptureControls();return;}
   const read={id:crypto.randomUUID(),desktop,controller:new AbortController(),key:webCaptureTargetKey(target),measuring:false};
+  const includeImages=webCaptureSupportsImages(target)&&$('figma-web-capture-images').checked===true;
   panel.read=read;
   const isCurrent=()=>currentWebCaptureRead(panel,read);
   webCaptureFeedback('正在读取网页布局…');
@@ -1335,7 +1363,7 @@ async function previewWebCapture(event){
       if(!isCurrent())return;
     }
     read.measuring=true;
-    const capture=await desktop.measure({id:read.id,url,width});
+    const capture=await desktop.measure({id:read.id,url,width,...(includeImages&&{includeImages:true})});
     read.measuring=false;
     if(!isCurrent())return;
     await persistTail;
@@ -1358,11 +1386,24 @@ async function previewWebCapture(event){
 }
 function verifiedWebCaptureReceipt(value,preview){
   const {target,detail}=preview;
-  return value?.acknowledged===true&&value.source===target.source&&String(value.projectId)===String(target.projectId)&&
+  const matches=value?.acknowledged===true&&value.source===target.source&&String(value.projectId)===String(target.projectId)&&
     value.fileKey===target.fileKey&&value.pageId===target.pageId&&isReferenceNodeId(value.rootId)&&
     Array.isArray(value.nodes)&&value.nodes.length===detail.totalLayers&&value.nodes[0]?.id===value.rootId&&
     value.nodes[0].type==='FRAME'&&value.nodes.every(node=>isReferenceNodeId(node?.id)&&typeof node.name==='string'&&
       ['FRAME','RECTANGLE','TEXT'].includes(node.type))&&new Set(value.nodes.map(node=>node.id)).size===value.nodes.length;
+  if(!matches)return false;
+  const expectedImages=[];
+  function collect(nodes){
+    for(const node of nodes){
+      if(node.imageId)expectedImages.push(node);
+      if(node.children)collect(node.children);
+    }
+  }
+  collect(detail.nodes);
+  const importedImages=value.nodes.filter(node=>node.imageId);
+  return importedImages.length===expectedImages.length&&importedImages.every((node,index)=>
+    node.type==='RECTANGLE'&&node.imageId===expectedImages[index].imageId&&node.imageScaleMode===expectedImages[index].imageScaleMode&&
+    typeof node.imageHash==='string'&&node.imageHash.length>0);
 }
 async function importWebCapture(){
   const panel=webCapturePanel,preview=panel?.preview;
@@ -1379,7 +1420,8 @@ async function importWebCapture(){
     if(!verifiedWebCaptureReceipt(reply,preview))throw Error('未收到与当前导入目标匹配的图层回执。');
     panel.receipt=reply;
     const name=reply.nodes[0].name||reply.rootId;
-    webCaptureFeedback(`Figma 已确认在「${preview.detail.pageName}」创建「${name}」，共 ${reply.nodes.length} 个图层。`);
+    const imageCount=reply.nodes.filter(node=>node.imageId).length;
+    webCaptureFeedback(`Figma 已确认在「${preview.detail.pageName}」创建「${name}」，共 ${reply.nodes.length} 个图层${imageCount?`，其中 ${imageCount} 个图片图层`:''}。`);
   }catch(error){
     if(panel===webCapturePanel&&!disposed){
       const detail=error.name==='TimeoutError'?'等待写入回执超时。':`${error.message} `;
@@ -1412,7 +1454,7 @@ $('figma-web-capture-region-form').oninput=()=>{
   renderWebCaptureControls();
 };
 $('figma-web-capture-region-form').onsubmit=previewWebCaptureRegion;
-for(const id of ['figma-web-capture-url','figma-web-capture-width'])$(id).oninput=()=>{
+for(const id of ['figma-web-capture-url','figma-web-capture-width','figma-web-capture-images'])$(id).oninput=()=>{
   const panel=webCapturePanel;
   if(!panel||panel.writing)return;
   cancelWebCaptureRead(panel);

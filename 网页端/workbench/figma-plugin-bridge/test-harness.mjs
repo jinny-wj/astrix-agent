@@ -1,8 +1,9 @@
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
+import {createHash} from 'node:crypto';
 const source=await fs.readFile(new URL('./code.js',import.meta.url),'utf8');
-export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false,annotations=false}={}){
-  const nodes=new Map(),messages=[],loadedFonts=[],documentWrites={relaunchData:0,createFrame:0,createText:0,commitUndo:0};let counter=0,undos=0;
+export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false,annotations=false,images=false}={}){
+  const nodes=new Map(),messages=[],loadedFonts=[],imageCreations=[],documentWrites={relaunchData:0,createFrame:0,createText:0,commitUndo:0};let counter=0,undos=0;
   const page={id:'0:1',type:'PAGE',name:'Page 1',selection:[],children:[],appendChild(node){if(node.parent?.children)node.parent.children=node.parent.children.filter(value=>value!==node);node.parent=this;this.children.push(node);}};
   function remove(){
     for(const child of [...this.children])child.remove();
@@ -29,10 +30,22 @@ export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),p
   }
   const text=make('TEXT','1:1'),frame=make('FRAME','1:2');page.appendChild(text);page.appendChild(frame);page.selection=[text];
   const figma={fileKey,mixed:Symbol('mixed'),root:{name:'Real file fixture',setRelaunchData(){documentWrites.relaunchData++}},currentPage:page,showUI(){},ui:{postMessage(value){messages.push(value)}},on(){},notify(){},viewport:{scrollAndZoomIntoView(){}},base64Encode:value=>Buffer.from(value).toString('base64'),clientStorage:{async getAsync(key){return storage.get(key)},async setAsync(key,value){storage.set(key,value)},async deleteAsync(key){storage.delete(key)}},async getNodeByIdAsync(id){return id===page.id?page:nodes.get(id)},async loadFontAsync(font){loadedFonts.push(font)},createFrame:()=>create('FRAME','createFrame'),createRectangle:()=>create('RECTANGLE','createRectangle'),createText:()=>create('TEXT','createText'),commitUndo(){undos++;documentWrites.commitUndo++},async setCurrentPageAsync(value){figma.currentPage=value}};
+  if(images){
+    figma.base64Decode=value=>Uint8Array.from(Buffer.from(value,'base64'));
+    figma.createImage=bytes=>{
+      const hash=createHash('sha1').update(bytes).digest('hex');
+      imageCreations.push({hash,bytes:Buffer.from(bytes)});
+      return figma.getImageByHash(hash);
+    };
+    figma.getImageByHash=hash=>{
+      const image=imageCreations.find(value=>value.hash===hash);
+      return image?{hash,async getBytesAsync(){return Uint8Array.from(image.bytes);}}:null;
+    };
+  }
   const context=vm.createContext({figma,__html__:'',setTimeout(){},console});new vm.Script(source+'\nglobalThis.testBridge={executeCommand,selectionSnapshot,publishSelection,id:BRIDGE_SESSION_ID};').runInContext(context);
   const bridge=context.testBridge;const snapshot=()=>JSON.parse(JSON.stringify(bridge.selectionSnapshot()));
   const execute=async command=>JSON.parse(JSON.stringify(await bridge.executeCommand(command)));
-  return {figma,nodes,text,frame,page,messages,loadedFonts,storage,documentWrites,snapshot,execute,publish:()=>bridge.publishSelection(),id:bridge.id,get undos(){return undos;}};
+  return {figma,nodes,text,frame,page,messages,loadedFonts,imageCreations,storage,documentWrites,snapshot,execute,publish:()=>bridge.publishSelection(),id:bridge.id,get undos(){return undos;}};
 }
 
 /** Runs the actual plugin iframe script against a caller's real local HTTP
