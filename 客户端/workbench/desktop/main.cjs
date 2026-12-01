@@ -206,6 +206,9 @@ function installBridge() {
     if(method==='hide'){if(activeSurface==='figma'){activeSurface='none';surfaceRequest++;}return figmaHost.hide();}
     if(method==='updateBounds')return figmaHost.updateBounds(value);
     if(method==='getStatus')return figmaHost.status();
+    if(method==='getAccountStatus')return figmaHost.getStatus();
+    if(method==='login')return figmaHost.login();
+    if(method==='createDraft')return figmaHost.createDraft();
     if(method==='openExternal')return figmaHost.openExternal(typeof value==='string'?value:value?.url);
     if(method==='revealBridgePlugin')return figmaHost.revealBridgePlugin(value||{});
     throw new Error('Unsupported Figma host operation');

@@ -23,7 +23,26 @@ export function extractPrompt(body) {
 }
 
 export function createChatService({getModelConfig,files,getWorkspace,dataDir,getFigmaIntegration}) {
-  const active=new Map();
+  const active=new Map(),figmaApprovals=new Map();
+  function waitForFigmaApproval({sessionId,projectId,change,signal,send}){
+    signal.throwIfAborted();
+    return new Promise((resolve,reject)=>{
+      const id=randomUUID();
+      const finish=error=>{
+        if(!figmaApprovals.delete(id))return;
+        clearTimeout(timer);
+        signal.removeEventListener('abort',aborted);
+        send({type:'CUSTOM',name:'local-figma-approval-closed',value:{id}});
+        if(error)reject(error);
+        else resolve();
+      };
+      const aborted=()=>finish(signal.reason||Error('已停止 Figma 修改'));
+      const timer=setTimeout(()=>finish(Error('等待 Figma 写入确认超时，本次修改没有执行')),45_000);
+      figmaApprovals.set(id,{sessionId,projectId,answer:approved=>finish(approved?null:Error('用户拒绝了本轮 Figma 修改，不要重试写入'))});
+      signal.addEventListener('abort',aborted,{once:true});
+      send({type:'CUSTOM',name:'local-figma-approval',value:{id,sessionId,projectId,...change}});
+    });
+  }
   const conversations=createConversationStore(dataDir);
   const original=dataDir&&getWorkspace?createOriginalOpenCode({dataDir,getWorkspace}):null;
   let workflowService;
@@ -46,7 +65,7 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
     throw conversationError('需求预检结果无效，任务尚未执行',502);
   }
   async function handleConversationRoute(req,res,url,body,api){
-    const match=/^\/__local\/conversations\/([-a-zA-Z0-9_]{1,128})(\/cancel)?$/.exec(url.pathname);
+    const match=/^\/__local\/conversations\/([-a-zA-Z0-9_]{1,128})(?:\/(cancel|figma-approval))?$/.exec(url.pathname);
     if(!match)return false;
     const send=(value,status=200)=>{res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify(value));return true;};
     if(req.method!==(match[2]?'POST':'GET'))return send({error:'Method not allowed'},405);
@@ -54,7 +73,14 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
     if(!api.findSession(match[1])||!record)return send({error:'会话不存在'},404);
     const projectId=body.projectId??url.searchParams.get('projectId');
     if(projectId!==null&&projectId!==undefined&&String(record.projectId??'')!==String(projectId))return send({error:'会话不属于指定项目'},409);
-    if(match[2]){active.get(match[1])?.abort({code:'USER_CANCELLED'});record.status='cancelled';record.pending=null;conversations.write(record);}
+    if(match[2]==='figma-approval'){
+      const pending=figmaApprovals.get(body.id);
+      if(!pending||pending.sessionId!==match[1]||String(pending.projectId)!==String(projectId))return send({error:'该写入确认已结束或不在当前会话'},409);
+      if(typeof body.approved!=='boolean')return send({error:'请选择允许或拒绝'},400);
+      pending.answer(body.approved);
+      return send({ok:true});
+    }
+    if(match[2]==='cancel'){active.get(match[1])?.abort({code:'USER_CANCELLED'});record.status='cancelled';record.pending=null;conversations.write(record);}
     return send(conversationSnapshot(record,api.state.messages[record.sessionId]||[]));
   }
   async function respond(prompt,history=[],onTool=()=>{},signal,options={}) {
@@ -63,7 +89,18 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
       return '【本地界面演示】已收到你的消息，项目与会话会保存在本机。当前尚未连接 AI 模型，所以这条回复不是模型生成的。\n\n请打开“本地设置”，填写模型服务地址与模型名，然后切换为真实模型模式。';
     }
     let figmaScope;
-    if(options.figmaContext){const integration=getFigmaIntegration?.();if(!integration)throw new Error('真实 Figma 桥接服务尚未初始化');figmaScope=await createFigmaAgentScope({...integration,projectId:options.projectId,context:options.figmaContext,allowWrite:Boolean(config.allowFigmaWriteTools),signal});}
+    if(options.figmaContext){
+      const integration=getFigmaIntegration?.();
+      if(!integration)throw new Error('真实 Figma 桥接服务尚未初始化');
+      const mode=options.figmaContext.writeMode,confirm=mode==='ask_each_time'?options.confirmFigmaWrite:undefined;
+      const allowWrite=Boolean(config.allowFigmaWriteTools)&&(mode===undefined||mode==='allow_all'||Boolean(confirm));
+      const scopeOptions={projectId:options.projectId,context:options.figmaContext,readPreview:options.figmaReadPreview,
+        allowWrite,confirmWrite:confirm,canWrite:()=>getModelConfig().allowFigmaWriteTools===true,onWrite:options.onFigmaWrite,signal};
+      if(options.figmaContext.source==='native-link'){
+        if(!integration.nativeAgent)throw new Error('当前工作区无法使用 Figma 图层链接写入');
+        figmaScope=await integration.nativeAgent.createScope(scopeOptions);
+      }else figmaScope=await createFigmaAgentScope({...integration,...scopeOptions});
+    }
     if(options.workflow==='multi'||config.workflow==='multi')return (await getWorkflow()).respond({prompt,history,onTool,signal,...options,figmaScope});
     if(config.mode!=='codex'&&config.engine==='original-opencode'){
       if(!original)throw new Error('原版引擎未初始化，请重新启动本地服务');
@@ -124,11 +161,35 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
       res.write(`data: ${JSON.stringify({type:'CUSTOM',name:'local-conversation',value:conversationSnapshot(record)})}\n\n`);
       res.end();return;
     }
-    if(turn.requestId){record.requests.push({id:turn.requestId,fingerprint:turn.fingerprint,state:'running',events:[]});record.requests=record.requests.slice(-32);}
-    conversations.write(record);
+    const capturedFigma=record.task.context.figmaContext;
+    let figmaReadPreview;
     const controller=new AbortController();active.set(sessionId,controller);
     res.on('close',()=>{if(!res.writableEnded)controller.abort({code:'TRANSPORT_CLOSED'});});
-    const user=api?.appendMessage(sessionId,{messageRole:'user',messageContent:prompt,messageContext:{attachmentContext:body.attachmentContext||{}}});
+    try{
+      if(capturedFigma?.source==='native-link'&&capturedFigma.readOnly===true){
+        figmaReadPreview=await getFigmaIntegration?.().readPreview?.(req,res,record.projectId,capturedFigma.targetNodeIds?.[0],controller.signal);
+        if(!figmaReadPreview)throw conversationError('当前 Figma 图层引用无法验证，请重新选择',409);
+        if(res.destroyed){active.delete(sessionId);return;}
+      }
+      if(turn.requestId){record.requests.push({id:turn.requestId,fingerprint:turn.fingerprint,state:'running',events:[]});record.requests=record.requests.slice(-32);}
+      conversations.write(record);
+    }catch(error){
+      active.delete(sessionId);
+      throw error;
+    }
+    const figma=body.figmaContext,ids=Array.isArray(figma?.targetNodeIds)?new Set(figma.targetNodeIds):new Set();
+    // References are display data. The active Figma scope revalidates targets
+    // against the plugin selection or the current file and link.
+    const references=Array.isArray(figma?.references)?figma.references.slice(0,100).filter(node=>
+      node&&typeof node.name==='string'&&typeof node.id==='string'&&ids.has(node.id)).map(node=>{
+        const name=node.name.slice(0,160);
+        return {contextType:'design_figma',label:name,value:node.id,icon:'/branding/astrix-dock.png',
+          data:{astrixReference:true,fileKey:figma.fileKey,nodeId:node.id,name,
+            ...(figma.source==='native-link'?{source:'native-link'}:{})}};
+      }):[];
+    const user=api?.appendMessage(sessionId,{messageRole:'user',messageContent:prompt,messageContext:{
+      attachmentContext:body.attachmentContext||{},...(references.length?{design_figma:references}:{})
+    }});
     const runId=randomUUID(),messageId=randomUUID();
     res.writeHead(200,{'content-type':'text/event-stream; charset=utf-8','cache-control':'no-cache','connection':'keep-alive'});
     const messageEvents=[];
@@ -152,7 +213,21 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
         record.status='ready';
         text='【本地界面演示】需求信息已保存。当前尚未配置模型，任务没有执行；配置后可在同一会话发送“继续”。';
       }else{
-        text=await respond(resolvedTaskPrompt(record.task),history,tool=>send({type:'CUSTOM',name:'local-tool',value:tool}),controller.signal,{sessionId,workspace,projectId:record.projectId,figmaContext:record.task.context.figmaContext,onText,workflow:record.task.context.workflow,onStep:step=>send({type:'CUSTOM',name:'local-workflow',value:step})});
+        let figmaWriteQueue=Promise.resolve(),writeRefused=false;
+        const confirmFigmaWrite=(change,signal)=>{
+          const confirmation=figmaWriteQueue.then(async()=>{
+            if(writeRefused)throw Error('本轮 Figma 写入确认已结束');
+            try{await waitForFigmaApproval({sessionId,projectId:record.projectId,change,signal,send});}
+            catch(error){writeRefused=true;throw error;}
+          });
+          figmaWriteQueue=confirmation.catch(()=>{});
+          return confirmation;
+        };
+        text=await respond(resolvedTaskPrompt(record.task),history,tool=>send({type:'CUSTOM',name:'local-tool',value:tool}),controller.signal,{
+          sessionId,workspace,projectId:record.projectId,figmaContext:record.task.context.figmaContext,figmaReadPreview,confirmFigmaWrite,onText,
+          onFigmaWrite:value=>send({type:'CUSTOM',name:'local-figma-written',value}),
+          workflow:record.task.context.workflow,onStep:step=>send({type:'CUSTOM',name:'local-workflow',value:step}),
+        });
         controller.signal.throwIfAborted();record.status='completed';
       }
       if(!streamedText)for(const delta of text.match(/.{1,48}/gs)||[]) onText(delta);

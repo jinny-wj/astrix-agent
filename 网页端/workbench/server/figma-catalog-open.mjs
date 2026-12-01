@@ -1,4 +1,4 @@
-import {normalizeFigmaWorkspaceURL} from './figma-workspace.mjs';
+import {figmaWorkspaceRoute,normalizeFigmaWorkspaceURL} from './figma-workspace.mjs';
 
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
 const accountId=value=>typeof value==='string'&&value.length>0&&value.length<=256&&!/[\u0000-\u001f\u007f]/.test(value)?value:null;
@@ -61,10 +61,7 @@ export function createFigmaCatalogOpen({api,workspace,resolveFile}) {
       requireLive(request,response);
       const selected=api.selectWorkspace(project.projectPath,{projectId:project.id});
       if(!selected.success)throw fail('本地项目目录不可用，请重新打开设计文件',409);
-      const params=new URLSearchParams({id:String(project.id),mode:'spark',autoOpenFigma:'true'});
-      const session=project.latestSessionId&&api.findSession(project.latestSessionId);
-      if(session&&String(session.projectId)===String(project.id))params.set('sessionId',session.id);
-      return {projectId:project.id,file:{key:target.fileKey,name:file.name,url:target.url},route:'/aicode-v2?'+params};
+      return {projectId:project.id,file:{key:target.fileKey,name:file.name,url:target.url},route:figmaWorkspaceRoute(api,project)};
     });
     openings.set(key,operation);
     try{const result=await operation;requireLive(request,response);return result;}finally{if(openings.get(key)===operation)openings.delete(key);}

@@ -25,32 +25,69 @@ test('account and model buttons stay separate from the mode switch and wrap on a
   }
 });
 
-function homeHarness({desktop=false,session={configured:true,authenticated:false},respond}={}) {
+function homeHarness({desktop=false,figmaWeb,catalogReady=true,session={configured:true,authenticated:false},respond}={}) {
   const nodes=new Map(),opens=[],listeners=new Map(),documentListeners=new Map(),intervals=new Map(),calls=[];
   let intervalId=0,current=session,responder=respond;
+  let oauthMount=null,onMutation;
+  const parent=()=>({appendChild(node){node.parentNode=this;nodes.set(node.id,node);}});
+  const body=parent(),mount=()=>{oauthMount=parent();};
+  if(catalogReady)mount();
   const model={style:{},getBoundingClientRect:()=>({width:98,height:36}),onclick(){}};nodes.set('astrix-api-entry',model);
-  const document={documentElement:{},visibilityState:'visible',getElementById:id=>nodes.get(id),querySelector:()=>({getBoundingClientRect:()=>({left:1180,right:1325,top:28,bottom:64,width:145,height:36})}),
+  const document={documentElement:{},visibilityState:'visible',getElementById:id=>nodes.get(id),querySelector:selector=>selector==='[data-astrix-figma-oauth-mount]'?oauthMount:({getBoundingClientRect:()=>({left:1180,right:1325,top:28,bottom:64,width:145,height:36})}),
     addEventListener:(name,fn)=>documentListeners.set(name,fn),
-    createElement:()=>({style:{},dataset:{},setAttribute(name,value){this[name]=value;},appendChild:node=>nodes.set(node.id,node),getBoundingClientRect:()=>({width:110,height:36})}),body:{appendChild:node=>nodes.set(node.id,node)}};
+    createElement:()=>({style:{},dataset:{},setAttribute(name,value){this[name]=value;},appendChild:node=>{if(node.id)nodes.set(node.id,node);},getBoundingClientRect:()=>({width:110,height:36})}),body};
   const location={pathname:'/home',search:''};
   const request=(url,options)=>{calls.push({url,options});return responder?responder(url,options):Response.json(current);};
-  const context={document,location,innerWidth:1440,URLSearchParams,AbortController,AbortSignal,window:{fetch:request,m0LocalDesktop:desktop?{isDesktop:true}:undefined,open:(...args)=>{opens.push(args);return null;}},
+  const context={document,location,innerWidth:1440,URLSearchParams,AbortController,AbortSignal,window:{fetch:request,m0LocalDesktop:desktop?{isDesktop:true}:undefined,m0LocalFigma:figmaWeb,open:(...args)=>{opens.push(args);return null;}},
     setInterval:fn=>{const id=++intervalId;intervals.set(id,fn);return id;},clearInterval:id=>intervals.delete(id),
-    MutationObserver:class{observe(){}},ResizeObserver:class{observe(){}},requestAnimationFrame:fn=>fn(),addEventListener:(name,fn)=>listeners.set(name,fn)};
+    MutationObserver:class{constructor(fn){onMutation=fn;}observe(){}},ResizeObserver:class{observe(){}},requestAnimationFrame:fn=>fn(),addEventListener:(name,fn)=>listeners.set(name,fn)};
   const source=fs.readFileSync(new URL('../../../网页端/workbench/frontend-tools/home-connections.js',import.meta.url),'utf8').replaceAll('export function ','function ');
   vm.runInNewContext(source,context);context.installHomeFigmaConnection();
   const settle=async()=>{for(let i=0;i<6;i++)await new Promise(resolve=>setImmediate(resolve));};
   return {nodes,opens,calls,listeners,documentListeners,intervals,document,location,context,settle,
-    button:nodes.get('astrix-figma-entry'),account:nodes.get('astrix-figma-account-status'),model,
+    button:nodes.get('astrix-figma-entry'),account:nodes.get('astrix-figma-account-status'),model,body,
+    get oauthMount(){return oauthMount;},mountCatalog(){mount();onMutation();},
     setSession:value=>{current=value;responder=null;},setResponder:value=>{responder=value;},
     async tick(){for(const fn of intervals.values())fn();await settle();}};
 }
 
+test('the only desktop header Figma action signs into the canvas and REST authorization mounts in the catalog',async()=>{
+  let state='signed-out',finishLogin,attempts=0;
+  const native={getStatus:async()=>({state}),login:()=>{attempts++;return new Promise(resolve=>{finishLogin=resolve;});}};
+  const browser=homeHarness({figmaWeb:native});await browser.settle();
+  assert.equal(browser.nodes.has('astrix-figma-web-status'),false);
+  assert.equal(browser.nodes.has('astrix-figma-oauth-entry'),false);
+  const h=homeHarness({desktop:true,figmaWeb:native,catalogReady:false,session:{configured:false,authenticated:false}});await h.settle();
+  const web=h.button,status=h.nodes.get('astrix-figma-web-status');
+  assert.equal(web['aria-label'],'连接 Figma');assert.equal(web.parentNode,h.body);
+  assert.equal(h.nodes.has('astrix-figma-web-entry'),false);
+  assert.equal(h.nodes.has('astrix-figma-oauth-entry'),false);
+  assert.equal(status.textContent,'未登录');assert.equal(h.account.textContent,'待配置');
+  const signingIn=web.onclick();await web.onclick();
+  assert.equal(attempts,1);assert.equal(status.textContent,'等待登录');assert.equal(web.disabled,true);
+  state='signed-in';finishLogin({state});await signingIn;
+  assert.equal(status.textContent,'已登录');assert.equal(web.disabled,false);assert.equal(h.account.textContent,'待配置');
+  assert.equal(h.opens.length,0);
+  h.mountCatalog();const oauth=h.nodes.get('astrix-figma-oauth-entry');
+  assert.equal(oauth.parentNode,h.oauthMount);assert.equal(oauth['aria-label'],'授权读取文件');
+  oauth.onclick();assert.deepEqual(h.opens[0],[figmaOAuthStartPath(true),'_blank']);
+  state='unknown';h.listeners.get('focus')();await h.settle();assert.equal(status.textContent,'待确认');
+  h.location.pathname='/aicode-v2';h.listeners.get('popstate')();assert.equal(web.hidden,true);assert.equal(oauth.hidden,true);
+});
+
+test('an older desktop without the native login reports unavailable without substituting OAuth',async()=>{
+  const h=homeHarness({desktop:true});await h.settle();
+  assert.equal(h.button.disabled,true);assert.equal(h.nodes.get('astrix-figma-web-status').textContent,'状态不可用');
+  await h.button.onclick();assert.equal(h.opens.length,0);
+  assert.equal(h.nodes.get('astrix-figma-oauth-entry')['aria-label'],'授权读取文件');
+});
+
 test('actual home button starts OAuth synchronously and leaves model action and native handoff intact',async()=>{
   for(const desktop of [false,true]){
     const h=homeHarness({desktop});await h.settle();
-    const action=h.model.onclick;h.context.installHomeFigmaConnection();assert.equal(h.nodes.size,3);assert.equal(h.intervals.size,1);
-    h.button.onclick();assert.equal(h.opens.length,1);assert.deepEqual(h.opens[0],[figmaOAuthStartPath(desktop),'_blank']);
+    const oauth=desktop?h.nodes.get('astrix-figma-oauth-entry'):h.button;
+    const action=h.model.onclick;h.context.installHomeFigmaConnection();assert.equal(h.nodes.get(oauth.id),oauth);assert.equal(h.intervals.size,1);
+    oauth.onclick();assert.equal(h.opens.length,1);assert.deepEqual(h.opens[0],[figmaOAuthStartPath(desktop),'_blank']);
     await h.settle();assert.equal(h.account.textContent,'等待授权');
     assert.equal(h.model.onclick,action);
     h.location.pathname='/aicode-v2';h.listeners.get('popstate')();assert.equal(h.button.hidden,true);

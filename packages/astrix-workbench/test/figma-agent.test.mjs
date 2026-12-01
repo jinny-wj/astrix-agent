@@ -15,19 +15,22 @@ import {existsSync} from 'node:fs';
 
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn){for(let i=0;i<150;i++){const v=await fn();if(v)return v;await pause(5);}throw Error('Figma fixture timed out');}
-async function fixture(t,options={}){
+async function fixture(t,{initialSelection,...options}={}){
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'m0-figma-agent-')),project={id:1,projectPath:directory};
   const bridge=createFigmaBridge({dataDir:path.join(directory,'data'),port:4317,resolveProject:id=>String(id)==='1'?project:null,commandTimeoutMs:3000,...options});
   const server=http.createServer(async(req,res)=>{try{if(!await bridge.handle(req,res,new URL(req.url,'http://127.0.0.1'))){res.statusCode=404;res.end();}}catch(e){res.statusCode=e.status||500;res.end(JSON.stringify({error:e.message}));}});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const origin='http://127.0.0.1:'+server.address().port;
-  const plugin=createPluginHarness(),ui=await createPluginUiHarness({plugin,baseUrl:origin});
+  const plugin=createPluginHarness();
+  if(initialSelection==='page')plugin.page.selection=[];
+  if(initialSelection==='frame')plugin.page.selection=[plugin.frame];
+  const ui=await createPluginUiHarness({plugin,baseUrl:origin});
   const code=await(await fetch(origin+'/__local/figma/bridge/pair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'create',projectId:1})})).json();await ui.pair(code.code);
   const live=await until(async()=>{try{return await bridge.getContext({projectId:1,fileKey:plugin.figma.fileKey,sessionId:plugin.id})}catch{}});
   const workspaceService=createFigmaWorkspace({bridge,api:{findProject:()=>project,save(){}},canvas:{target:async id=>({projectId:Number(id),files:{}})},port:4317});
   await workspaceService.set(1,{url:'https://www.figma.com/design/'+plugin.figma.fileKey+'/Fixture'});
   let pumping=false,paused=false;const timer=setInterval(async()=>{if(pumping||paused)return;pumping=true;try{await ui.tick()}finally{pumping=false}},8);
   t.after(async()=>{clearInterval(timer);while(pumping)await pause(5);bridge.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await fs.rm(directory,{recursive:true,force:true});});
-  const context={...live,targetNodeIds:live.nodes.map(n=>n.id)};
+  const context={...live,targetNodeIds:live.nodes.map(n=>n.id),...(initialSelection&&{targetKind:initialSelection==='page'?'page':'selection'})};
   return {directory,bridge,workspaceService,project,plugin,ui,context,origin,async pausePump(){paused=true;while(pumping)await pause(2);},resumePump(){paused=false;},scope:allowWrite=>createFigmaAgentScope({bridge,workspaceService,projectId:1,context,allowWrite})};
 }
 async function model(t,handler){const requests=[],server=http.createServer(async(req,res)=>{const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks));requests.push(body);let message;try{message=await handler(body)}catch(error){message={role:'assistant',content:'test error: '+error.message};}res.writeHead(200,{'content-type':body.stream?'text/event-stream':'application/json'});const base={id:'figma-test',object:'chat.completion',created:1,model:body.model,usage:{prompt_tokens:10,completion_tokens:10,total_tokens:20}};if(body.stream){res.end('data: '+JSON.stringify({...base,choices:[{index:0,delta:message,finish_reason:null}]})+'\n\ndata: '+JSON.stringify({...base,choices:[{index:0,delta:{},finish_reason:message.tool_calls?'tool_calls':'stop'}]})+'\n\ndata: [DONE]\n\n');}else res.end(JSON.stringify({...base,choices:[{index:0,message,finish_reason:message.tool_calls?'tool_calls':'stop'}]}));});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});return {requests,baseUrl:'http://127.0.0.1:'+server.address().port+'/v1',mode:'compatible',model:'figma-test',allowWriteTools:false,allowFigmaWriteTools:true};}
@@ -45,6 +48,45 @@ test('Agent writes use native receipts, continue after their own revision and re
   await f.workspaceService.set(1,{url:'https://www.figma.com/design/OtherFile_456'});await assert.rejects(scope.call('figma_get_context',{}),/切换 Figma/);
 });
 
+test('a write approval cannot retarget a layer after the live selection changes',async t=>{
+  const f=await fixture(t);
+  let shown,approve;
+  const awaiting=new Promise(resolve=>{shown=resolve;});
+  const scope=await createFigmaAgentScope({
+    bridge:f.bridge,workspaceService:f.workspaceService,projectId:1,context:f.context,allowWrite:true,
+    confirmWrite:change=>new Promise(resolve=>{approve=resolve;shown(change);}),
+  });
+  const writing=scope.call('figma_update_nodes',{updates:[{nodeId:'1:1',text:'approved but stale'}]});
+  const rejected=assert.rejects(writing,/选区已变化/);
+  const plan=await awaiting;
+  assert.equal(plan.targets[0].name,f.plugin.text.name);
+  assert.equal(f.plugin.text.characters,'Initial');
+  f.plugin.page.selection=[f.plugin.frame];
+  f.plugin.figma.ui.postMessage({type:'selection-snapshot',snapshot:f.plugin.snapshot()});
+  await until(async()=> (await f.bridge.getContext(f.context)).nodes[0]?.id===f.plugin.frame.id);
+  approve();
+  await rejected;
+  assert.equal(f.plugin.text.characters,'Initial');
+  assert.equal(f.plugin.undos,0);
+});
+
+test('revoking Figma write permission while waiting for approval prevents plugin execution',async t=>{
+  const f=await fixture(t);
+  let allowed=true,shown,approve;
+  const awaiting=new Promise(resolve=>{shown=resolve;});
+  const scope=await createFigmaAgentScope({
+    bridge:f.bridge,workspaceService:f.workspaceService,projectId:1,context:f.context,allowWrite:true,
+    canWrite:()=>allowed,confirmWrite:()=>new Promise(resolve=>{approve=resolve;shown();}),
+  });
+  const writing=scope.call('figma_update_nodes',{updates:[{nodeId:'1:1',text:'revoked'}]});
+  const rejected=assert.rejects(writing,/写入权限已关闭/);
+  await awaiting;
+  allowed=false;
+  approve();
+  await rejected;
+  assert.equal(f.plugin.text.characters,'Initial');
+});
+
 test('read-only MCP exposes only real read tools and rejects browser calls, missing capability and forged writes',async t=>{
   const f=await fixture(t),scope=await f.scope(false),gateway=await createFigmaMcpGateway(scope);t.after(()=>gateway.close());const config=gateway.config.m0_figma;
   const request=(method,params={},headers=config.headers)=>fetch(config.url,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
@@ -60,6 +102,97 @@ test('compatible chat uses attached real Figma context and returns plugin ack to
   const answer=await chat.respond('修改选中的文字',[],()=>{},undefined,{projectId:1,figmaContext:f.context,workspace:f.directory});assert.match(answer,/插件已确认/);assert.equal(f.plugin.text.characters,'AI → HTTP → Plugin API fixture');
   assert.ok(config.requests[0].tools.some(t=>t.function.name==='figma_update_nodes'));assert.ok(!config.requests[0].tools.some(t=>t.function.name==='write_file'));
   assert.match(config.requests[1].messages.find(m=>m.role==='tool').content,/"acknowledged":true/);
+});
+
+const layoutNodes=[
+  {type:'FRAME',name:'Campaign card',x:80,y:90,width:480,height:300,fill:'#FFFFFF'},
+  {type:'RECTANGLE',parentIndex:0,name:'Background',x:16,y:16,width:448,height:160,fill:'#3355EE',cornerRadius:12},
+  {type:'TEXT',parentIndex:0,name:'Title',x:24,y:196,text:'Astrix layout fixture',fontSize:24,fill:'#112233'},
+];
+
+test('right-side chat creates a native layout on the captured page when no layer is selected',async t=>{
+  const f=await fixture(t,{initialSelection:'page'});
+  assert.equal(f.context.pageId,f.plugin.page.id);
+  assert.deepEqual(f.context.targetNodeIds,[]);
+  const config=await model(t,body=>body.messages.some(message=>message.role==='tool')
+    ?{role:'assistant',content:'插件已确认创建布局。'}
+    :tool('figma_create_layout',{nodes:layoutNodes}));
+  const chat=createChatService({getModelConfig:()=>config,getWorkspace:()=>f.directory,dataDir:path.join(f.directory,'chat'),getFigmaIntegration:()=>({bridge:f.bridge,workspaceService:f.workspaceService})});
+  const answer=await chat.respond('在当前页面创建一张活动卡片',[],()=>{},undefined,{projectId:1,figmaContext:f.context,workspace:f.directory});
+  assert.match(answer,/插件已确认创建布局/);
+  const tools=config.requests[0].tools.map(item=>item.function.name);
+  assert.ok(tools.includes('figma_create_layout'));
+  assert.ok(!tools.some(name=>['figma_update_nodes','figma_get_node','figma_export_node'].includes(name)));
+  const receipt=JSON.parse(config.requests[1].messages.find(message=>message.role==='tool').content);
+  assert.equal(receipt.acknowledged,true);
+  assert.equal(receipt.fileKey,f.context.fileKey);
+  assert.ok(receipt.commandId);
+
+  const root=f.plugin.page.children.find(node=>node.name==='Campaign card');
+  assert.equal(root?.type,'FRAME');
+  assert.deepEqual([root.x,root.y,root.width,root.height],[80,90,480,300]);
+  assert.deepEqual(root.children.map(node=>[node.type,node.name]),[['RECTANGLE','Background'],['TEXT','Title']]);
+  assert.equal(root.children[0].cornerRadius,12);
+  const {r,g,b}=root.children[0].fills[0].color;
+  assert.deepEqual([r,g,b],[0x33/255,0x55/255,0xEE/255]);
+  assert.equal(root.children[1].characters,'Astrix layout fixture');
+  assert.equal(root.children[1].fontSize,24);
+  assert.deepEqual(f.plugin.page.children.map(node=>node.id),[f.plugin.text.id,f.plugin.frame.id,root.id]);
+  assert.equal(f.plugin.text.characters,'Initial');
+  assert.equal(f.plugin.undos,1);
+  assert.deepEqual(f.ui.errors,[]);
+});
+
+test('layout creation accepts only the captured frame as its existing parent',async t=>{
+  const f=await fixture(t,{initialSelection:'frame'});
+  const scope=await f.scope(true);
+  const other=f.plugin.figma.createFrame();
+  other.name='Untargeted container';
+  await assert.rejects(scope.call('figma_create_layout',{parentId:other.id,nodes:layoutNodes}),/选中.*画框/);
+  assert.deepEqual(other.children,[]);
+  assert.equal(f.plugin.undos,0);
+
+  const beforeIds=[...f.plugin.nodes.keys()];
+  const createText=f.plugin.figma.createText;
+  f.plugin.figma.createText=()=>{throw Error('Fixture text creation failed');};
+  try {
+    await assert.rejects(scope.call('figma_create_layout',{parentId:f.plugin.frame.id,nodes:layoutNodes}),/Fixture text creation failed/);
+  } finally {
+    f.plugin.figma.createText=createText;
+  }
+  assert.deepEqual([...f.plugin.nodes.keys()],beforeIds);
+  assert.deepEqual(f.plugin.frame.children,[]);
+  assert.equal(f.plugin.undos,0);
+
+  const receipt=await scope.call('figma_create_layout',{parentId:f.plugin.frame.id,nodes:layoutNodes});
+  assert.equal(receipt.acknowledged,true);
+  assert.deepEqual(f.plugin.frame.children.map(node=>node.name),['Campaign card']);
+  const root=f.plugin.frame.children[0];
+  assert.equal(root.parent,f.plugin.frame);
+  assert.deepEqual(root.children.map(node=>node.name),['Background','Title']);
+  assert.equal(f.plugin.page.children.some(node=>node.name==='Campaign card'),false);
+  assert.equal(f.plugin.undos,1);
+  assert.deepEqual(f.ui.errors,[]);
+});
+
+test('layout creation rejects a page capture after the plugin reports a newer revision for that same page',async t=>{
+  const f=await fixture(t,{initialSelection:'page'});
+  const scope=await f.scope(true);
+  const before=f.plugin.page.children.map(node=>node.id);
+  const snapshot=f.plugin.snapshot();
+  f.plugin.figma.ui.postMessage({type:'selection-snapshot',snapshot});
+  const fresh=await until(async()=>{
+    const current=await f.bridge.getContext(f.context);
+    return current.selectionRevision===snapshot.revision&&current;
+  });
+  assert.ok(fresh.selectionRevision>f.context.selectionRevision);
+  assert.equal(fresh.pageId,f.context.pageId);
+  assert.deepEqual(fresh.nodes,[]);
+
+  await assert.rejects(scope.call('figma_create_layout',{nodes:layoutNodes}),/选区|过期|页面|变化/);
+  assert.deepEqual(f.plugin.page.children.map(node=>node.id),before);
+  assert.equal(f.plugin.documentWrites.createFrame,0);
+  assert.equal(f.plugin.undos,0);
 });
 
 test('an acknowledged native creation authorizes only that new node for later writes in the same run',async t=>{

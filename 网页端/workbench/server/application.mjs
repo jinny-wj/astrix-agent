@@ -14,6 +14,8 @@ import {createPreview} from './preview.mjs';
 import {createCanvasService} from './canvas.mjs';
 import {createFigmaBridge} from './figma-bridge.mjs';
 import {createFigmaWorkspace} from './figma-workspace.mjs';
+import {createFigmaNativeAgent} from './figma-native-agent.mjs';
+import {createFigmaCodexMcp} from './figma-codex-mcp.mjs';
 import {createFigmaCatalogOpen,figmaCatalogLaunchURL} from './figma-catalog-open.mjs';
 import {createCanvasCollaboration} from './canvas-collaboration.mjs';
 import {renderPrototype,PROTOTYPE_CSP} from './design-prototype.mjs';
@@ -35,21 +37,33 @@ const publicRoot=path.resolve(options.publicRoot||layout.publicRoot);
 const identity={app:'astrix-workbench',product:'astrix-workbench',version:projectVersion,instanceId,surface,profile:surface};
 fs.mkdirSync(dataDir,{recursive:true,mode:0o700});fs.mkdirSync(workspaceRoot,{recursive:true});
 const model=createModelConfig(dataDir);
-let api,figmaBridge,figmaWorkspace;
+let api,figmaBridge,figmaWorkspace,nativeFigmaAgent;
 const workspaceFiles=()=>createFiles(api?.state.workspace||workspaceRoot,{trashDir:path.join(dataDir,'trash')});
 const files=Object.fromEntries(['list','read','write','mkdir','rename','remove','restore','importProject','exportProject'].map(method=>[method,(...args)=>workspaceFiles()[method](...args)]));
-const chat=createChatService({getModelConfig:model.get,files,getWorkspace:()=>api?.state.workspace||workspaceRoot,dataDir,getFigmaIntegration:()=>({bridge:figmaBridge,workspaceService:figmaWorkspace})});
+const chat=createChatService({getModelConfig:model.get,files,getWorkspace:()=>api?.state.workspace||workspaceRoot,dataDir,getFigmaIntegration:()=>({
+  bridge:figmaBridge,workspaceService:figmaWorkspace,nativeAgent:nativeFigmaAgent,
+  readPreview:(req,res,projectId,nodeId,signal)=>nativeFigmaAgent?.inspect(projectId,nodeId,signal,{
+    resolveNode:figmaNodeReader(req,res),previewOnly:true,
+  }),
+})});
 api=createM0Api({dataDir,workspaceRoot,port,getModelConfig:model.get,chatHandler:(req,res,url,body,context)=>chat.handle({req,res,url,body,api:context.api})});
 const preview=createPreview({getWorkspace:()=>api?.state.workspace||workspaceRoot});
 const canvas=createCanvasService({api,getWorkspace:()=>api.state.workspace||workspaceRoot});
 figmaBridge=createFigmaBridge({dataDir,port,resolveProject:projectId=>api.findProject(projectId)});
 figmaWorkspace=createFigmaWorkspace({api,canvas,bridge:figmaBridge,port,dataDir});
+if(surface==='desktop')nativeFigmaAgent=createFigmaNativeAgent({workspaceService:figmaWorkspace,
+  mcp:options.figmaCodexMcp||createFigmaCodexMcp()});
 let resolveFigmaCatalogFile=options.resolveFigmaCatalogFile;
 const figmaCatalogOpen=createFigmaCatalogOpen({api,workspace:figmaWorkspace,resolveFile:(...args)=>{
   if(typeof resolveFigmaCatalogFile!=='function')throw Object.assign(new Error('Figma 文件连接尚未就绪，请刷新后重试'),{status:503});
   return resolveFigmaCatalogFile(...args);
 }});
 const setFigmaCatalogResolver=resolver=>{if(typeof resolver!=='function')throw new TypeError('Figma catalog resolver must be a function');resolveFigmaCatalogFile=resolver;};
+let resolveFigmaNode=options.resolveFigmaNode;
+const setFigmaNodeResolver=resolver=>{if(typeof resolver!=='function')throw new TypeError('Figma node resolver must be a function');resolveFigmaNode=resolver;};
+const figmaNodeReader=(req,res)=>typeof resolveFigmaNode==='function'?(binding,nodeId)=>resolveFigmaNode(req,res,binding.fileKey,nodeId,{
+  expectedAccountId:api.findProject(binding.projectId)?.figmaAccountId,
+}):undefined;
 const collaboration=createCanvasCollaboration({dataDir,resolveWorkspace:canvas.target,readCanvas:canvas.read,transactCanvas:canvas.transact,subscribeCanvas:canvas.subscribe,staticDir:path.join(publicRoot,'local-canvas')});
 const designCloud=createDesignCloud({dataDir,resolveWorkspace:canvas.target,readCanvas:canvas.read,saveCanvas:canvas.save});
 const diagnostics={startedAt:new Date().toISOString(),clientErrors:[],unhandled:[],requests:[]};
@@ -95,6 +109,23 @@ async function handle(req,res) {
     if(url.pathname==='/__local/figma/workspace'){
       if(!['GET','PUT'].includes(req.method))return json(res,{error:'Method not allowed'},405);
       return json(res,req.method==='GET'?await figmaWorkspace.get(url.searchParams.get('projectId')):await figmaWorkspace.set(url.searchParams.get('projectId'),body));
+    }
+    if(url.pathname==='/__local/figma/workspace/open-draft'){
+      if(req.method!=='POST')return json(res,{error:'Method not allowed'},405);
+      if(surface!=='desktop')return json(res,{error:'请在 Astrix 客户端中打开新建的 Figma 设计稿'},403);
+      return json(res,figmaWorkspace.openDraft(body));
+    }
+    if(url.pathname==='/__local/figma/native-agent'){
+      if(req.method!=='GET')return json(res,{error:'Method not allowed'},405);
+      if(!nativeFigmaAgent)return json(res,{available:false});
+      const abort=new AbortController(),onClose=()=>{if(!res.writableEnded)abort.abort();};
+      res.once('close',onClose);
+      try{
+        const context=await nativeFigmaAgent.inspect(url.searchParams.get('projectId'),url.searchParams.get('nodeId'),abort.signal,{
+          resolveNode:figmaNodeReader(req,res),
+        });
+        if(!res.destroyed)return json(res,context?{available:true,context}:{available:false});
+      }finally{res.removeListener('close',onClose);}
     }
     if(url.pathname==='/__local/figma/metadata'){
       if(req.method!=='GET')return json(res,{error:'Method not allowed'},405);
@@ -261,5 +292,5 @@ function handleUpgrade(req,socket) {
 }
 let closed=false;
 async function close(){if(closed)return;closed=true;for(const response of events)response.end();for(const socket of cliSockets)socket.destroy();figmaBridge.close();await chat.close?.();await collaboration.close();}
-return {handle,handleUpgrade,close,api,model,chat,identity,paths:{dataDir,workspaceRoot,publicRoot},port,setFigmaCatalogResolver,getFigmaCatalogCandidates:figmaCatalogOpen.candidates};
+return {handle,handleUpgrade,close,api,model,chat,identity,paths:{dataDir,workspaceRoot,publicRoot},port,setFigmaCatalogResolver,setFigmaNodeResolver,getFigmaCatalogCandidates:figmaCatalogOpen.candidates};
 }

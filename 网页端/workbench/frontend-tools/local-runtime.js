@@ -47,21 +47,126 @@
     return url.href;
   }
 
-  let figmaContextFrame=null;
-  function currentFigmaContext() {
-    const value=window.__M0_FIGMA_CONTEXT__,id=new URLSearchParams(location.search).get('id');
-    const frame=[...document.querySelectorAll('[data-m0-figma-workspace-frame]')].find(frame=>frame.getBoundingClientRect().width>20&&frame.getBoundingClientRect().height>20);
-    if(!value||!frame||frame!==figmaContextFrame||!id||String(value.projectId)!==id||!value.fileKey||!value.sessionId||!Array.isArray(value.targetNodeIds))return null;
-    return structuredClone(value);
+  let figmaContextFrame=null,figmaContextValue=null,figmaChatStatus=null;
+  function visibleFigmaFrame() {
+    return [...document.querySelectorAll('[data-m0-figma-workspace-frame]')].find(frame=>{
+      const {width,height}=frame.getBoundingClientRect();
+      return width>20&&height>20&&getComputedStyle(frame).visibility==='visible';
+    });
   }
+  function validNativeFigmaContext(value) {
+    if(value?.source!=='native-link'||value.targetKind!=='selection'||!Array.isArray(value.targetNodeIds)||
+       value.targetNodeIds.length!==1||!Array.isArray(value.nodes)||value.nodes.length!==1)return false;
+    const [nodeId]=value.targetNodeIds;
+    if(typeof nodeId!=='string'||nodeId.length>200||!/^\d+:\d+$/.test(nodeId)||value.nodes[0]?.id!==nodeId)return false;
+    try{
+      const url=new URL(value.url),fileKey=/^\/(?:design|file)\/([A-Za-z0-9_-]+)(?:\/|$)/.exec(url.pathname)?.[1];
+      return url.protocol==='https:'&&!url.username&&!url.password&&['www.figma.com','figma.com'].includes(url.hostname)&&
+        value.fileKey===fileKey&&url.searchParams.get('node-id')?.replace('-',':')===nodeId;
+    }catch{return false;}
+  }
+  function currentFigmaContext(frame=visibleFigmaFrame()) {
+    const value=figmaContextValue,id=new URLSearchParams(location.search).get('id');
+    if(!value||!frame||frame!==figmaContextFrame||!id||String(value.projectId)!==id||!value.fileKey||!Array.isArray(value.targetNodeIds))return null;
+    return value.sessionId||validNativeFigmaContext(value)?value:null;
+  }
+  function currentFigmaChatTarget(frame=visibleFigmaFrame()){
+    if(location.pathname!=='/aicode-v2')return undefined;
+    if(!frame)return undefined;
+    const context=currentFigmaContext(frame);
+    if(!context)return null;
+    const emptyPage=context.pageId&&Number.isSafeInteger(context.selectionRevision)&&context.nodes.length===0;
+    return context.targetNodeIds.length||emptyPage?context:null;
+  }
+  addEventListener('m0-local-figma-written',event=>{
+    if(document.hidden)return;
+    const frame=visibleFigmaFrame(),context=currentFigmaChatTarget(frame),receipt=event.detail;
+    if(context?.source!=='native-link'||receipt?.projectId==null||String(receipt.projectId)!==String(context.projectId)||
+      receipt.fileKey!==context.fileKey||receipt.nodeId!==context.targetNodeIds[0])return;
+    frame.contentWindow?.postMessage({source:'m0-local-figma-parent',type:'figma-written',
+      payload:{projectId:receipt.projectId,fileKey:receipt.fileKey,nodeId:receipt.nodeId}},localOrigin);
+  });
+  Object.defineProperty(window,'__astrixFigmaChatFileKey',{value:()=>{
+    const context=currentFigmaChatTarget();
+    return context?context.fileKey:context;
+  }});
+  function figmaWriteMode(){
+    const mode=localStorage.getItem('m0-figma-permission-mode');
+    return ['deny','ask_each_time','allow_all'].includes(mode)?mode:'allow_all';
+  }
+  Object.defineProperty(window,'__astrixFigmaChatContext',{value:()=>{
+    const context=currentFigmaChatTarget();
+    if(!context)return context;
+    const {projectId,fileKey,sessionId,pageId,selectionRevision,targetNodeIds}=context;
+    const targetKind=targetNodeIds.length?'selection':'page';
+    const writeMode=figmaWriteMode();
+    const references=context.nodes.filter(node=>targetNodeIds.includes(node.id))
+      .map(node=>({id:node.id,name:String(node.name||node.id).slice(0,160)}));
+    if(context.source==='native-link'){
+      return {source:'native-link',projectId,fileKey,url:context.url,targetKind,targetNodeIds:[...targetNodeIds],writeMode,references,
+        ...(context.readOnly===true&&{readOnly:true})};
+    }
+    return {projectId,fileKey,sessionId,pageId,selectionRevision,targetKind,targetNodeIds:[...targetNodeIds],writeMode,references};
+  }});
+  Object.defineProperty(window,'__astrixFigmaChatView',{value:()=>{
+    if(location.pathname!=='/aicode-v2')return null;
+    const frame=visibleFigmaFrame();
+    if(!frame)return null;
+    const status=frame===figmaContextFrame?figmaChatStatus:null;
+    const context=currentFigmaChatTarget(frame);
+    const nodes=context?.nodes||[];
+    const selected=nodes.slice(0,3).map(node=>({id:node.id,name:String(node.name||node.id).slice(0,160)}));
+    if(!status?.fileOpen)return {hint:'打开 Figma 设计稿后即可添加选区',selected};
+    const canWrite=status.writeState==='allowed'&&figmaWriteMode()!=='deny';
+    if(context?.source==='native-link'){
+      const writable=canWrite&&context.readOnly!==true;
+      return {hint:context.readOnly?'Figma 图层引用 · 只读':'Figma 链接 · 单个图层',selected,source:context.source,targetKind:context.targetKind,
+        canWrite:writable,writeState:context.readOnly?'unavailable':status.writeState,
+        placeholder:writable?'描述你想怎么修改引用的图层…':'询问引用的图层…'};
+    }
+    if(status.checkingNative)return {hint:'正在核对 Figma 图层链接',checkingNative:true,selected,action:'connect'};
+    if(!status.online)return {hint:'连接写入插件以同步选区',action:'connect',selected};
+    if(!context?.targetNodeIds.length){
+      if(!context?.pageId)return {hint:'正在同步当前 Figma 页面',selected};
+      return {hint:'当前 Figma 页面',selected,targetKind:'page',canWrite,writeState:status.writeState,
+        placeholder:canWrite?'描述你想在当前页面生成的设计…':'询问当前 Figma 页面…'};
+    }
+    return {
+      hint:'Figma 选区',selected,more:Math.max(0,nodes.length-selected.length),canWrite,
+      writeState:status.writeState,
+      placeholder:canWrite?'描述你想怎么修改所选图层…':'询问所选图层…',
+    };
+  }});
+  Object.defineProperty(window,'__astrixFigmaReferences',{value:target=>(target?.references||[]).map(node=>({
+    contextType:'design_figma',label:node.name,value:node.id,icon:'/branding/astrix-dock.png',
+    data:{astrixReference:true,fileKey:target.fileKey,nodeId:node.id,name:node.name,...(target.source==='native-link'?{source:target.source}:{})}
+  }))});
+  Object.defineProperty(window,'__astrixFocusFigmaReference',{value:reference=>{
+    const frame=visibleFigmaFrame();
+    if(frame)frame.contentWindow?.postMessage({source:'m0-local-figma-parent',type:'focus-reference',payload:reference},localOrigin);
+  }});
+  Object.defineProperty(window,'__astrixOpenFigmaPairing',{value:()=>{
+    const frame=visibleFigmaFrame();
+    if(frame&&frame===figmaContextFrame)frame.contentWindow?.postMessage({source:'m0-local-figma-parent',type:'open-bridge-pair'},localOrigin);
+  }});
   window.fetch = async (input, init) => {
     const target = remap(input);
     const path=new URL(target).pathname,method=String(init?.method||(input instanceof Request?input.method:'GET')).toUpperCase();
     if(method==='POST'&&['/api/agent/chat','/__local/chat','/__local/workflow/run'].includes(path)){
-      const context=currentFigmaContext();
-      if(context)try{
+      const captured=window.__astrixFigmaChatContext();
+      try {
         const source=init?.body??(input instanceof Request?await input.clone().text():null);
-        if(typeof source==='string'){const body=JSON.parse(source);if(body&&typeof body==='object'&&!Array.isArray(body)&&!Object.prototype.hasOwnProperty.call(body,'figmaContext'))init={...init,body:JSON.stringify({...body,figmaContext:context})};}
+        if(typeof source==='string'){
+          const body=JSON.parse(source);
+          if(body&&typeof body==='object'&&!Array.isArray(body)){
+            // Recovered chat may send only the file and schema list. Attach a
+            // live snapshot when needed and always forward the current mode on
+            // clarification/continuation, even if the selection is now empty.
+            if(captured&&!body.figmaContext?.sessionId&&body.figmaContext?.source!=='native-link')body.figmaContext=captured;
+            body.figmaWriteMode=figmaWriteMode();
+            init={...init,body:JSON.stringify(body)};
+          }
+        }
       }catch{/* Non-JSON requests keep their original body. */}
     }
     if (input instanceof Request) {
@@ -255,10 +360,14 @@
     const figma='/figma-workspace.html'+(id?'?projectId='+encodeURIComponent(id):'');
     for(const frame of document.querySelectorAll('[data-m0-figma-workspace-frame]'))if(frame.getAttribute('src')!==figma)frame.setAttribute('src',figma);
     for(const anchor of document.querySelectorAll('[data-m0-figma-link]'))anchor.href=figma;
-    const context=window.__M0_FIGMA_CONTEXT__;if(context&&String(context.projectId)!==String(id||''))setFigmaContext(null);
+    const context=figmaContextValue;if(context&&String(context.projectId)!==String(id||''))setFigmaContext(null);
     for(const anchor of document.querySelectorAll('[data-m0-design-cloud-link]'))anchor.href='/__local/design-cloud'+(id?'?projectId='+encodeURIComponent(id):'');
   }
-  function setFigmaContext(value,frame=null){figmaContextFrame=frame;window.__M0_FIGMA_CONTEXT__=value;dispatchEvent(new CustomEvent('m0-local-figma-context',{detail:value}));}
+  function setFigmaContext(value,frame=null,status=null){
+    figmaContextFrame=frame;figmaContextValue=value;figmaChatStatus=status;
+    window.__M0_FIGMA_CONTEXT__=structuredClone(value);
+    dispatchEvent(new CustomEvent('m0-local-figma-context',{detail:structuredClone(value)}));
+  }
   function installFigmaHost(){
     const native=window.m0LocalDesktop?.figmaHost,records=new WeakMap();let available=false,shown=false,current=null,pending=false,sequence=0,raf=0,lastKey='',activeRequest=null;
     const visible=element=>{const r=element.getBoundingClientRect();return r.width>20&&r.height>20&&getComputedStyle(element).visibility!=='hidden';};
@@ -278,11 +387,11 @@
       if(pending)return;if(shown&&current===frame&&lastKey===key)return;
       const same=shown&&current===frame&&record.shownURL===record.url;
       current=frame;lastKey=key;pending=true;shown=true;const token=++sequence,url=record.url,projectId=record.projectId,version=record.version;activeRequest={frame,version};
-      try{const status=same?await native.updateBounds(bounds):await native.show({url,bounds,projectId});const superseded=version!==record.version;if(!superseded){record.shownURL=status?.url||url;if(status?.url)record.url=status.url;send(frame,'host-status',status);}if(superseded||token!==sequence||isBlocked(frame,record)||!frame.isConnected){shown=false;await native.hide();}}
+      try{const status=same?await native.updateBounds(bounds):await native.show({url,bounds,projectId});const superseded=version!==record.version;if(!superseded){record.shownURL=url;if(status?.fileKey&&!status.loading&&status.url)record.url=record.shownURL=status.url;send(frame,'host-status',status);}if(superseded||token!==sequence||isBlocked(frame,record)||!frame.isConnected){shown=false;await native.hide();}}
       catch(error){shown=false;record.failedVersion=version;send(frame,'host-status',{available:true,error:error.message,projectId:record.projectId});}
       finally{pending=false;activeRequest=null;schedule();}
     }
-    if(native){void native.available().then(value=>{available=value===true;for(const frame of frames())send(frame,'capabilities',{nativeAvailable:available});schedule();}).catch(()=>{});native.onStatus?.(status=>{for(const frame of frames()){const record=records.get(frame);if(record&&String(status.projectId??'')===String(record.projectId??'')){if(pending&&activeRequest?.frame===frame&&activeRequest.version!==record.version)continue;if(!pending&&status.url){record.url=status.url;record.shownURL=status.url;}send(frame,'host-status',status);}}});}
+    if(native){void native.available().then(value=>{available=value===true;for(const frame of frames())send(frame,'capabilities',{nativeAvailable:available});schedule();}).catch(()=>{});native.onStatus?.(status=>{for(const frame of frames()){const record=records.get(frame);if(record&&String(status.projectId??'')===String(record.projectId??'')){if(pending&&activeRequest?.frame===frame&&activeRequest.version!==record.version)continue;if(!pending&&status.fileKey&&!status.loading&&status.url){record.url=status.url;record.shownURL=status.url;}send(frame,'host-status',status);}}});}
     addEventListener('message',async event=>{
       if(event.origin!==localOrigin||event.data?.source!=='m0-local-figma')return;
       const frame=frames().find(frame=>frame.contentWindow===event.source);if(!frame)return;
@@ -294,14 +403,32 @@
       if(type==='context'){
         const routeId=new URLSearchParams(location.search).get('id');
         if(!routeId||String(payload.projectId)!==routeId)return;
-        if(!payload.fileKey||!payload.sessionId){setFigmaContext(null);return;}
+        const status={
+          fileOpen:payload.chat?.fileOpen===true,online:payload.chat?.online===true,
+          checkingNative:payload.chat?.checkingNative===true,writeState:payload.chat?.writeState,
+        };
+        if(payload.source==='native-link'){
+          const value=validNativeFigmaContext(payload)&&!status.online?{
+            source:'native-link',projectId:payload.projectId,fileKey:payload.fileKey,url:payload.url,targetKind:payload.targetKind,
+            targetNodeIds:payload.targetNodeIds,nodes:payload.nodes,readOnly:payload.readOnly===true,
+          }:null;
+          setFigmaContext(value,frame,status);return;
+        }
+        if(!payload.fileKey||!payload.sessionId){setFigmaContext(null,frame,status);return;}
         if(!Array.isArray(payload.targetNodeIds)||payload.targetNodeIds.some(id=>typeof id!=='string'||id.length>200))return;
-        setFigmaContext({projectId:payload.projectId,fileKey:payload.fileKey,sessionId:payload.sessionId,selectionRevision:payload.selectionRevision,selectionVersion:payload.selectionRevision,targetNodeIds:payload.targetNodeIds,nodes:Array.isArray(payload.nodes)?payload.nodes:[]},frame);return;
+        const pageId=typeof payload.pageId==='string'&&payload.pageId.length<=200?payload.pageId:undefined;
+        setFigmaContext({projectId:payload.projectId,fileKey:payload.fileKey,sessionId:payload.sessionId,pageId,selectionRevision:payload.selectionRevision,selectionVersion:payload.selectionRevision,targetNodeIds:payload.targetNodeIds,nodes:Array.isArray(payload.nodes)?payload.nodes:[]},frame,status);return;
       }
       if(type!=='host-request')return;
       if(payload.action==='show'){record.url=payload.url||record.url;record.projectId=payload.projectId??record.projectId;record.version++;record.requested=true;record.suspended=false;schedule();}
       else if(payload.action==='suspend'||payload.action==='hide'){record.suspended=true;await hide();if(payload.requestId)send(frame,'host-action',{requestId:payload.requestId,ok:true});}
       else if(payload.action==='resume'||payload.action==='layout'){if(payload.action==='resume')record.suspended=false;schedule();}
+      else if(['login','account-status'].includes(payload.action)){
+        const account=window.m0LocalFigma,action=payload.action;
+        if(!account)return;
+        try{const status=await account[action==='login'?'login':'getStatus']();send(frame,'figma-web-account',{action,status});}
+        catch(error){send(frame,'figma-web-account',{action,error:error.message});}
+      }
       else if(['openExternal','revealBridgePlugin'].includes(payload.action))try{if(!native)throw Error('当前浏览器请直接打开 Figma，并从插件目录导入 Bridge。');await hide();await native[payload.action](payload.action==='openExternal'?payload.url:{projectId:record.projectId});}catch(error){send(frame,'host-error',{message:error.message});}
     });
     new MutationObserver(schedule).observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['class','style','open']});

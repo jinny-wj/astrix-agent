@@ -124,3 +124,21 @@ export function requestFigmaCatalogOpen(value,{request,open,desktop=false,signal
   if(!desktop)open('/__local/figma/catalog/launch?'+new URLSearchParams({url:input.url}),'_blank','noopener,noreferrer');
   return request('/__local/figma/catalog/open',{method:'POST',headers:{'content-type':'application/json'},credentials:'same-origin',cache:'no-store',body:JSON.stringify({url:input.url}),signal});
 }
+
+export function desktopFigmaDraftURL(value) {
+  let input;
+  try{input=figmaCatalogInput(value?.url);}catch{throw Error('Figma 未返回有效的设计稿链接。');}
+  const key=filePath.exec(new URL(input.url).pathname)?.[1];
+  if(!key||key!==value?.fileKey)throw Error('Figma 未返回有效的设计稿链接。');
+  return input.url;
+}
+
+export async function bindDesktopFigmaDraft(url,{request,origin,signal}) {
+  const response=await request('/__local/figma/workspace/open-draft',{
+    method:'POST',headers:{'content-type':'application/json'},credentials:'same-origin',cache:'no-store',body:JSON.stringify({url}),signal,
+  });
+  if(!response.ok)throw Error('无法在 Astrix 打开新设计稿。');
+  const result=await response.json(),route=figmaCatalogDesignRoute(result.route,origin),params=new URL(route,origin).searchParams;
+  if(String(result.projectId)!==params.get('id')||params.get('autoOpenFigma')!=='true')throw Error('新设计稿未绑定到 Astrix 项目。');
+  return route;
+}

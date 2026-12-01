@@ -79,7 +79,7 @@ export function createM0Api({ dataDir, workspaceRoot, port = 4317, getModelConfi
     } catch (cause) { if (cause.code !== 'EEXIST') throw cause; }
     return true;
   }
-  function createProject(input = {}) {
+  function createProject(input = {}, {figmaDraft} = {}) {
     const mode = input.mode === 'code' ? 'code' : 'spark';
     const id = state.nextProjectId;
     const projectPath = input.projectPath ? path.resolve(input.projectPath) : path.join(localHome, '.m0', '.spark-project', String(id));
@@ -88,6 +88,11 @@ export function createM0Api({ dataDir, workspaceRoot, port = 4317, getModelConfi
     if (!fs.existsSync(projectPath) || !fs.statSync(projectPath).isDirectory()) throw error('项目目录不存在，请选择已有的本地目录');
     const timestamp = now();
     const project = { id, userId: state.user.userName, type: input.type || 'cli', mode, projectName, projectPath, cover: '', figmaKey: '', createdAt: timestamp, updatedAt: timestamp, latestUpdateAt: timestamp, latestSessionId: null };
+    if (figmaDraft) {
+      project.figmaKey = figmaDraft.fileKey;
+      project.figmaUrl = figmaDraft.url;
+      project.figmaDraftFileKey = figmaDraft.fileKey;
+    }
     state.nextProjectId += 1;
     state.projects.unshift(project);
     selectWorkspace(projectPath, {projectId:id});

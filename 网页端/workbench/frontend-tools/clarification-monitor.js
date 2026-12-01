@@ -9,6 +9,7 @@
   let panel, heading, content, statusLine, toggle, current = null, context = null;
   let generation = 0, restoring = 0, busy = false, route = '', nextNewTask = false;
   const drafts = new Map();
+  let figmaApproval=null;
   const project = () => {
     const query = new URL(location.href).searchParams;
     return query.get('id') || query.get('projectId') || '';
@@ -92,15 +93,80 @@
     current = {...retained,...snapshot,sessionId:id,display:retained.display || Boolean(snapshot.pending) || ['ready','interrupted','error'].includes(snapshot.status) || Boolean(requestContext?.direct)};
     remember(current); render();
   }
+  function closeFigmaApproval(id,requestContext) {
+    if(!figmaApproval||(id&&figmaApproval.id!==id)||(requestContext&&figmaApproval.requestContext!==requestContext))return;
+    figmaApproval.element.remove();
+    figmaApproval=null;
+  }
+  function showFigmaApproval(approval,requestContext) {
+    if(!approval?.id||!approval.sessionId||!sameProject(approval))return;
+    closeFigmaApproval();
+    const panel=document.createElement('section'),title=document.createElement('strong'),changes=document.createElement('ul');
+    panel.className='astrix-figma-approval';
+    panel.setAttribute('aria-label','Figma 写入确认');
+    panel.setAttribute('role','region');
+    title.textContent='确认修改 Figma';
+    for(const target of approval.targets||[]){
+      const row=document.createElement('li');
+      row.textContent=target.name+' · '+(target.changes||[]).join('、');
+      changes.append(row);
+    }
+    const notice=message('');
+    notice.setAttribute('role','status');
+    const actions=document.createElement('div');
+    actions.className='astrix-figma-approval-actions';
+    const reject=document.createElement('button'),allow=document.createElement('button');
+    reject.type=allow.type='button';
+    reject.textContent='拒绝';
+    allow.textContent='允许这次修改';
+    async function answer(approved) {
+      reject.disabled=allow.disabled=true;
+      try{
+        const response=await sourceFetch('/__local/conversations/'+encodeURIComponent(approval.sessionId)+'/figma-approval',{
+          method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id:approval.id,projectId:approval.projectId,approved})
+        });
+        if(response.status===409){closeFigmaApproval(approval.id);return;}
+        if(!response.ok){
+          const error=await response.json().catch(()=>({}));
+          throw Error(error.error||'提交结果失败');
+        }
+        closeFigmaApproval(approval.id);
+      }catch(error){
+        notice.textContent=error.message;
+        reject.disabled=allow.disabled=false;
+      }
+    }
+    reject.onclick=()=>void answer(false);
+    allow.onclick=()=>void answer(true);
+    actions.append(reject,allow);
+    panel.append(title);
+    if(approval.document)panel.append(message(approval.document));
+    panel.append(changes);
+    if(approval.more>0)panel.append(message('另有 '+approval.more+' 个图层'));
+    panel.append(notice,actions);
+    figmaApproval={id:approval.id,element:panel,requestContext};
+    document.body.append(panel);
+  }
   function receive(event, requestContext) {
+    if (event.type === 'CUSTOM' && event.name === 'local-figma-written') {
+      const {projectId,fileKey,nodeId}=event.value||{};
+      if(projectId!=null&&String(projectId)===project()&&String(projectId)===String(requestContext.projectId)&&
+        typeof fileKey==='string'&&typeof nodeId==='string'){
+        window.dispatchEvent(new CustomEvent('m0-local-figma-written',{detail:{projectId,fileKey,nodeId}}));
+      }
+      return;
+    }
     if (requestContext !== context || !sameProject(requestContext)) return;
-    if (event.type === 'RUN_FINISHED') { requestContext.finished = true; return; }
+    if (event.type === 'RUN_FINISHED') { closeFigmaApproval();requestContext.finished = true;return; }
+    if (event.type === 'CUSTOM' && event.name === 'local-figma-approval') {showFigmaApproval(event.value,requestContext);return;}
+    if (event.type === 'CUSTOM' && event.name === 'local-figma-approval-closed') {closeFigmaApproval(event.value?.id);return;}
     if (event.type === 'RUN_STARTED') { requestContext.sessionId = event.threadId || requestContext.sessionId; return; }
     if (event.type === 'CUSTOM' && event.name === 'local-clarification') {
       const pending = event.value; accept({...pending,sessionId:pending.sessionId || requestContext.sessionId,projectId:requestContext.projectId,status:'awaiting_user',pending,display:true},requestContext); return;
     }
     if (event.type === 'CUSTOM' && event.name === 'local-conversation') { accept({...event.value,projectId:event.value?.projectId ?? requestContext.projectId},requestContext); return; }
     if (event.type === 'TEXT_MESSAGE_CONTENT' && current?.sessionId === requestContext.sessionId && requestContext.direct) { current.output = (current.output || '') + String(event.delta || ''); current.display = true; render(); }
+    if(event.type==='RUN_ERROR')closeFigmaApproval();
     if (event.type === 'RUN_ERROR' && current?.sessionId === requestContext.sessionId) { current.error = String(event.message || '请求未完成，请重试。'); if(current.status === 'running')current.status = 'error'; render(); }
   }
   function observe(response, requestContext) {
@@ -108,7 +174,7 @@
     const reader = response.body.getReader(), decoder = new TextDecoder(); let buffer = '', cancelled = false;
     const release = () => { try { reader.releaseLock(); } catch {} };
     const consume = chunk => { try { buffer += decoder.decode(chunk,{stream:true}); let index; while((index = buffer.indexOf('\n')) >= 0){const line = buffer.slice(0,index).replace(/\r$/,'');buffer = buffer.slice(index+1);if(line.startsWith('data:'))try{receive(JSON.parse(line.slice(5).trim()),requestContext);}catch{}} if(buffer.length > 1024*1024)buffer = ''; }catch{} };
-    const stream = new ReadableStream({async pull(controller){try{const result = await reader.read();if(cancelled)return;if(result.done){if(requestContext.direct && !requestContext.finished && requestContext === context && current?.status === 'running'){current.error = '连接已结束，任务状态尚未确认，请刷新恢复。';current.status = 'error';render();}controller.close();release();return;}consume(result.value);controller.enqueue(result.value);}catch(error){if(cancelled)return;controller.error(error);release();}},async cancel(reason){cancelled = true;try{await reader.cancel(reason);}finally{release();}}});
+    const stream = new ReadableStream({async pull(controller){try{const result = await reader.read();if(cancelled)return;if(result.done){closeFigmaApproval(null,requestContext);if(requestContext.direct && !requestContext.finished && requestContext === context && current?.status === 'running'){current.error = '连接已结束，任务状态尚未确认，请刷新恢复。';current.status = 'error';render();}controller.close();release();return;}consume(result.value);controller.enqueue(result.value);}catch(error){if(cancelled)return;closeFigmaApproval(null,requestContext);controller.error(error);release();}},async cancel(reason){cancelled = true;closeFigmaApproval(null,requestContext);try{await reader.cancel(reason);}finally{release();}}});
     const wrapped = new Response(stream,{status:response.status,statusText:response.statusText,headers:response.headers});
     for(const key of ['url','redirected','type'])Object.defineProperty(wrapped,key,{value:response[key]});
     return wrapped;
@@ -128,7 +194,7 @@
     finally {busy = false;if(context === requestContext)render();}
   }
   async function cancelTask(snapshot) {
-    if(busy || snapshot !== current)return;busy = true;render();const token = ++generation;context = null;
+    if(busy || snapshot !== current)return;closeFigmaApproval();busy = true;render();const token = ++generation;context = null;
     try {const response = await sourceFetch('/__local/conversations/' + encodeURIComponent(snapshot.sessionId) + '/cancel',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({projectId:snapshot.projectId})});const result = await response.json();if(!response.ok)throw Error(result.error?.message || result.error || '取消任务失败');if(token === generation && sameProject(snapshot))accept({...result,display:true,pending:null});}
     catch(error){if(token === generation && current){current.error = error.message;render();}}
     finally{busy = false;if(token === generation)render();}
@@ -140,7 +206,7 @@
     catch{/* A failed optional restore cannot interfere with the existing chat. */}
   }
   function routeChanged() {
-    const query = new URL(location.href).searchParams;const storageScope = scope(), next = storageScope + '|' + (query.get('sessionId') || query.get('threadId') || '');if(next === route)return;route = next;generation++;context = null;current = null;busy = false;nextNewTask = false;if(panel)panel.hidden = true;
+    const query = new URL(location.href).searchParams;const storageScope = scope(), next = storageScope + '|' + (query.get('sessionId') || query.get('threadId') || '');if(next === route)return;closeFigmaApproval();route = next;generation++;context = null;current = null;busy = false;nextNewTask = false;if(panel)panel.hidden = true;
     let id = session(query.get('sessionId') || query.get('threadId'));
     if(!id)try{const saved = JSON.parse(localStorage.getItem(storagePrefix + storageScope) || 'null');if(saved && (!saved.projectId || String(saved.projectId) === project()))id = session(saved.sessionId);}catch{}
     if(id)void restore(id);

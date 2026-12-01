@@ -22,7 +22,10 @@ async function fixture(context: { after: (fn: () => Promise<void>) => void }) {
   const html = await readFile(new URL('../workbench/frontend-tools/figma-workspace.html', import.meta.url), 'utf8')
   const script = await readFile(new URL('../workbench/frontend-tools/figma-workspace.js', import.meta.url), 'utf8')
   const calls: string[] = []
-  async function load(query = '', unavailable = false, native = false) {
+  async function load(query = '', unavailable = false, native = false, hooks: {
+    beforeFetch?: (url: string) => Promise<void>
+    onShow?: (params: { url: string; projectId: string }) => void
+  } = {}) {
     const elements = new Map<string, any>()
     for (const match of html.matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g)) {
       const tag = match[0]
@@ -30,9 +33,9 @@ async function fixture(context: { after: (fn: () => Promise<void>) => void }) {
     }
     const listeners = new Map<string, Array<(event?: any) => void>>()
     const document = { hidden: false, activeElement: null, getElementById: (id: string) => elements.get(id), querySelector: () => null, querySelectorAll: (selector: string) => selector === 'dialog' ? [elements.get('pair-dialog'), elements.get('edit-dialog')] : [] }
-    const sandbox: any = { document, URL, URLSearchParams, structuredClone, crypto, console, location: new URL(base + '/figma-workspace.html' + query), history: { replaceState() {} }, fetch: async (url: string, options?: RequestInit) => { calls.push(url); if (unavailable) return new Response(JSON.stringify({ error: '测试服务不可用' }), { status: 503 }); return fetch(base + url, options) }, addEventListener: (name: string, fn: (event?: any) => void) => { const list = listeners.get(name) || []; list.push(fn); listeners.set(name, list) }, dispatchEvent() {}, CustomEvent: class {}, ResizeObserver: class { observe() {} }, Option: class { text: string; value: string; constructor(text: string, value: string) { this.text = text; this.value = value } }, setInterval() {}, setTimeout() {}, clearTimeout() {}, open() { throw Error('This test must not open Figma') } }
+    const sandbox: any = { document, URL, URLSearchParams, structuredClone, crypto, console, location: new URL(base + '/figma-workspace.html' + query), history: { replaceState() {} }, fetch: async (url: string, options?: RequestInit) => { calls.push(url); if (unavailable) return new Response(JSON.stringify({ error: '测试服务不可用' }), { status: 503 }); await hooks.beforeFetch?.(url); return fetch(base + url, options) }, addEventListener: (name: string, fn: (event?: any) => void) => { const list = listeners.get(name) || []; list.push(fn); listeners.set(name, list) }, dispatchEvent() {}, CustomEvent: class {}, ResizeObserver: class { observe() {} }, Option: class { text: string; value: string; constructor(text: string, value: string) { this.text = text; this.value = value } }, setInterval() {}, setTimeout() {}, clearTimeout() {}, open() { throw Error('This test must not open Figma') } }
     const nativeCalls: string[] = []
-    if (native) sandbox.m0LocalDesktop = { figmaHost: { available: async () => true, show: async () => { nativeCalls.push('show'); return {} }, hide: async () => { nativeCalls.push('hide') }, updateBounds: async () => ({}), onStatus() {} } }
+    if (native) sandbox.m0LocalDesktop = { figmaHost: { available: async () => true, show: async (params: { url: string; projectId: string }) => { nativeCalls.push('show'); hooks.onShow?.(params); return {} }, hide: async () => { nativeCalls.push('hide') }, updateBounds: async () => ({}), onStatus() {} } }
     sandbox.window = sandbox; sandbox.parent = sandbox
     vm.runInNewContext(script, sandbox, { filename: 'figma-workspace.js' })
     for (let count = 0; count < 100; count++) { if (sandbox.m0FigmaWorkspace.getStatus().phase !== 'loading') return { sandbox, elements, listeners, nativeCalls }; await new Promise(resolve => setTimeout(resolve, 5)) }
@@ -66,9 +69,32 @@ test('已有项目加载真实本地 metadata 与权限，并可通过页面生�
   assert.equal(page.sandbox.m0FigmaWorkspace.getStatus().phase, 'ready')
   assert.equal(page.elements.get('connect-bridge').disabled, false)
   assert.equal(page.elements.get('bridge-base').value, f.base)
-  assert.equal(page.elements.get('ai-status').textContent, 'AI 写入关闭 · 手动操作可用')
+  assert.equal(page.elements.get('ai-status').textContent, '聊天写入未开启')
   await page.elements.get('create-pair').onclick()
   assert.match(page.elements.get('pair-code').textContent, /^[A-Z0-9-]{6,}$/)
+})
+
+test('画布在插件准备与聊天写入配置返回前即可打开', async context => {
+  const f = await fixture(context)
+  const project = f.application.api.createProject({ projectName: '画布启动测试' })
+  const url = 'https://www.figma.com/design/StartupFixture123'
+  const binding = await fetch(f.base + '/__local/figma/workspace?projectId=' + project.id, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url })
+  })
+  assert.equal(binding.status, 200)
+
+  let release = () => {}
+  const allowSidecars = new Promise<void>(resolve => { release = resolve })
+  const shown: Array<{ url: string; projectId: string }> = []
+  const page = await f.load('?projectId=' + project.id, false, true, {
+    beforeFetch: async path => {
+      if (path.startsWith('/__local/figma/metadata?') || path === '/__local/model') await allowSidecars
+    },
+    onShow: ({ url, projectId }) => { shown.push({ url, projectId }); release() }
+  })
+  assert.deepEqual(shown, [{ url, projectId: String(project.id) }])
+  assert.equal(page.sandbox.m0FigmaWorkspace.getStatus().phase, 'ready')
+  assert.equal(page.elements.get('ai-status').textContent, '聊天写入未开启')
 })
 
 test('真正的初始化错误保留错误状态并结束权限载入', async context => {
@@ -76,6 +102,6 @@ test('真正的初始化错误保留错误状态并结束权限载入', async co
   const page = await f.load('', true)
   assert.equal(page.sandbox.m0FigmaWorkspace.getStatus().phase, 'error')
   assert.equal(page.elements.get('host-status').textContent, '工作区初始化失败')
-  assert.equal(page.elements.get('ai-status').textContent, 'AI 权限状态不可用')
+  assert.equal(page.elements.get('ai-status').textContent, '聊天写入状态不可用')
   assert.equal(page.elements.get('connect-bridge').disabled, true)
 })

@@ -44,11 +44,20 @@ export function createConversationStore(dataDir){
   return {read,write};
 }
 export function requestFingerprint(body){
-  return createHash('sha256').update(JSON.stringify({message:body.humanMessage??body.message??body.content??body.messageContent??body.prompt,answer:body.clarificationAnswer,newTask:body.newTask===true,projectId:body.projectId,context:body.figmaContext??body.attachmentContext?.figma})).digest('hex');
+  return createHash('sha256').update(JSON.stringify({message:body.humanMessage??body.message??body.content??body.messageContent??body.prompt,answer:body.clarificationAnswer,newTask:body.newTask===true,projectId:body.projectId,figmaWriteMode:body.figmaWriteMode,context:body.figmaContext??body.attachmentContext?.figma})).digest('hex');
 }
 export function sameFigmaTarget(left,right){
   if(!left||!right)return false;
-  return left.fileKey===right.fileKey&&left.sessionId===right.sessionId&&String(left.selectionRevision??left.selectionVersion)===String(right.selectionRevision??right.selectionVersion)&&JSON.stringify([...(left.targetNodeIds||[])].sort())===JSON.stringify([...(right.targetNodeIds||[])].sort());
+  const leftKind=left.targetKind??'selection',rightKind=right.targetKind??'selection';
+  return left.source===right.source&&leftKind===rightKind&&(!left.pageId||!right.pageId||left.pageId===right.pageId)&&left.fileKey===right.fileKey&&left.sessionId===right.sessionId&&String(left.selectionRevision??left.selectionVersion)===String(right.selectionRevision??right.selectionVersion)&&JSON.stringify([...(left.targetNodeIds||[])].sort())===JSON.stringify([...(right.targetNodeIds||[])].sort());
+}
+function withFigmaWriteMode(context,...reportedModes){
+  if(!context)return context;
+  const order=['deny','ask_each_time','allow_all'];
+  const modes=[context.writeMode,...reportedModes].filter(mode=>mode!==undefined);
+  if(modes.some(mode=>!order.includes(mode)))throw conversationError('未知的 Figma 写入模式',400);
+  if(!modes.length)return context;
+  return {...context,writeMode:order.find(mode=>modes.includes(mode))};
 }
 function mergeAttachments(original={},additional={}){
   return Object.fromEntries([...new Set([...Object.keys(original),...Object.keys(additional)])].filter(key=>!['__proto__','constructor','prototype'].includes(key)).map(key=>{
@@ -69,8 +78,21 @@ export function beginConversationTurn(previous,{sessionId,projectId,workspace,pr
   if(body.clarificationAnswer&&!pending)throw conversationError('该问题已经结束或不存在，请刷新当前会话');
   const incoming=body.figmaContext||body.attachmentContext?.figma;
   if(continuing){
-    if(record.task.context.figmaContext&&incoming&&!sameFigmaTarget(record.task.context.figmaContext,incoming))throw conversationError('Figma 文件或选区已变化。请恢复原选区，或明确发起新任务');
-    if(!record.task.context.figmaContext&&incoming)record.task.context.figmaContext=clone(incoming);
+    const previousTarget=record.task.context.figmaContext;
+    // A task waiting for its first real selection can bind the chosen layers
+    // in the original page. Other answers must keep their original target.
+    const attachRequestedSelection=previousTarget?.targetKind==='page'&&incoming?.targetKind==='selection'&&
+      pending?.questions.some(question=>question.id==='selection')&&incoming.targetNodeIds?.length&&
+      previousTarget.fileKey===incoming.fileKey&&previousTarget.sessionId===incoming.sessionId&&previousTarget.pageId===incoming.pageId;
+    if(previousTarget&&incoming&&!attachRequestedSelection&&!sameFigmaTarget(previousTarget,incoming)){
+      throw conversationError('Figma 文件或选区已变化。请恢复原选区，或明确发起新任务');
+    }
+    record.task.context.figmaContext=withFigmaWriteMode(
+      attachRequestedSelection||!previousTarget?clone(incoming):previousTarget,
+      previousTarget?.writeMode,incoming?.writeMode,body.figmaWriteMode);
+    if(incoming?.source==='native-link'&&incoming.readOnly===true&&record.task.context.figmaContext){
+      record.task.context.figmaContext.readOnly=true;
+    }
     if(body.attachmentContext)record.task.context.attachmentContext=mergeAttachments(record.task.context.attachmentContext,clone(body.attachmentContext));
     let answers;
     if(body.clarificationAnswer){
@@ -86,7 +108,7 @@ export function beginConversationTurn(previous,{sessionId,projectId,workspace,pr
     record.task.answers.push({message:prompt,questions:pending?.questions||[],answers,at:new Date().toISOString()});
   }else{
     const attachments=body.newTask?clone(body.attachmentContext||{}):mergeAttachments(record.task?.context?.attachmentContext,clone(body.attachmentContext||{}));
-    record.task={id:randomUUID(),originalRequest:prompt,answers:[],context:{figmaContext:clone(incoming),attachmentContext:attachments,workflow:body.workflow},history:clone(history)};
+    record.task={id:randomUUID(),originalRequest:prompt,answers:[],context:{figmaContext:withFigmaWriteMode(clone(incoming),body.figmaWriteMode),attachmentContext:attachments,workflow:body.workflow},history:clone(history)};
   }
   record.pending=null;record.error=undefined;record.status='running';
   return {record,requestId,fingerprint:requestFingerprint(body)};
@@ -105,7 +127,9 @@ export function knownMissingQuestions(task){
   const hasSource=hasSelection||containsImage(context.attachmentContext)||/https?:\/\/|\.(png|jpe?g|webp|svg)\b/.test(source+'\n'+answers);
   // Defaults are sufficient for resource sizes; do not ask for optional preferences.
   if(/资源位|主视觉.*延展|KV.*延展/i.test(source)&&!hasSource)return [{id:'source',prompt:'请提供要延展的原始主视觉图片，或在 Figma 中选中源画板。',required:true}];
-  if(/(?:把|将|修改|更改|改成|设为|调整)/.test(source)&&/Figma|图层|选中/.test(source)&&!hasSelection)return [{id:'selection',prompt:'请在已连接的 Figma 中选中要操作的图层，再回答“已选中”。',required:true}];
+  const creatingOnPage=context.figmaContext?.targetKind==='page'&&/(新建|创建|新增|生成|制作|绘制)/.test(source)&&
+    !/(所选|选中|已有|现有|这个画框|这个图层)/.test(source);
+  if(/(?:把|将|修改|更改|改成|设为|调整)/.test(source)&&/Figma|图层|选中/.test(source)&&!hasSelection&&!creatingOnPage)return [{id:'selection',prompt:'请在已连接的 Figma 中选中要操作的图层，再回答“已选中”。',required:true}];
   if(/战报/.test(source)&&!/\b(?:302[6-9]|303[0-5]|303[78]|000[1-8])\b/.test(source+'\n'+answers)&&!hasSource)return [{id:'template',prompt:'请提供战报模板编号、模板图片，或选中已有战报画板。',required:true}];
   return [];
 }

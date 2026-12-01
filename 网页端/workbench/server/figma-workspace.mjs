@@ -16,6 +16,13 @@ export function normalizeFigmaWorkspaceURL(value){
   return {url:url.href,fileKey:isFile?segments[1]:null};
 }
 
+export function figmaWorkspaceRoute(api,project){
+  const params=new URLSearchParams({id:String(project.id),mode:'spark',autoOpenFigma:'true'});
+  const session=project.latestSessionId&&api.findSession(project.latestSessionId);
+  if(session&&String(session.projectId)===String(project.id))params.set('sessionId',session.id);
+  return '/aicode-v2?'+params;
+}
+
 export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
   async function resolve(projectId){const context=await canvas.target(projectId);if(context.projectId===null||context.projectId===undefined)throw fail('请先创建或打开 Astrix 项目，再连接 Figma 文件',409);return context;}
   async function get(projectId){
@@ -26,6 +33,25 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     return {projectId:project.id,...binding};
   }
   async function set(projectId,body){const context=await resolve(projectId),project=api.findProject(context.projectId),binding=body.url===''?{url:'',fileKey:null}:normalizeFigmaWorkspaceURL(body.url);project.figmaUrl=binding.url;project.figmaKey=binding.fileKey||'';project.updatedAt=Date.now();api.save();return {projectId:project.id,...binding};}
+  function openDraft(body){
+    if(!body||typeof body!=='object'||Object.keys(body).length!==1||!Object.hasOwn(body,'url')||typeof body.url!=='string')throw fail('请选择 Figma 新建的设计稿');
+    const draft=normalizeFigmaWorkspaceURL(body.url);
+    const pathname=new URL(draft.url).pathname;
+    if(!/^\/(?:design|file)\/[A-Za-z0-9_-]+(?:\/|$)/.test(pathname)||/^(?:new|drafts|login|signup|files)$/i.test(draft.fileKey||''))throw fail('尚未收到 Figma 新设计稿的文件链接');
+
+    // This route binds a local project. File access is checked by Figma in the editor.
+    const project=api.state.projects.find(item=>{
+      if(item.figmaAccountId||item.figmaDraftFileKey!==draft.fileKey||item.figmaKey!==draft.fileKey)return false;
+      try{return normalizeFigmaWorkspaceURL(item.figmaUrl).fileKey===draft.fileKey;}catch{return false;}
+    });
+    if(project){
+      const selected=api.selectWorkspace(project.projectPath,{projectId:project.id});
+      if(!selected.success)throw fail('本地项目目录不可用，请检查后重新打开设计稿',409);
+      return {projectId:project.id,route:figmaWorkspaceRoute(api,project)};
+    }
+    const created=api.createProject({mode:'spark',projectName:'未命名设计稿'},{figmaDraft:draft});
+    return {projectId:created.id,route:figmaWorkspaceRoute(api,created)};
+  }
   async function capture(projectId,raw){
     const binding=await get(projectId);
     if(!raw||String(raw.projectId)!==String(binding.projectId)||!binding.fileKey||raw.fileKey!==binding.fileKey||typeof raw.sessionId!=='string')throw fail('Figma 上下文与当前项目文件不一致，请重新选择图层',409);
@@ -34,7 +60,13 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     if(!Number.isInteger(revision)||revision!==live.selectionRevision)throw fail('Figma 选区已变化，请确认当前选区后重新发送',409);
     const ids=raw.targetNodeIds??raw.nodes?.map(node=>node.id)??[];
     if(!Array.isArray(ids)||ids.length>100||ids.some(id=>typeof id!=='string'||!live.nodes.some(node=>node.id===id)))throw fail('Figma 目标图层不在当前选区内',409);
-    return {projectId:binding.projectId,fileKey:binding.fileKey,sessionId:live.sessionId,selectionRevision:revision,targetNodeIds:[...new Set(ids)],nodes:live.nodes.filter(node=>ids.includes(node.id)).map(node=>({id:node.id,name:String(node.name||'').slice(0,200),type:node.type})),url:binding.url};
+    const targetKind=raw.targetKind??'selection';
+    if(!['page','selection'].includes(targetKind))throw fail('Figma 目标类型无效');
+    if(raw.pageId!==undefined&&raw.pageId!==live.pageId)throw fail('Figma 页面已变化，请重新发送',409);
+    if(targetKind==='page'&&(ids.length||live.nodes.length||!raw.pageId||raw.pageId!==live.pageId))throw fail('请先取消选区，再对当前页面发起新建',409);
+    return {projectId:binding.projectId,fileKey:binding.fileKey,sessionId:live.sessionId,selectionRevision:revision,
+      pageId:live.pageId,pageName:live.pageName,targetKind,targetNodeIds:[...new Set(ids)],
+      nodes:live.nodes.filter(node=>ids.includes(node.id)).map(node=>({id:node.id,name:String(node.name||'').slice(0,200),type:node.type})),url:binding.url};
   }
   async function metadata(projectId){const binding=await get(projectId);await bridge.preparePlugin();return {...binding,pluginDirectory:bridge.pluginDirectory,manifestPath:path.join(bridge.pluginDirectory,'manifest.json'),port,baseURL:'http://127.0.0.1:'+port};}
   async function generate(projectId,body,signal){
@@ -58,5 +90,5 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     const imported=await context.files.importProject([...files,...assets.map(asset=>({...asset,path:directory+'/'+asset.path}))],{allowBinary:true});
     return {...output,files,assets:assets.map(asset=>({path:directory+'/'+asset.path,size:asset.content.length,sha256:createHash('sha256').update(asset.content).digest('hex')})),directory,imported,fileKey:captured.fileKey,projectId:context.projectId};
   }
-  return {get,set,capture,metadata,generate,resolve};
+  return {get,set,openDraft,capture,metadata,generate,resolve};
 }

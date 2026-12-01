@@ -1,0 +1,67 @@
+.astrix-figma-selection {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin: 0 0 8px;
+  color: #636b82;
+  font: 12px/1.5 -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+.astrix-figma-selection-label { flex: none; }
+.astrix-figma-chip {
+  max-width: min(150px, 100%);
+  padding: 2px 7px;
+  overflow: hidden;
+  border: 1px solid #ded6f5;
+  border-radius: 6px;
+  background: #f4f0fd;
+  color: #533697;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.astrix-figma-overflow { color: #584581; }
+.astrix-figma-chat-action {
+  padding: 2px 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #5735a9;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.astrix-figma-chat-action:hover { background: #f4f0fd; }
+.astrix-figma-chat-action:focus-visible { outline: 2px solid #7659c6; }
+
+.astrix-figma-approval {
+  position: fixed;
+  z-index: 2147483602;
+  right: 24px;
+  bottom: 64px;
+  width: min(360px, calc(100vw - 48px));
+  max-height: calc(100vh - 90px);
+  overflow-y: auto;
+  padding: 14px 16px;
+  border: 1px solid #ded6f5;
+  border-radius: 12px;
+  background: #fff;
+  color: #302446;
+  box-shadow: 0 8px 30px #30254a26;
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, sans-serif;
+  overflow-wrap: anywhere;
+}
+.astrix-figma-approval ul { margin: 8px 0; padding-left: 18px; }
+.astrix-figma-approval p { margin: 5px 0; }
+.astrix-figma-approval-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.astrix-figma-approval button {
+  padding: 6px 10px;
+  border: 1px solid #ded6f5;
+  border-radius: 7px;
+  background: #fff;
+  color: #5735a9;
+  font: inherit;
+}
+.astrix-figma-approval button:last-child { border-color: #6544b1; background: #6544b1; color: #fff; }
+.astrix-figma-approval button:disabled { opacity: .6; }

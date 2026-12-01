@@ -154,6 +154,44 @@ test('synchronous web launch redirects only to canonical official files without 
   assert.equal(reads,0);assert.equal(app.api.state.projects.length,0);
 });
 
+test('native Figma draft opens once without OAuth and persists its binding with the new project',async t=>{
+  const directory=await fs.mkdtemp(path.join(tmpdir(),'astrix-figma-draft-http-'));
+  const dataDir=path.join(directory,'data');let reads=0;
+  const app=createWorkbenchApplication({surface:'desktop',dataDir,workspaceRoot:path.join(directory,'workspace'),port:4317,
+    resolveFigmaCatalogFile:()=>{reads++;throw Error('native draft binding does not read OAuth metadata');}});
+  const server=http.createServer(app.handle);await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await app.close();await fs.rm(directory,{recursive:true,force:true});});
+  const origin='http://127.0.0.1:'+server.address().port,endpoint=origin+'/__local/figma/workspace/open-draft';
+  const open=(body,requestOrigin=origin)=>fetch(endpoint,{method:'POST',headers:{origin:requestOrigin,'content-type':'application/json'},body:JSON.stringify(body)});
+
+  assert.equal((await fetch(endpoint)).status,405);
+  assert.equal((await open({url:URL},'https://www.figma.com')).status,403);
+  for(const url of ['https://figma.new/','https://www.figma.com/login','https://www.figma.com/design/new','https://www.figma.com/design//'+KEY,'https://www.figma.com/board/'+KEY,'https://www.figma.com.evil.example/design/'+KEY])assert.equal((await open({url})).status,400,url);
+  assert.equal((await open({url:URL,title:'untrusted title'})).status,400);
+  assert.equal(app.api.state.projects.length,0);
+
+  const other=app.api.createProject({mode:'spark',projectName:'OAuth project'});
+  Object.assign(app.api.findProject(other.id),{figmaKey:KEY,figmaUrl:URL,figmaAccountId:'known-account'});
+  const existing=app.api.createSession({projectId:other.id,title:'Original account session'});
+  const opened=await Promise.all([open({url:URL+'&tracking=discard'}),open({url:URL})]);
+  assert.ok(opened.every(response=>response.status===200));
+  const [first,second]=await Promise.all(opened.map(response=>response.json()));
+  assert.deepEqual(second,first);
+  assert.notEqual(first.projectId,other.id);
+  assert.equal(app.api.state.projects.length,2);
+  assert.equal(app.api.state.activeProjectId,first.projectId);
+  assert.equal(app.api.findProject(other.id).latestSessionId,existing.id);
+  const route=new globalThis.URL(first.route,origin);
+  assert.equal(route.pathname,'/aicode-v2');
+  assert.deepEqual(Object.fromEntries(route.searchParams),{id:String(first.projectId),mode:'spark',autoOpenFigma:'true'});
+  const saved=JSON.parse(await fs.readFile(path.join(dataDir,'state.json'),'utf8')).projects.find(project=>project.id===first.projectId);
+  assert.equal(saved.figmaKey,KEY);
+  assert.equal(saved.figmaUrl,URL);
+  assert.equal(saved.figmaDraftFileKey,KEY);
+  assert.equal(saved.figmaAccountId,undefined);
+  assert.equal(reads,0);
+});
+
 test('an explicit real Figma entry wins over both persisted and application Code modes while normal Code entries are unchanged',()=>{
   for(const local of [true,false])for(const explicit of [true,false])for(const savedCode of [true,false]) {
     const value=vm.runInNewContext(designEntryCondition,{window:{__M0_LOCAL_RUNTIME__:local},localStorage:{getItem:()=>savedCode?'code':'design'},j:{value:'code'},Zn:{Code:'code'},d:{query:{autoOpenFigma:explicit?'true':undefined,homeEntryMode:'code'}}});

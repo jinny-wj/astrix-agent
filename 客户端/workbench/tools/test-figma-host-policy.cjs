@@ -14,6 +14,96 @@ class View{constructor(options){this.options=options;this.webContents=new Conten
 class Window extends EventEmitter{constructor(options={}){super();this.options=options;this.webContents=new Contents();this.children=[];this.contentView={addChildView:v=>this.children.push(v),removeChildView:v=>{this.children=this.children.filter(x=>x!==v);}};}isDestroyed(){return Boolean(this.destroyed);}getContentSize(){return[1200,800];}setTitle(title){this.title=title;}loadURL(url){return this.webContents.loadURL(url);}destroy(){this.destroyed=true;this.webContents.close();this.emit('closed');}}
 function fixture(extra={}){const session=new EventEmitter();session.webRequest={onBeforeRequest:fn=>session.request=fn,onBeforeSendHeaders:fn=>session.headers=fn};session.setPermissionRequestHandler=fn=>session.permission=fn;session.setPermissionCheckHandler=fn=>session.check=fn;const opened=[],revealed=[],events=[],window=new Window();window.webContents.url='http://127.0.0.1:4317/home';window.webContents.mainFrame.url=window.webContents.url;const electron={session:{fromPartition:name=>{assert.equal(name,'persist:m0-figma');return session;}},WebContentsView:View,BrowserWindow:Window,app:{getPath:()=>'/tmp'},shell:{openExternal:async url=>opened.push(url),showItemInFolder:file=>revealed.push(file)},dialog:{showMessageBoxSync:()=>0}};const manager=new FigmaHostManager({window,root:'/tmp/m0-host-unit',baseURL:'http://127.0.0.1:4317',onStatus:s=>events.push(s),electron,...extra});return{manager,session,window,events,opened,revealed,electron};}
 const event=()=>({prevented:false,preventDefault(){this.prevented=true;}});
+
+function officialWindowFixture() {
+  const f=fixture();
+  const windows=[];
+  const account={signedIn:false};
+  const probes=[];
+  f.electron.net={
+    request(options) {
+      const request=new EventEmitter(),probe={options,redirects:[],followed:[],aborted:false};
+      probes.push(probe);
+      let next=false;
+      request.followRedirect=()=>{next=true;};
+      request.abort=()=>{
+        probe.aborted=true;
+        queueMicrotask(()=>request.emit('abort'));
+      };
+      request.end=()=>queueMicrotask(()=>{
+        const redirects=account.redirects??(account.signedIn?[]:['https://www.figma.com/login']);
+        for(const location of redirects){
+          next=false;
+          probe.redirects.push(location);
+          request.emit('redirect',302,'GET',location,{location:[location]});
+          if(!next||probe.aborted){request.emit('close');return;}
+          probe.followed.push(location);
+        }
+        const response=new EventEmitter();
+        response.statusCode=account.statusCode??200;
+        response.resume=()=>response;
+        request.emit('response',response);
+        response.emit('end');
+        request.emit('close');
+      });
+      return request;
+    },
+  };
+  f.electron.BrowserWindow=class extends Window {
+    constructor(options) {
+      super(options);
+      windows.push(this);
+    }
+    close() {this.destroy();}
+    show() {this.shown=true;}
+    hide() {this.shown=false;}
+    focus() {this.focused=true;}
+  };
+  return {...f,windows,account,probes};
+}
+
+async function windowAt(f,index) {
+  for(let attempt=0;attempt<10&&!f.windows[index];attempt++){
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  assert.ok(f.windows[index],'the official Figma window should open');
+  return f.windows[index];
+}
+
+function commitOfficialNavigation(window,url) {
+  const contents=window.webContents;
+  contents.url=url;
+  contents.mainFrame.url=url;
+  contents.emit('did-navigate',event(),url,200,'OK');
+  contents.emit('did-stop-loading');
+  contents.emit('did-finish-load');
+}
+
+async function completeOfficialLogin(f) {
+  const pending=f.manager.login();
+  const window=await windowAt(f,0);
+  assert.equal(window.webContents.getURL(),'https://www.figma.com/files/recent');
+  assert.equal(window.options.webPreferences.session,f.session);
+  assert.equal(window.options.webPreferences.sandbox,true);
+  assert.equal(window.options.webPreferences.nodeIntegration,false);
+  assert.equal(f.probes[0].options.url,'https://www.figma.com/files/recent');
+  assert.equal(f.probes[0].options.session,f.session);
+  assert.equal(f.probes[0].options.useSessionCookies,true);
+  assert.equal(f.probes[0].options.redirect,'manual');
+  assert.equal(f.probes[0].options.cache,'no-store');
+  assert.deepEqual(f.probes[0].redirects,['https://www.figma.com/login']);
+  assert.deepEqual(f.probes[0].followed,[]);
+  assert.equal(f.probes[0].aborted,true);
+  assert.equal(f.manager.login(),pending);
+  assert.equal(window.focused,true);
+  window.webContents.emit('did-navigate-in-page',event(),'https://www.figma.com/files/recent',false);
+  commitOfficialNavigation(window,'https://www.figma.com/login');
+  assert.equal(window.isDestroyed(),false);
+  f.account.signedIn=true;
+  commitOfficialNavigation(window,'https://www.figma.com/files');
+  assert.equal((await pending).state,'signed-in');
+  assert.equal(window.isDestroyed(),true);
+}
 test('disposal after the native owner closes does not read a destroyed window webContents getter',()=>{
   const f=fixture(),contents=f.window.webContents;
   f.window.destroyed=true;contents.closed=true;
@@ -24,6 +114,210 @@ test('disposal after the native owner closes does not read a destroyed window we
   assert.doesNotThrow(()=>f.manager.dispose());
 });
 test('workspace URLs admit official Figma documents, home and figma.new and reject credential/port/domain escapes',()=>{for(const url of ['https://www.figma.com/design/abc/title?node-id=1-2','https://figma.com/file/key/name','https://www.figma.com/files/recents','https://figma.new'])assert.ok(host.normalizeFigmaURL(url));for(const url of ['https://figma.com.evil.test/file/a','https://evil.test/','http://www.figma.com/design/a','https://name:secret@www.figma.com/design/a','https://www.figma.com:444/design/a','file:///tmp/x','javascript:alert(1)','https://www.figma.com/api/user'])assert.throws(()=>host.normalizeFigmaURL(url));assert.deepEqual(host.contextFromURL('https://www.figma.com/design/key/a?node-id=1-2'),{fileKey:'key',nodeId:'1:2'});assert.deepEqual(host.contextFromURL('https://evil.test/design/key/a'),{fileKey:null,nodeId:null});});
+test('only a real official design file URL identifies a completed draft',()=>{
+  const expected={url:'https://www.figma.com/design/DraftFixture123',fileKey:'DraftFixture123'};
+  assert.deepEqual(host.draftFromURL('https://www.figma.com/design/DraftFixture123/Untitled?node-id=0-1'),expected);
+  assert.deepEqual(host.draftFromURL('https://figma.com/file/DraftFixture123/Untitled'),expected);
+  for(const url of [
+    'https://figma.new/','https://www.figma.com/design/new','https://www.figma.com/design/new?draft=true',
+    'https://www.figma.com/new','https://www.figma.com/login?cont=%2Fdesign%2FDraftFixture123',
+    'https://www.figma.com/board/DraftFixture123','http://www.figma.com/design/DraftFixture123',
+    'https://www.figma.com.evil.test/design/DraftFixture123',
+    'https://www.figma.com:444/design/DraftFixture123',
+    'https://name:pass@www.figma.com/design/DraftFixture123',
+  ])assert.equal(host.draftFromURL(url),null,url);
+});
+test('official login uses the same isolated session as the Design view',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  await completeOfficialLogin(f);
+  f.manager.show({bounds});
+  assert.equal(f.manager.view.options.webPreferences.session,f.windows[0].options.webPreferences.session);
+  assert.equal((await f.manager.getStatus()).state,'signed-in');
+  assert.equal((await f.manager.login()).state,'signed-in');
+  assert.equal(f.windows.length,1);
+  assert.equal(f.opened.length,0);
+});
+test('official login restores the original Design file after a hidden login page is resumed',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  const file='https://www.figma.com/design/WorkspaceFile123/Example?node-id=1-2';
+  const loginURL='https://www.figma.com/login?is_not_gen_0=true';
+  const projectId='1';
+  f.manager.show({url:file,bounds,projectId});
+  const view=f.manager.view;
+  commitOfficialNavigation(view,loginURL);
+  f.manager.hide();
+  assert.equal(f.manager.show({url:loginURL,bounds,projectId}).url,loginURL);
+  f.manager.hide();
+  assert.deepEqual(view.webContents.loads,[file]);
+
+  await completeOfficialLogin(f);
+  assert.equal(view.getVisible(),false);
+  assert.equal(f.manager.show({bounds,projectId}).url,file);
+  assert.equal(view.getVisible(),true);
+  assert.deepEqual(view.webContents.loads,[file,file]);
+});
+test('a signed-in Figma session leaves an already open Design file in place',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.signedIn=true;
+  const file='https://www.figma.com/design/WorkspaceFile123/Example?node-id=1-2';
+  f.manager.show({url:file,bounds,projectId:'1'});
+  const view=f.manager.view;
+  commitOfficialNavigation(view,file);
+
+  assert.deepEqual(await f.manager.login(),{state:'signed-in'});
+  assert.equal(f.windows.length,0);
+  assert.equal(view.getVisible(),true);
+  assert.deepEqual(view.webContents.loads,[file]);
+  assert.equal(view.webContents.reloaded,undefined);
+});
+test('a verified Figma session completes login and starts the draft while the login page stays put',async t=>{
+  const f=officialWindowFixture();
+  t.mock.timers.enable({apis:['setInterval']});
+  const login=f.manager.login();
+  const draft=f.manager.createDraft();
+  t.after(async()=>{
+    f.manager.dispose();
+    await Promise.allSettled([login,draft]);
+  });
+
+  const popup=await windowAt(f,0);
+  const loginURL='https://www.figma.com/login';
+  commitOfficialNavigation(popup,loginURL);
+  assert.deepEqual(f.probes[0].redirects,[loginURL]);
+  assert.equal(popup.isDestroyed(),false);
+  assert.equal(f.windows.length,1);
+
+  f.account.signedIn=true;
+  t.mock.timers.tick(1500);
+  const staging=await windowAt(f,1);
+  assert.deepEqual(await login,{state:'signed-in'});
+  assert.equal(f.probes.length,2);
+  assert.equal(f.probes[1].options.session,popup.options.webPreferences.session);
+  assert.equal(popup.webContents.getURL(),loginURL);
+  assert.equal(popup.isDestroyed(),true);
+  assert.equal(staging.webContents.getURL(),'https://figma.new/');
+  assert.equal(staging.options.webPreferences.session,f.session);
+
+  const url='https://www.figma.com/design/DraftFixture123';
+  commitOfficialNavigation(staging,url);
+  assert.deepEqual(await draft,{url,fileKey:'DraftFixture123'});
+  t.mock.timers.tick(1500);
+  assert.equal(f.probes.length,2);
+});
+test('the account probe reports unknown for an unverified navigation or failed response',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.redirects=['https://figma.com.example.test/files/recent'];
+  assert.deepEqual(await f.manager.getStatus(),{state:'unknown'});
+  assert.deepEqual(f.probes[0].followed,[]);
+  f.account.redirects=[];
+  f.account.statusCode=503;
+  assert.deepEqual(await f.manager.getStatus(),{state:'unknown'});
+  assert.equal(f.windows.length,0);
+});
+test('the account probe follows an official files redirect and verifies the final HTTP status',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  const files='https://www.figma.com/files/team/123/recents';
+  f.account.redirects=[files];
+  assert.deepEqual(await f.manager.getStatus(),{state:'signed-in'});
+  assert.deepEqual(f.probes[0].followed,[files]);
+  f.account.statusCode=403;
+  assert.deepEqual(await f.manager.getStatus(),{state:'unknown'});
+  assert.deepEqual(f.probes[1].followed,[files]);
+});
+test('figma.new launches once and resolves only a committed main-frame Figma design file',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  let settled=false;
+  const draft=f.manager.createDraft();
+  const observed=draft.finally(()=>{settled=true;});
+  await completeOfficialLogin(f);
+  const window=await windowAt(f,1);
+  assert.equal(window.webContents.getURL(),'https://figma.new/');
+  assert.equal(window.options.show,false);
+  assert.equal(window.options.webPreferences.session,f.session);
+  assert.equal(window.options.webPreferences.sandbox,true);
+
+  assert.equal(f.manager.createDraft(),draft);
+  assert.equal(f.windows.length,2);
+  const file='https://www.figma.com/design/DraftFixture123/Untitled';
+  window.webContents.emit('did-frame-navigate',event(),file,200,'OK',false);
+  window.webContents.emit('did-navigate-in-page',event(),file,false);
+  commitOfficialNavigation(window,'https://www.figma.com/design/new');
+  commitOfficialNavigation(window,'https://www.figma.com/new');
+  await Promise.resolve();
+  assert.equal(settled,false);
+
+  commitOfficialNavigation(window,file);
+  const result=await observed;
+  assert.deepEqual(result,{url:'https://www.figma.com/design/DraftFixture123',fileKey:'DraftFixture123'});
+  assert.equal(window.isDestroyed(),true);
+  assert.equal(f.windows.length,2);
+  assert.equal(f.opened.length,0);
+});
+test('a recently verified session skips the draft preflight and a sign-in redirect invalidates it',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.signedIn=true;
+  assert.equal((await f.manager.getStatus()).state,'signed-in');
+
+  const draft=assert.rejects(f.manager.createDraft(),/登录已过期/);
+  const staging=await windowAt(f,0);
+  assert.equal(staging.webContents.getURL(),'https://figma.new/');
+  assert.equal(f.probes.length,1);
+
+  f.account.signedIn=false;
+  commitOfficialNavigation(staging,'https://www.figma.com/login');
+  await draft;
+  assert.equal(staging.isDestroyed(),true);
+  assert.equal(f.windows.length,1);
+
+  const retry=assert.rejects(f.manager.createDraft(),/窗口已关闭/);
+  const login=await windowAt(f,1);
+  assert.equal(login.webContents.getURL(),'https://www.figma.com/files/recent');
+  assert.equal(f.probes.length,2);
+  login.close();
+  await retry;
+});
+
+test('an aged sign-in verification is refreshed before creating a draft',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  t.mock.timers.enable({apis:['Date'],now:1});
+  f.account.signedIn=true;
+  await f.manager.getStatus();
+  t.mock.timers.tick(120_001);
+
+  const draft=f.manager.createDraft();
+  const staging=await windowAt(f,0);
+  assert.equal(f.probes.length,2);
+  const url='https://www.figma.com/design/DraftFixture123';
+  commitOfficialNavigation(staging,url);
+  assert.deepEqual(await draft,{url,fileKey:'DraftFixture123'});
+});
+
+test('closing or timing out the official draft never reports a file and releases staging',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  await completeOfficialLogin(f);
+  t.mock.timers.enable({apis:['setTimeout']});
+
+  const closed=assert.rejects(f.manager.createDraft());
+  (await windowAt(f,1)).close();
+  await closed;
+
+  const timedOut=assert.rejects(f.manager.createDraft());
+  const window=await windowAt(f,2);
+  t.mock.timers.tick(6_000);
+  assert.equal(window.shown,true);
+  t.mock.timers.tick(84_000);
+  await timedOut;
+  assert.equal(window.isDestroyed(),true);
+});
 test('isolated web resource policy enables public Figma/CDN/WSS dependencies while blocking local and privileged schemes',()=>{for(const url of ['https://www.figma.com/design/a','https://static.figma.com/app.js','https://cdn.example.com/font.woff2','wss://collab.figma.com/session','data:image/png;base64,AAAA','blob:https://www.figma.com/id'])assert.equal(host.allowsRemoteRequest(url),true,url);for(const url of ['http://127.0.0.1:4317/__local/model','https://127.0.0.1/private','https://2130706433/private','https://[::1]/private','https://[::ffff:127.0.0.1]/private','https://10.1.2.3/','https://192.168.1.1/','https://172.16.0.1/','https://host.local/','https://localhost/','ws://collab.figma.com/','file:///etc/passwd','vscode-remote://m0/workspace','https://u:p@example.com/'])assert.equal(host.allowsRemoteRequest(url),false,url);});
 test('local Workbench preview exception admits only HTTPS images on official Figma host boundaries',()=>{
   for(const url of ['https://figma.com/preview.png','https://www.figma.com/preview.png','https://s3-alpha.figma.com/img/hash?signature=fixture','https://sub.static.figma.com/image.webp'])assert.equal(host.allowsFigmaThumbnailRequest({resourceType:'image',url}),true,url);
@@ -34,31 +328,90 @@ test('thumbnail exception never grants scripts, data requests, frames or other r
   assert.equal(host.allowsFigmaThumbnailRequest(null),false);
   const main=await fs.readFile(path.join(__dirname,'../desktop/main.cjs'),'utf8');assert.match(main,/isLocalURL\(details\.url\) \|\| \/\^\(data:\|blob:\|devtools:\)\/\.test\(details\.url\) \|\| allowsFigmaThumbnailRequest\(details\)/);
 });
-test('new view has no preload or Node and accurately follows bounds, URL/context, loading and route hiding',()=>{const f=fixture(),s=f.manager.show({url:'https://www.figma.com/design/A/name',bounds,projectId:1}),view=f.manager.view;assert.equal(s.url,'https://www.figma.com/design/A/name');assert.equal(s.fileKey,'A');assert.equal(s.projectId,'1');assert.equal(s.loading,true);for(const key of ['nodeIntegration','nodeIntegrationInSubFrames','webviewTag','allowRunningInsecureContent'])assert.equal(view.options.webPreferences[key],false);for(const key of ['contextIsolation','sandbox','webSecurity'])assert.equal(view.options.webPreferences[key],true);assert.equal(Object.hasOwn(view.options.webPreferences,'preload'),false);view.webContents.emit('did-navigate-in-page',{},'https://www.figma.com/design/A/name?node-id=4-8');assert.equal(f.manager.status().nodeId,'4:8');view.webContents.emit('did-stop-loading');assert.equal(f.manager.status().loading,false);f.manager.updateBounds({x:1100,y:750,width:500,height:500});assert.deepEqual(view.getBounds(),{x:1100,y:750,width:100,height:50});f.window.webContents.emit('did-start-navigation',{},'http://127.0.0.1:4317/home',false,true);assert.equal(view.visible,false);assert.equal(f.manager.status().visible,false);f.manager.dispose();assert.equal(view.webContents.closed,true);assert.equal(f.window.children.length,0);assert.equal(f.session.listenerCount('will-download'),0);});
+test('new view has no preload or Node and accurately follows bounds, URL/context, loading and route hiding',()=>{const f=fixture(),s=f.manager.show({url:'https://www.figma.com/design/A/name',bounds,projectId:1}),view=f.manager.view;assert.equal(s.url,'https://www.figma.com/design/A/name');assert.equal(s.fileKey,'A');assert.equal(s.projectId,'1');assert.equal(s.loading,true);for(const key of ['nodeIntegration','nodeIntegrationInSubFrames','webviewTag','allowRunningInsecureContent'])assert.equal(view.options.webPreferences[key],false);for(const key of ['contextIsolation','sandbox','webSecurity'])assert.equal(view.options.webPreferences[key],true);assert.equal(Object.hasOwn(view.options.webPreferences,'preload'),false);view.webContents.emit('did-navigate-in-page',{},'https://www.figma.com/design/A/name?node-id=4-8',true);assert.equal(f.manager.status().nodeId,'4:8');view.webContents.emit('did-navigate-in-page',{},'https://www.figma.com/design/A/name?node-id=6-9',false);assert.equal(f.manager.status().nodeId,'4:8');view.webContents.emit('did-stop-loading');assert.equal(f.manager.status().loading,false);f.manager.updateBounds({x:1100,y:750,width:500,height:500});assert.deepEqual(view.getBounds(),{x:1100,y:750,width:100,height:50});f.window.webContents.emit('did-start-navigation',{},'http://127.0.0.1:4317/home',false,true);assert.equal(view.visible,false);assert.equal(f.manager.status().visible,false);f.manager.dispose();assert.equal(view.webContents.closed,true);assert.equal(f.window.children.length,0);assert.equal(f.session.listenerCount('will-download'),0);});
 test('requested new file B is emitted immediately and a stale A navigation cannot reset its status',()=>{const f=fixture();f.manager.show({url:'https://www.figma.com/design/A/name',bounds,projectId:'1'});f.manager.show({url:'https://www.figma.com/design/B/name',bounds,projectId:'1'});assert.equal(f.manager.status().fileKey,'B');f.manager.view.webContents.emit('did-fail-load',{},-105,'old A DNS error','https://www.figma.com/design/A/name',true);assert.equal(f.manager.status().error,null);assert.equal(f.manager.status().loading,true);f.manager.view.webContents.emit('did-navigate',{},'https://www.figma.com/design/A/name');assert.equal(f.manager.status().fileKey,'B');f.manager.view.webContents.emit('did-navigate',{},'https://www.figma.com/design/B/name?node-id=7-9');assert.equal(f.manager.status().nodeId,'7:9');f.manager.show({bounds,projectId:'2'});assert.equal(f.manager.status().url,host.DEFAULT_URL);f.manager.dispose();});
 test('clipboard permissions require own visible Figma main frame and a recent real input event',()=>{const f=fixture();f.manager.show({bounds});const c=f.manager.view.webContents;c.url='https://www.figma.com/design/a/name';const request=(name,details={isMainFrame:true,requestingUrl:c.url})=>{let result;f.session.permission(c,name,value=>result=value,details);return result;};assert.equal(request('clipboard-read'),false);c.emit('before-mouse-event',{}, {type:'mouseDown'});assert.equal(request('clipboard-read'),true);assert.equal(request('clipboard-sanitized-write'),true);assert.equal(request('fileSystem'),false);assert.equal(request('media'),false);assert.equal(request('clipboard-read',{isMainFrame:false,requestingUrl:c.url}),false);f.manager.hide();assert.equal(request('clipboard-read'),false);f.manager.dispose();});
 test('downloads require user interaction and retain a native save dialog rather than an automatic path',()=>{const f=fixture();f.manager.show({bounds});const c=f.manager.view.webContents;c.url='https://www.figma.com/design/a/name';const item={getFilename:()=>'/../../export.svg',setSaveDialogOptions(value){this.options=value;}};let e=event();f.session.emit('will-download',e,item,c);assert.equal(e.prevented,true);c.emit('before-input-event',{}, {type:'keyDown'});e=event();f.session.emit('will-download',e,item,c);assert.equal(e.prevented,false);assert.equal(item.options.defaultPath,'/tmp/export.svg');assert.equal(Object.hasOwn(item,'savePath'),false);e=event();f.session.emit('will-download',e,item,new Contents());assert.equal(e.prevented,true);f.manager.dispose();});
 test('login popups stay sandboxed without preload, reject local URLs and are destroyed with their owner',()=>{const f=fixture();f.manager.show({bounds});const c=f.manager.view.webContents;const allowed=c.popup({url:'https://accounts.google.com/o/oauth2/auth'});assert.equal(allowed.action,'allow');assert.equal(allowed.overrideBrowserWindowOptions.webPreferences.nodeIntegration,false);assert.equal(Object.hasOwn(allowed.overrideBrowserWindowOptions.webPreferences,'preload'),false);assert.equal(c.popup({url:'http://127.0.0.1:4317/__local/settings'}).action,'deny');assert.equal(c.popup({url:'file:///tmp/x'}).action,'deny');const popup=new Window();c.emit('did-create-window',popup);const e=event();popup.webContents.emit('will-navigate',e,'http://127.0.0.1:4317');assert.equal(e.prevented,true);f.manager.dispose();assert.equal(popup.destroyed,true);});
+test('subframe redirects leave the main Figma view and login windows alone',()=>{
+  const f=fixture(),file='https://www.figma.com/design/A/name';
+  f.manager.show({url:file,bounds});
+  const contents=f.manager.view.webContents;
+  function redirect(url,isMainFrame){
+    const details={...event(),url,isMainFrame};
+    contents.emit('will-redirect',details,url,false,isMainFrame);
+    return details;
+  }
+  const tracking='https://tracking.example.test/activity;frm=2';
+  assert.equal(redirect(tracking,false).prevented,false);
+  assert.equal(redirect('https://marketing.figma.com/frame',false).prevented,false);
+  assert.equal(f.manager.requestedURL,file);
+  assert.equal(f.manager.authWindows.size,0);
+
+  const next='https://www.figma.com/design/B/name';
+  assert.equal(redirect(next,true).prevented,false);
+  assert.equal(f.manager.requestedURL,next);
+  assert.equal(redirect('http://localhost:4317/__local/settings',true).prevented,true);
+  assert.equal(f.manager.authWindows.size,0);
+  const login='https://accounts.google.com/o/oauth2/auth';
+  assert.equal(redirect(login,true).prevented,true);
+  assert.deepEqual([...f.manager.authWindows].map(window=>window.webContents.getURL()),[login]);
+  f.manager.dispose();
+});
 test('Figma bridge identity accepts only the local parent main frame',()=>{const f=fixture(),wc=f.window.webContents,frame=wc.mainFrame;assert.equal(host.isTrustedLocalMainFrame({sender:wc,senderFrame:frame},f.window,'http://127.0.0.1:4317'),true);assert.equal(host.isTrustedLocalMainFrame({sender:wc,senderFrame:{url:frame.url}},f.window,'http://127.0.0.1:4317'),false);assert.equal(host.isTrustedLocalMainFrame({sender:new Contents(),senderFrame:frame},f.window,'http://127.0.0.1:4317'),false);frame.url='https://www.figma.com/design/a/name';assert.equal(host.isTrustedLocalMainFrame({sender:wc,senderFrame:frame},f.window,'http://127.0.0.1:4317'),false);f.manager.dispose();});
 test('reveal obtains metadata from the backend, checks project and realpath and cannot reveal a renderer supplied file',async t=>{const directory=await fs.mkdtemp(path.join(os.tmpdir(),'m0-figma-host-')),plugin=path.join(directory,'.local-data/figma-plugin/project-one');await fs.mkdir(plugin,{recursive:true});const manifest=path.join(plugin,'manifest.json');await fs.writeFile(manifest,'{}');t.after(()=>fs.rm(directory,{recursive:true,force:true}));let metadata={pluginDirectory:plugin,manifestPath:manifest,projectId:1};const f=fixture({root:directory,fetch:async url=>{assert.equal(new URL(url).pathname,'/__local/figma/metadata');assert.equal(new URL(url).searchParams.get('projectId'),'1');return{ok:true,json:async()=>metadata};}});const result=await f.manager.revealBridgePlugin({projectId:'1',manifestPath:'/etc/passwd'});assert.equal(result.revealed,true);assert.deepEqual(f.revealed,[await fs.realpath(manifest)]);metadata={...metadata,projectId:2};await assert.rejects(f.manager.revealBridgePlugin({projectId:'1'}),/上下文/);const outside=path.join(directory,'outside');await fs.mkdir(outside);await fs.writeFile(path.join(outside,'manifest.json'),'{}');metadata={pluginDirectory:outside,manifestPath:path.join(outside,'manifest.json'),projectId:1};await assert.rejects(f.manager.revealBridgePlugin({projectId:'1'}),/不属于/);f.manager.dispose();});
-test('preload exposes a fixed narrow Figma API and status listener with unsubscribe',async()=>{const source=await fs.readFile(path.join(__dirname,'../desktop/preload.cjs'),'utf8'),ipc=new EventEmitter(),calls=[];ipc.invoke=(...args)=>{calls.push(args);return Promise.resolve(true);};let bridge;vm.runInNewContext(source,{require:name=>{assert.equal(name,'electron');return{contextBridge:{exposeInMainWorld:(name,value)=>{assert.equal(name,'m0LocalDesktop');bridge=value;}},ipcRenderer:ipc};}});assert.deepEqual(Object.keys(bridge.figmaHost).sort(),['available','getStatus','hide','onStatus','openExternal','revealBridgePlugin','show','updateBounds'].sort());await bridge.figmaHost.show({bounds,url:'https://figma.new'});assert.equal(calls[0][0],'m0-local:figma-host');let seen;const unsubscribe=bridge.figmaHost.onStatus(s=>seen=s);ipc.emit('m0-local:figma-status',{}, {url:'https://figma.new/'});assert.equal(seen.url,'https://figma.new/');unsubscribe();assert.equal(ipc.listenerCount('m0-local:figma-status'),0);});
+test('preload exposes narrow account, draft and host operations with a removable status listener',async()=>{
+  const source=await fs.readFile(path.join(__dirname,'../desktop/preload.cjs'),'utf8');
+  const ipc=new EventEmitter(),calls=[],exposed=new Map();
+  ipc.invoke=(...args)=>{calls.push(args);return Promise.resolve(true);};
+  vm.runInNewContext(source,{require:name=>{
+    assert.equal(name,'electron');
+    return{contextBridge:{exposeInMainWorld:(name,value)=>exposed.set(name,value)},ipcRenderer:ipc};
+  }});
+  assert.deepEqual([...exposed.keys()].sort(),['m0LocalDesktop','m0LocalFigma']);
+  const account=exposed.get('m0LocalFigma'),{figmaHost}=exposed.get('m0LocalDesktop');
+  assert.deepEqual(Object.keys(account).sort(),['createDraft','getStatus','login']);
+  assert.deepEqual(Object.keys(figmaHost).sort(),['available','getStatus','hide','onStatus','openExternal','revealBridgePlugin','show','updateBounds'].sort());
+  await account.getStatus();
+  await account.login();
+  await account.createDraft();
+  assert.deepEqual(calls,[['m0-local:figma-host','getAccountStatus'],['m0-local:figma-host','login'],['m0-local:figma-host','createDraft']]);
+  await figmaHost.show({bounds,url:'https://figma.new'});
+  assert.equal(calls[3][0],'m0-local:figma-host');
+  let seen;
+  const unsubscribe=figmaHost.onStatus(status=>seen=status);
+  ipc.emit('m0-local:figma-status',{}, {url:'https://figma.new/'});
+  assert.equal(seen.url,'https://figma.new/');
+  unsubscribe();
+  assert.equal(ipc.listenerCount('m0-local:figma-status'),0);
+});
 
 function bridgeFixture(){
   const f=fixture();f.manager.show({url:'https://www.figma.com/design/A/name',bounds});
   const contents=f.manager.view.webContents,frame={url:'about:srcdoc',origin:'null',top:contents.mainFrame,detached:false};
   contents.mainFrame.framesInSubtree.push(frame);
-  const request={url:'http://127.0.0.1:4317/__local/figma/bridge/pair',method:'POST',resourceType:'xhr',webContentsId:contents.id,frame,requestHeaders:{Origin:'null','Content-Type':'application/json'}};
+  const request={url:'http://localhost:4317/__local/figma/bridge/pair',method:'POST',resourceType:'xhr',webContentsId:contents.id,frame,requestHeaders:{Origin:'null','Content-Type':'application/json'}};
   return{...f,contents,frame,request};
 }
 test('only the configured four plugin bridge routes and their real methods can leave an opaque child frame',()=>{
   const f=bridgeFixture(),{contents,request}=f,base=f.manager.baseURL;
-  for(const[route,method]of [['pair','POST'],['selection','POST'],['pull','GET'],['ack','POST']]){
-    const details={...request,url:'http://127.0.0.1:4317/__local/figma/bridge/'+route+(route==='pull'?'?fileKey=A&sessionId=S':''),method};
-    assert.equal(host.allowsBridgeRequest(details,base,contents),true,route);
-    assert.equal(host.allowsBridgeRequest({...details,method:'DELETE'},base,contents),false,route);
-    let result;f.session.request(details,value=>result=value);assert.equal(result.cancel,false);
+  for(const hostname of ['127.0.0.1','localhost']){
+    for(const[route,method]of [['pair','POST'],['selection','POST'],['pull','GET'],['ack','POST']]){
+      const url=`http://${hostname}:4317/__local/figma/bridge/${route}`+(route==='pull'?'?fileKey=A&sessionId=S':'');
+      const details={...request,url,method};
+      assert.equal(host.allowsBridgeRequest(details,base,contents),true,url);
+      assert.equal(host.allowsBridgeRequest({...details,method:'DELETE'},base,contents),false,url);
+      let result;f.session.request(details,value=>result=value);assert.equal(result.cancel,false,url);
+    }
   }
-  for(const url of ['http://127.0.0.1:4317/__local/rpc','http://127.0.0.1:4317/__local/model','http://127.0.0.1:4317/__local/figma/bridge/commands','http://127.0.0.1:4317/__local/figma/bridge/status','http://127.0.0.1:4317/__local/figma/bridge/pair/','http://127.0.0.1:4318/__local/figma/bridge/pair','http://localhost:4317/__local/figma/bridge/pair','https://127.0.0.1:4317/__local/figma/bridge/pair'])assert.equal(host.allowsBridgeRequest({...request,url},base,contents),false,url);
+  for(const url of [
+    'http://127.0.0.1:4317/__local/rpc','http://localhost:4317/__local/model',
+    'http://localhost:4317/__local/figma/bridge/commands','http://127.0.0.1:4317/__local/figma/bridge/status',
+    'http://localhost:4317/__local/figma/bridge/pair/','http://127.0.0.1:4318/__local/figma/bridge/pair',
+    'http://localhost:4318/__local/figma/bridge/pair','http://localhost.evil.test:4317/__local/figma/bridge/pair',
+    'http://other.localhost:4317/__local/figma/bridge/pair','http://localhost.:4317/__local/figma/bridge/pair',
+    'http://[::1]:4317/__local/figma/bridge/pair','https://localhost:4317/__local/figma/bridge/pair',
+  ])assert.equal(host.allowsBridgeRequest({...request,url},base,contents),false,url);
   for(const patch of [{resourceType:'mainFrame'},{resourceType:'image'},{method:'GET'},{frame:contents.mainFrame},{frame:null},{webContentsId:contents.id+1},{frame:{...f.frame,origin:'https://www.figma.com'}},{frame:{...f.frame,top:new Contents().mainFrame}}])assert.equal(host.allowsBridgeRequest({...request,...patch},base,contents),false,JSON.stringify(patch,(_,v)=>typeof v==='object'&&v?.top?'frame':v));
   assert.equal(host.allowsBridgeRequest({...request,url:request.url.replace(':4317',':4359')},'http://127.0.0.1:4359',contents),true);
   f.manager.dispose();
@@ -82,6 +435,8 @@ test('loopback network permission is limited to own opaque child and cannot gran
   const check=(contents,name,origin='null',d=details)=>f.session.check(contents,name,origin,d);
   assert.equal(check(f.contents,'local-network-access'),true);assert.equal(check(f.contents,'loopback-network'),true);
   assert.equal(check(f.contents,'local-network'),false);assert.equal(check(f.contents,'local-network-access','https://www.figma.com'),false);
+  assert.equal(check(f.contents,'loopback-network','http://localhost:4317'),false);
+  assert.equal(check(f.contents,'loopback-network','null',{...details,requestingUrl:f.request.url}),false);
   assert.equal(check(f.contents,'local-network-access','null',{isMainFrame:true,requestingUrl:f.contents.getURL()}),false);
   assert.equal(check(new Contents(),'local-network-access'),false);assert.equal(check(null,'local-network-access'),false);
   let allowed;f.session.permission(f.contents,'local-network-access',value=>allowed=value,details);assert.equal(allowed,true);

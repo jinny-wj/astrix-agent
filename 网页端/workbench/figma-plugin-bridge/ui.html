@@ -18,36 +18,84 @@ function ticket(connection){return{connection,origin:connection.origin,generatio
 function current(value,authorized=false){const c=value.connection;return c.generation===value.generation&&c.origin===value.origin&&c.credentials===value.credentials&&snapshot?.fileKey===value.fileKey&&snapshot?.sessionId===value.sessionId&&(!authorized||c.authorized);}
 function cancel(connection){const previous=connection.origin;connection.generation++;for(const controller of connection.controllers)controller.abort();connection.controllers.clear();connection.authorized=false;connection.credentials=null;connection.upload=Promise.resolve();connection.lastUpload=0;connection.busy=false;connection.resuming=null;connection.pairing=false;$('pair'+connection.suffix).disabled=false;for(const [id,value]of pending)if(value.ticket.connection===connection)pending.delete(id);if(previous)parent.postMessage({pluginMessage:{type:'cancel-connection',connectionId:previous}},'*');}
 function selectedEndpoint(connection){const origin=endpoint($('base'+connection.suffix).value);if(connections.some(other=>other!==connection&&other.origin===origin&&(other.authorized||other.credentials||other.pairing)))throw Error('此本机服务已在另一连接中使用');return origin;}
-async function request(value,route,body,auth=true){
-  if(!current(value,auth))throw Error('连接已切换，原请求未继续');
+async function request(value,route,body,{auth=true,duringPairing=false}={}){
+  const requiresActiveConnection=auth&&!duringPairing;
+  if(!current(value,requiresActiveConnection)||(auth&&!value.credentials))throw Error('连接已切换，原请求未继续');
   const headers={};if(body)headers['content-type']='application/json';if(auth)headers.authorization='Bearer '+value.credentials.token;
   const controller=typeof AbortController==='function'?new AbortController():null;if(controller)value.connection.controllers.add(controller);
   const timer=controller&&typeof setTimeout==='function'?setTimeout(()=>controller.abort(),10000):null;
   // The manifest permits localhost development URLs. Keep the original
   // canonical origin for pairing/storage/receipts; change transport only.
   const transport=new URL(value.origin+'/__local/figma/bridge/'+route);transport.hostname='localhost';
-  try{const response=await fetch(transport.href,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,...(controller?{signal:controller.signal}:{})});const result=await response.json();if(!current(value,auth))throw Error('连接已切换，已忽略原请求结果');if(!response.ok)throw Object.assign(Error(result.error||'请求失败 '+response.status),{status:response.status});return result;}
+  try{const response=await fetch(transport.href,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,...(controller?{signal:controller.signal}:{})});const result=await response.json();if(!current(value,requiresActiveConnection))throw Error('连接已切换，已忽略原请求结果');if(!response.ok)throw Object.assign(Error(result.error||'请求失败 '+response.status),{status:response.status});return result;}
   finally{if(timer!==null)clearTimeout(timer);if(controller)value.connection.controllers.delete(controller);}
 }
 function persist(connection){const credentials={...connection.credentials,base:connection.origin,...scope()};saved[connection.origin]=credentials;parent.postMessage({pluginMessage:{type:'save-pairing',endpoint:connection.origin,credentials}},'*');}
 function failed(connection,value,error){if(!current(value))return;log(connection,error.name==='AbortError'?'本机请求已中止或超时':error.message);if(error.status===401||error.status===403){cancel(connection);status(connection,'连接失效，请重新配对');}}
+async function sendSelection(value,selection,options){
+  const result=await request(value,'selection',{fileKey:value.fileKey,sessionId:value.sessionId,snapshot:selection},options);
+  if(result?.ok!==true)throw Error('本机服务未确认当前选区');
+}
+function showSelection(connection,selection){
+  connection.lastUpload=Date.now();
+  status(connection,'已配对 · '+selection.documentName+' · '+selection.nodes.length+' 个选中图层');
+}
 function publish(connection){
   if(!connection.authorized||!connection.credentials||!snapshot)return connection.upload;
   const value=ticket(connection),selection=snapshot;
-  connection.upload=connection.upload.catch(()=>{}).then(()=>request(value,'selection',{fileKey:value.fileKey,sessionId:value.sessionId,snapshot:selection})).then(()=>{if(!current(value,true))return;connection.lastUpload=Date.now();status(connection,'已配对 · '+selection.documentName+' · '+selection.nodes.length+' 个选中图层');}).catch(error=>failed(connection,value,error));
+  connection.upload=connection.upload.catch(()=>{}).then(()=>sendSelection(value,selection)).then(()=>{if(current(value,true))showSelection(connection,selection);}).catch(error=>failed(connection,value,error));
   return connection.upload;
 }
+async function confirmPairing(value,result){
+  if(!current(value))return false;
+  const connection=value.connection,selection=snapshot;
+  connection.credentials={...result,base:value.origin};
+  const candidate=ticket(connection);
+  try{await sendSelection(candidate,selection,{duringPairing:true});}
+  catch(error){if(current(candidate))connection.credentials=value.credentials;throw error;}
+  if(!current(candidate))return false;
+  connection.authorized=true;
+  showSelection(connection,selection);
+  persist(connection);
+  if(snapshot!==selection)void publish(connection);
+  return true;
+}
+function pairingFailed(connection,error,label){
+  cancel(connection);
+  const instruction=error.status===409?'断开此端，重新运行插件后使用新的配对码':'请重新配对';
+  status(connection,label+' · '+instruction);
+  log(connection,label+'：'+(error.name==='AbortError'?'本机请求超时':error.message));
+}
 async function resume(connection){
-  if(!restored||!snapshot||!connection.credentials)return;if(connection.resuming)return connection.resuming;
+  if(!restored||!snapshot||!connection.credentials||connection.pairing)return;if(connection.resuming)return connection.resuming;
   if(connection.credentials.fileKey!==snapshot.fileKey){cancel(connection);status(connection,'保存的连接属于其他文件，请为当前文件配对');return;}
-  const value=ticket(connection),operation=(async()=>{try{const result=await request(value,'pair',{token:value.credentials.token,fileKey:value.fileKey,sessionId:value.sessionId},false);if(!current(value))return;connection.credentials={...result,base:connection.origin};connection.authorized=true;persist(connection);await publish(connection);}catch(error){if(current(value)){cancel(connection);status(connection,'恢复连接失败，请重新配对');log(connection,'恢复连接失败：'+(error.name==='AbortError'?'请求超时':error.message));}}})();
+  const value=ticket(connection),operation=(async()=>{
+    try{
+      const result=await request(value,'pair',{token:value.credentials.token,fileKey:value.fileKey,sessionId:value.sessionId},{auth:false});
+      await confirmPairing(value,result);
+    }catch(error){if(current(value))pairingFailed(connection,error,'恢复连接失败');}
+  })();
   connection.resuming=operation;try{await operation;}finally{if(connection.resuming===operation)connection.resuming=null;}
 }
 function change(connection){const origin=selectedEndpoint(connection);if(origin===connection.origin)return;cancel(connection);connection.origin=origin;$('base'+connection.suffix).value=origin;connection.credentials=saved[origin]||null;status(connection,'尚未连接');if(connection.credentials)void resume(connection);}
 async function pair(connection){
   if(!snapshot?.fileKey){log(connection,'无法读取文件标识，请使用 Figma Desktop 开发插件或组织私有插件');return;}
-  try{const origin=selectedEndpoint(connection);cancel(connection);connection.origin=origin;$('base'+connection.suffix).value=origin;connection.pairing=true;$('pair'+connection.suffix).disabled=true;const value=ticket(connection);try{const result=await request(value,'pair',{code:$('code'+connection.suffix).value.trim(),fileKey:value.fileKey,sessionId:value.sessionId},false);if(!current(value))return;connection.credentials={...result,base:origin};connection.authorized=true;$('code'+connection.suffix).value='';persist(connection);await publish(connection);log(connection,'已绑定当前真实 Figma 文件');}catch(error){if(current(value)){status(connection,'配对未完成');log(connection,error.name==='AbortError'?'配对请求超时':error.message);}}finally{if(connection.generation===value.generation){connection.pairing=false;$('pair'+connection.suffix).disabled=false;}}}
-  catch(error){log(connection,error.message);}
+  let origin;
+  try{origin=selectedEndpoint(connection);}catch(error){log(connection,error.message);return;}
+  cancel(connection);
+  connection.origin=origin;
+  $('base'+connection.suffix).value=origin;
+  connection.pairing=true;
+  $('pair'+connection.suffix).disabled=true;
+  status(connection,'正在配对…');
+  const value=ticket(connection),code=$('code'+connection.suffix);
+  try{
+    const result=await request(value,'pair',{code:code.value.trim(),fileKey:value.fileKey,sessionId:value.sessionId},{auth:false});
+    if(!current(value))return;
+    code.value='';
+    if(await confirmPairing(value,result))log(connection,'已绑定当前真实 Figma 文件');
+  }catch(error){if(current(value))pairingFailed(connection,error,'配对未完成');}
+  finally{if(connection.generation===value.generation){connection.pairing=false;$('pair'+connection.suffix).disabled=false;}}
 }
 async function poll(connection){
   if(!connection.authorized||!connection.credentials||!snapshot||connection.busy)return;

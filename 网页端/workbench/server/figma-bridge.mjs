@@ -14,7 +14,7 @@ const string=(value,field,max=500)=>{if(typeof value!=='string'||!value.trim()||
 const number=(value,name,min,max)=>{if(typeof value!=='number'||!Number.isFinite(value)||value<min||value>max)throw fail(name+' 数值超出范围');return value;};
 const isObject=value=>value&&typeof value==='object'&&!Array.isArray(value);
 const sourceDir=path.join(layoutConfig.getLayout().webRoot,'figma-plugin-bridge');
-const writeTypes=new Set(['create-frame','create-text','patch-nodes']);
+const writeTypes=new Set(['create-frame','create-text','create-layout','patch-nodes']);
 const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema']);
 const safeEqual=(left,right)=>typeof left==='string'&&left.length===right.length&&timingSafeEqual(Buffer.from(left),Buffer.from(right));
 
@@ -37,6 +37,46 @@ function patch(value){
     case 'set-layout-spacing':if(!['itemSpacing','paddingTop','paddingRight','paddingBottom','paddingLeft'].includes(value.property))throw fail('布局属性无效');return {kind:value.kind,property:value.property,value:number(value.value,'布局间距',0,10000)};
     default:throw fail('不支持的修改类型');
   }
+}
+
+export function normalizeLayoutNodes(values){
+  if(!Array.isArray(values)||values.length<1||values.length>80)throw fail('设计布局需要 1–80 个图层');
+  const depths=[];
+  return values.map((value,index)=>{
+    if(!isObject(value)||!['FRAME','RECTANGLE','TEXT'].includes(value.type))throw fail('布局仅支持画框、矩形和文字');
+    const {type,parentIndex}=value;
+    if(index===0&&(type!=='FRAME'||parentIndex!==undefined))throw fail('布局的第一项必须是根画框');
+    if(index>0&&(!Number.isInteger(parentIndex)||parentIndex<0||parentIndex>=index||values[parentIndex].type!=='FRAME'))throw fail('子图层需要指向前面的画框');
+    depths[index]=index===0?1:depths[parentIndex]+1;
+    if(depths[index]>8)throw fail('布局画框嵌套过深');
+    const node={type,name:string(value.name,'图层名称',200),x:number(value.x??0,'X',-100000,100000),y:number(value.y??0,'Y',-100000,100000)};
+    if(index>0)node.parentIndex=parentIndex;
+    if(type!=='TEXT'||value.width!==undefined||value.height!==undefined){
+      node.width=number(value.width,'宽度',0.01,100000);
+      node.height=number(value.height,'高度',0.01,100000);
+    }
+    if(value.fill!==undefined)node.fill=color(value.fill);
+    if(value.cornerRadius!==undefined){
+      if(type==='TEXT')throw fail('文字图层无法设置圆角');
+      node.cornerRadius=number(value.cornerRadius,'圆角',0,10000);
+    }
+    if(type==='TEXT'){
+      if(typeof value.characters!=='string'||value.characters.length>2000||value.characters.includes('\0'))throw fail('文字内容无效或过长');
+      node.characters=value.characters;
+      node.fontSize=number(value.fontSize??16,'字号',1,1000);
+      if(value.fontWeight!==undefined){
+        if(!['regular','medium','semibold','bold'].includes(value.fontWeight))throw fail('不支持该文字字重');
+        node.fontWeight=value.fontWeight;
+      }
+    }
+    if(value.layout!==undefined||value.gap!==undefined||value.padding!==undefined){
+      if(type!=='FRAME'||!['horizontal','vertical'].includes(value.layout))throw fail('自动布局只可应用于画框');
+      node.layout=value.layout;
+      node.gap=number(value.gap??0,'间距',0,10000);
+      node.padding=number(value.padding??0,'内边距',0,10000);
+    }
+    return node;
+  });
 }
 
 /** Paired loopback transport. Only a Figma Plugin API execution receipt can
@@ -136,6 +176,17 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       const selected=new Map(session.selection.nodes.map(node=>[node.id,node])),ids=new Set();
       command.targets=input.targets.map(target=>{if(!isObject(target))throw fail('目标无效');const nodeId=binding(target.nodeId,'nodeId'),expectedType=binding(target.expectedType,'expectedType');if(ids.has(nodeId))throw fail('目标重复');ids.add(nodeId);if(command.lock==='selection'&&(!selected.has(nodeId)||selected.get(nodeId).type!==expectedType))throw fail('目标不在已锁定选区或类型已变化',409);if(!Array.isArray(target.patches)||!target.patches.length||target.patches.length>20)throw fail('修改项数量无效');return {nodeId,expectedType,patches:target.patches.map(patch)};});
     }
+    if(type==='create-layout'){
+      command.pageId=binding(input.pageId,'页面');
+      if(command.pageId!==session.selection.pageId)throw fail('Figma 页面已变化，请重新发送',409);
+      if(input.parentId!==undefined){
+        const parentId=binding(input.parentId,'父级画框');
+        const [parent]=session.selection.nodes;
+        if(session.selection.nodes.length!==1||parent?.id!==parentId||parent.type!=='FRAME')throw fail('请只选中要放入内容的画框',409);
+        command.parentId=parentId;
+      }
+      command.nodes=normalizeLayoutNodes(input.nodes);
+    }
     if(type==='create-frame'||type==='create-text'){
       command.name=input.name===undefined?'Astrix '+(type==='create-frame'?'Frame':'Text'):string(input.name,'名称');
       command.x=input.x===undefined?0:number(input.x,'x',-1e7,1e7);command.y=input.y===undefined?0:number(input.y,'y',-1e7,1e7);
@@ -196,6 +247,16 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const pairing=await authenticate(body,token);if(!Array.isArray(body.results)||body.results.length>10||bytes(body)>4.5*1024*1024)throw fail('执行回执无效或过大');const accepted=[];
     // Validate the complete batch before completing any waiters.
     for(const result of body.results){const record=commands.get(result?.id);if(!record||record.pairingId!==pairing.id||record.command.fileKey!==body.fileKey||record.command.sessionId!==body.sessionId)throw fail('回执不属于该配对/文件/会话',403);if(result.fileKey!==body.fileKey||result.sessionId!==body.sessionId||typeof result.ok!=='boolean')throw fail('回执文件/会话不匹配',403);if(!Array.isArray(result.changedNodeIds)||result.changedNodeIds.length>100)throw fail('回执变更列表无效');if(record.command.type==='patch-nodes'){const ids=new Set(record.command.targets.map(target=>target.nodeId));if(result.changedNodeIds.some(id=>!ids.has(id))||result.nodeResults?.some(value=>!ids.has(value.nodeId)))throw fail('回执包含目标之外的图层',403);}}
+    for(const result of body.results){
+      const record=commands.get(result.id);
+      if(record.command.type!=='create-layout'||!result.ok)continue;
+      const nodes=result.data?.content?.nodes;
+      if(!Array.isArray(nodes)||nodes.length!==record.command.nodes.length||result.changedNodeIds.length!==nodes.length||
+        result.nodeId!==nodes[0]?.id||new Set(result.changedNodeIds).size!==nodes.length||
+        nodes.some((node,index)=>!node||typeof node.id!=='string'||node.id!==result.changedNodeIds[index]||node.type!==record.command.nodes[index].type)){
+        throw fail('布局回执缺少已创建的真实图层',409);
+      }
+    }
     for(const result of body.results){const record=commands.get(result.id);complete(record,'completed',result);accepted.push(result.id);}return {ok:true,accepted};
   }
   async function status(input={}){

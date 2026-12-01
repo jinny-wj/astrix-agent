@@ -5,6 +5,12 @@ const { contextBridge, ipcRenderer } = require('electron');
 const windowCall = (method) => ipcRenderer.invoke('m0-local:window', method);
 const chooseWorkspace = (initialPath) => ipcRenderer.invoke('m0-local:choose-workspace', initialPath);
 
+contextBridge.exposeInMainWorld('m0LocalFigma', Object.freeze({
+  getStatus: () => ipcRenderer.invoke('m0-local:figma-host', 'getAccountStatus'),
+  login: () => ipcRenderer.invoke('m0-local:figma-host', 'login'),
+  createDraft: () => ipcRenderer.invoke('m0-local:figma-host', 'createDraft'),
+}));
+
 contextBridge.exposeInMainWorld('m0LocalDesktop', Object.freeze({
   isDesktop: true,
   chooseWorkspace,

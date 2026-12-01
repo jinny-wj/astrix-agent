@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rebrandWorkbench } from './branding.mjs';
 import {patchDesignEntry} from './design-entry.mjs';
+import {patchFigmaChatEntry} from './figma-chat-entry.mjs';
 import {patchHomeFigmaCatalog} from './home-catalog-patch.mjs';
 import layoutConfig from '../../../packages/astrix-workbench/layout.cjs';
 
@@ -18,13 +19,18 @@ if(args.length===1&&args[0]==='--refresh-local'){
   let current=await readFile(file,'utf8');
   if(!current.includes('/local-runtime.js'))throw new Error('Restore the Workbench UI resources before refreshing local scripts');
   await copyFile(path.join(here,'clarification-monitor.js'),path.join(publicRoot,'clarification-monitor.js'));
-  for(const name of ['api-settings.js','api-settings-model.mjs','api-settings.css','home-connections.js','local-runtime.js','home-figma-catalog.js','figma-catalog-model.mjs','home-figma-catalog.css'])await copyFile(path.join(here,name),path.join(publicRoot,name));
+  for(const name of ['api-settings.js','api-settings-model.mjs','api-settings.css','home-connections.js','local-runtime.js','home-figma-catalog.js','figma-catalog-model.mjs','home-figma-catalog.css','figma-workspace.html','figma-workspace.js','figma-workspace.css','figma-chat.css','figma-oauth-complete.js'])await copyFile(path.join(here,name),path.join(publicRoot,name));
   // Existing installations can discard the retired authored section without
   // downloading or restoring the original vendor cache again.
   const assets=path.join(publicRoot,'vendor/s2-12205.kwimgs.com/kos/proj-gis/Z2lz/kos/nlav12205/workbench/assets');
   for(const name of await readdir(assets)){
     if(name==='index-v2-BGt4TMzj.js'){
       const target=path.join(assets,name),source=await readFile(target,'utf8'),updated=patchDesignEntry(source);
+      if(updated!==source)await writeFile(target,updated);
+      continue;
+    }
+    if(name==='index-DUavl_ol.js'){
+      const target=path.join(assets,name),source=await readFile(target,'utf8'),updated=patchFigmaChatEntry(source);
       if(updated!==source)await writeFile(target,updated);
       continue;
     }
@@ -52,6 +58,7 @@ if(args.length===1&&args[0]==='--refresh-local'){
   if(!current.includes('src="/clarification-monitor.js"')){
     current=current.replace('</head>','  <script src="/clarification-monitor.js" defer></script>\n</head>');
   }
+  if(!current.includes('href="/figma-chat.css"'))current=current.replace('</head>','  <link rel="stylesheet" href="/figma-chat.css">\n</head>');
   if(!current.includes('href="/home-figma-catalog.css"'))current=current.replace('</head>','  <link rel="stylesheet" href="/home-figma-catalog.css">\n</head>');
   await writeFile(file,current);
   console.log('Refreshed local UI, installed the real Figma catalog and removed the retired placeholder.');
@@ -169,6 +176,10 @@ function rewrite(text, name) {
     text=text.replace(canvasVisibility,'rr=W(()=>{if(window.__M0_LOCAL_RUNTIME__)return!0;if(d.query.homeEntryId&&!st.value)');
     patches.push({ file: name, purpose: 'Use the recovered native KSCode host with browser fallback in Code, honor persisted Code mode, skip cloud demos, and make the local Design pane available without a Figma file.', matchCount: 5 });
   }
+  if (name.endsWith('/assets/index-DUavl_ol.js')) {
+    text = patchFigmaChatEntry(text);
+    patches.push({ file: name, purpose: 'Allow Design chat with the selected live Astrix Figma Plugin Bridge context and preserve the original canvas checks outside local Design.', matchCount: 1 });
+  }
   if (name.endsWith('/assets/resize-container-CWxcyYgS.js')) {
     const canvasComponent = 'Vk=Xt({__name:"canvas",props:{curFigmaInfo:{}},setup(e){';
     if (!text.includes(canvasComponent)) throw new Error('Recovered Figma canvas pane changed');
@@ -199,7 +210,7 @@ for (const item of extraAssets.assets) {
 let html = rewrite(await readFile(path.join(sourceRoot, 'html-shell/home.static-shell.html'), 'utf8'), 'index.html');
 html = html.replace(/<!-- RECOVERED STATIC SHELL:[\s\S]*?-->/, '<!-- Recovered M0 UI, with an independently implemented localhost runtime. -->');
 html = html.replace(/<script[^>]*src=["']\/accessproxy_statics\/[^"']+["'][^>]*><\/script>/g, '');
-html = html.replace('<head>', '<head>\n  <link rel="stylesheet" href="/api-settings.css">\n  <link rel="stylesheet" href="/home-figma-catalog.css">\n  <script src="/local-runtime.js"></script>\n  <script src="/workflow-monitor.js" defer></script>\n  <script src="/clarification-monitor.js" defer></script>');
+html = html.replace('<head>', '<head>\n  <link rel="stylesheet" href="/api-settings.css">\n  <link rel="stylesheet" href="/home-figma-catalog.css">\n  <link rel="stylesheet" href="/figma-chat.css">\n  <script src="/local-runtime.js"></script>\n  <script src="/workflow-monitor.js" defer></script>\n  <script src="/clarification-monitor.js" defer></script>');
 html = html.replace(/<script type="module" crossorigin src="([^"]+)"><\/script>/,
   (_match, entry) => `<script type="module">await window.__m0LocalReady; await import(${JSON.stringify(entry)});</script>`);
 html = html.replace(/<title>[^<]*<\/title>/, '<title>Astrix</title>');
@@ -215,7 +226,7 @@ await copyFile(path.join(here, 'workflow-monitor.js'), path.join(publicRoot, 'wo
 await copyFile(path.join(here, 'clarification-monitor.js'), path.join(publicRoot, 'clarification-monitor.js'));
 await copyFile(path.join(here, 'local-codegen.html'), path.join(publicRoot, 'codegen.html'));
 await copyFile(path.join(here, 'local-codegen.js'), path.join(publicRoot, 'codegen.js'));
-for (const file of ['figma-workspace.html','figma-workspace.js','figma-workspace.css','figma-oauth-complete.html','figma-oauth-complete.js']) await copyFile(path.join(here,file),path.join(publicRoot,file));
+for (const file of ['figma-workspace.html','figma-workspace.js','figma-workspace.css','figma-chat.css','figma-oauth-complete.html','figma-oauth-complete.js']) await copyFile(path.join(here,file),path.join(publicRoot,file));
 await mkdir(path.join(publicRoot,'local-canvas'),{recursive:true});
 for (const file of await readdir(path.join(projectRoot,'canvas'))) {
   if (['index.html','style.css','app.mjs','model.mjs'].includes(file) || /^(?:vector-|collab).*\.mjs$/.test(file) && !file.endsWith('.test.mjs'))

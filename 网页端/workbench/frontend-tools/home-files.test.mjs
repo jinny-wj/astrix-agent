@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import {figmaCatalogInput,figmaThumbnailUrl,normalizeFigmaCatalog,figmaCatalogError,figmaCatalogWarnings,createFigmaCatalog,figmaCatalogDesignRoute,requestFigmaCatalogOpen,figmaCatalogReturnNeedsRefresh} from './figma-catalog-model.mjs';
+import {figmaCatalogInput,figmaThumbnailUrl,normalizeFigmaCatalog,figmaCatalogError,figmaCatalogWarnings,createFigmaCatalog,figmaCatalogDesignRoute,requestFigmaCatalogOpen,figmaCatalogReturnNeedsRefresh,desktopFigmaDraftURL} from './figma-catalog-model.mjs';
+import {createHomeFigmaDraft} from './home-figma-catalog.js';
 import {patchHomeFigmaCatalog} from './home-catalog-patch.mjs';
 
 const file=(key='realFile',name='真实设计稿')=>({key,name,url:'https://www.figma.com/design/'+key+'/Design?node-id=10-20&page-id=1-2&t=tracking',thumbnailUrl:'https://images.example.test/actual-thumbnail.png',lastModified:'2026-11-08T09:12:00Z',source:'saved'});
@@ -138,6 +139,42 @@ test('web opens official Figma through the safe local redirect synchronously bef
     if(!desktop){const popup=new URL(order[0].args[0],'http://127.0.0.1:5273');assert.equal(popup.pathname,'/__local/figma/catalog/launch');assert.equal(new URL(popup.searchParams.get('url')).searchParams.get('node-id'),'10-20');assert.deepEqual(order[0].args.slice(1),['_blank','noopener,noreferrer']);}
     assert.equal(order.at(-1).url,'/__local/figma/catalog/open');assert.equal(new URL(JSON.parse(order.at(-1).options.body).url).searchParams.get('node-id'),'10-20');finish(Response.json({route:'/aicode-v2?id=1'}));await pending;
   }
+});
+
+test('desktop drafts require a real Figma file URL that matches the native file key',()=>{
+  const url=desktopFigmaDraftURL({url:file().url,fileKey:'realFile'});
+  assert.equal(new URL(url).searchParams.get('t'),null);
+  for(const value of [null,{url:'https://figma.new/',fileKey:'realFile'},{url:'https://www.figma.com/login',fileKey:'realFile'},{url:'https://www.figma.com.evil.test/design/realFile',fileKey:'realFile'},{url:file().url,fileKey:'different'}])assert.throws(()=>desktopFigmaDraftURL(value),/有效的设计稿链接/);
+});
+
+test('desktop draft first awaits the native file, then retries only the local binding',async()=>{
+  const events=[],routes=[],requests=[];
+  let nativeCalls=0,finishNative;
+  const draft=createHomeFigmaDraft({
+    native:{createDraft:()=>{nativeCalls++;return new Promise(resolve=>{finishNative=resolve;});}},
+    origin:'http://127.0.0.1:4317',isHome:()=>true,navigate:route=>routes.push(route),onChange:state=>events.push(state),
+    request:async(url,options)=>{requests.push({url,options});return requests.length===1?Response.json({error:'offline'},{status:503}):Response.json({projectId:3,route:'/aicode-v2?id=3&mode=spark&autoOpenFigma=true'});},
+  });
+  const first=draft.start();await draft.start();
+  assert.equal(nativeCalls,1);assert.equal(requests.length,0);assert.equal(events.at(-1).phase,'creating');
+  finishNative({url:file().url,fileKey:'realFile'});await first;
+  assert.equal(routes.length,0);assert.equal(events.at(-1).canResume,true);assert.match(events.at(-1).message,/继续打开/);
+  await draft.start();
+  assert.equal(nativeCalls,1);assert.equal(requests.length,2);
+  for(const {url,options} of requests){assert.equal(url,'/__local/figma/workspace/open-draft');assert.equal(options.method,'POST');assert.equal(options.credentials,'same-origin');assert.deepEqual(JSON.parse(options.body),{url:desktopFigmaDraftURL({url:file().url,fileKey:'realFile'})});}
+  assert.deepEqual(routes,['/aicode-v2?id=3&mode=spark&autoOpenFigma=true']);assert.equal(draft.snapshot().canResume,false);
+});
+
+test('a canceled desktop draft binding ignores a late route and an unsafe reply never navigates',async()=>{
+  const routes=[];let finish,signal;
+  const draft=createHomeFigmaDraft({
+    native:{createDraft:async()=>({url:file().url,fileKey:'realFile'})},origin:'http://127.0.0.1:4317',isHome:()=>true,navigate:route=>routes.push(route),onChange:()=>{},
+    request:async(_url,options)=>{signal=options.signal;return new Promise(resolve=>{finish=resolve;});},
+  });
+  const pending=draft.start();await settle();draft.cancel();assert.equal(signal.aborted,true);
+  finish(Response.json({projectId:3,route:'/aicode-v2?id=3&mode=spark&autoOpenFigma=true'}));await pending;
+  const retry=draft.start();await settle();finish(Response.json({projectId:3,route:'https://external.test/aicode-v2?id=3&autoOpenFigma=true'}));await retry;
+  assert.deepEqual(routes,[]);assert.equal(draft.snapshot().canResume,true);
 });
 
 test('the reliable local Vue mount bypasses recovered recent files and is idempotent',()=>{

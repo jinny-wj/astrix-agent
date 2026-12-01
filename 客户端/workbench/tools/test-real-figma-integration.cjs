@@ -6,6 +6,7 @@ const layout=getLayout();
 const {app}=require('electron');
 const fs=require('node:fs/promises'),path=require('node:path');
 const root=path.resolve(__dirname,'..'),port=4361,origin='http://127.0.0.1:'+port;
+const checkDesignPanelsOnly=process.argv.includes('--design-panels');
 process.env.M0_LOCAL_PROFILE='real-figma-integration';process.env.M0_LOCAL_PORT=String(port);
 process.env.M0_LOCAL_DATA_DIR=path.join(root,'.local-data/real-figma-integration');process.env.M0_LOCAL_WORKSPACE=path.join(process.env.M0_LOCAL_DATA_DIR,'workspace');delete process.env.M0_LOCAL_URL;
 const report={mode:'real-website-desktop-and-plugin-api-fixture',assertions:{},steps:[]};let win,finishing=false,pump,ui,plugin;
@@ -15,6 +16,186 @@ const watchdog=setTimeout(()=>finish(false,Error('Real Figma integration exceede
 const request=async(route,body,method=body?'POST':'GET')=>{const response=await fetch(origin+route,{method,headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined});const value=await response.json();if(!response.ok)throw Error(JSON.stringify(value));return value;};
 const main=code=>win.webContents.executeJavaScript(code,true);
 const frame=code=>main(`document.querySelector('[data-m0-figma-workspace-frame]').contentWindow.eval(${JSON.stringify(code)})`);
+const designPanels=()=>frame(`(()=>{
+  const visible=element=>Boolean(element?.offsetWidth&&element.offsetHeight);
+  const skills=document.getElementById('design-skills-panel');
+  const catalog=skills?.querySelector('iframe');
+  return {
+    layersVisible:visible(document.getElementById('design-layers-panel')),
+    skillsVisible:visible(skills),
+    catalogSrc:catalog?.getAttribute('src')||null,
+    catalogReady:catalog?.contentDocument?.readyState==='complete'&&Boolean(catalog.contentDocument.querySelector('#list .item')),
+  };
+})()`);
+async function checkDesignPanelSwitch(host,remote){
+  await until(()=>host.visible&&host.view.getVisible(),'Layers view visible before switching');
+  const selection=()=>frame(`(()=>{
+    const {projectId,fileKey,sessionId,online,selection}=window.m0FigmaWorkspace.getStatus();
+    return {projectId,fileKey,sessionId,online,revision:selection?.revision,nodeIds:selection?.nodes.map(node=>node.id)};
+  })()`);
+  const before=await selection();
+  const initial=await designPanels();
+  report.assertions.designLayersDefault=initial.layersVisible&&!initial.skillsVisible&&!initial.catalogSrc;
+
+  await frame(`document.getElementById('design-panel-skills').click()`);
+  const skills=await until(async()=>{
+    const panels=await designPanels();
+    return panels.skillsVisible&&!panels.layersVisible&&!host.visible&&!host.view.getVisible()&&panels.catalogReady?panels:null;
+  },'Skills catalog visible while native Figma is suspended');
+  report.assertions.designSkillsCatalog=skills.catalogSrc==='/__local/skills?embedded=1';
+
+  await frame(`document.getElementById('design-panel-layers').click()`);
+  await until(async()=>{
+    const panels=await designPanels();
+    return host.visible&&host.view.getVisible()&&panels.layersVisible&&!panels.skillsVisible;
+  },'Layers and native Figma resume after Skills');
+  const after=await selection();
+  report.assertions.designLayersRestored=host.view.webContents===remote&&before.online&&before.nodeIds?.length>0&&JSON.stringify(after)===JSON.stringify(before);
+}
+function selectFixtureLayers(nodes) {
+  plugin.page.selection = nodes;
+  plugin.figma.ui.postMessage({type:'selection-snapshot', snapshot:plugin.snapshot()});
+}
+async function checkChatSelection() {
+  const chips = () => main(`[...document.querySelectorAll('.astrix-figma-chip')].map(chip => chip.textContent)`);
+  await until(async()=> (await chips()).includes(plugin.text.name), 'Figma text layer appears in the chat composer');
+  report.assertions.chatSelectionChip = await main(`document.querySelector('.rich-textarea-placeholder')?.textContent.includes('所选图层')`);
+  selectFixtureLayers([plugin.frame]);
+  await until(async()=> (await chips()).join() === plugin.frame.name, 'Figma frame replaces the previous chat chip');
+  const frameTarget = await main('window.__astrixFigmaChatContext()');
+  selectFixtureLayers([]);
+  await until(async()=> (await chips()).length === 0 &&
+    await main(`document.querySelector('.astrix-figma-selection-label')?.textContent.includes('当前 Figma 页面')`), 'Clearing Figma selection switches chat to the current page');
+  const pageTarget = await main('window.__astrixFigmaChatContext()');
+  report.assertions.chatUsesPageWithoutSelection = pageTarget?.targetKind==='page' &&
+    pageTarget.pageId===plugin.page.id && pageTarget.fileKey===plugin.figma.fileKey &&
+    pageTarget.sessionId===frameTarget.sessionId && pageTarget.selectionRevision>frameTarget.selectionRevision &&
+    pageTarget.targetNodeIds.length===0 && pageTarget.references.length===0;
+  selectFixtureLayers([plugin.text]);
+  await until(async()=> (await chips()).join() === plugin.text.name, 'Text layer reselected');
+  const textTarget = await main('window.__astrixFigmaChatContext()');
+  report.assertions.chatSelectionRevision = frameTarget.targetKind==='selection' && textTarget.targetKind==='selection' &&
+    frameTarget.targetNodeIds.join()===plugin.frame.id && textTarget.targetNodeIds.join()===plugin.text.id &&
+    textTarget.selectionRevision>pageTarget.selectionRevision;
+}
+async function checkChatWrite(sessionId) {
+  const {createServer} = require('node:http');
+  const frameName = plugin.frame.name;
+  const requests = [];
+  const layoutName = 'ASTRIX GENERATED LAYOUT';
+  const layoutText = 'ASTRIX GENERATED TEXT';
+  const layout = {nodes:[
+    {type:'FRAME',name:layoutName,x:60,y:80,width:420,height:240,fill:'#EEF2FF'},
+    {type:'TEXT',name:'Layout title',parentIndex:0,text:layoutText,x:24,y:24,fontSize:24},
+  ]};
+  let layoutTools;
+  let replacement = '';
+  const provider = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    requests.push(body);
+    const receipt = body.messages.find(message => message.role === 'tool');
+    const canWrite = body.tools?.some(tool => tool.function.name === 'figma_update_nodes');
+    let message;
+    if (body.messages[0].content.includes('需求预检器')) {
+      message = {role:'assistant',content:'{"ready":true,"questions":[]}'};
+    } else if (receipt) {
+      const confirmed = receipt.content.includes('"acknowledged":true');
+      message = {role:'assistant',content:confirmed
+        ? replacement===layoutName?'已收到 Figma 布局生成回执。':'已收到 Figma 写入回执。'
+        : '写入未确认。'};
+    } else if (replacement===layoutName) {
+      layoutTools = body.tools?.map(tool=>tool.function.name)||[];
+      message = layoutTools.includes('figma_create_layout')
+        ? {role:'assistant',content:null,tool_calls:[{id:'layout',type:'function',function:{
+          name:'figma_create_layout',arguments:JSON.stringify(layout)
+        }}]}
+        : {role:'assistant',content:'当前未开放布局生成。'};
+    } else if (!canWrite) {
+      message = {role:'assistant',content:'当前模式只读。'};
+    } else {
+      message = {role:'assistant',content:null,tool_calls:[{id:'write',type:'function',function:{
+        name:'figma_update_nodes',arguments:JSON.stringify({updates:[{nodeId:plugin.text.id,text:replacement}]})
+      }}]};
+    }
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify({choices:[{message}]}));
+  });
+  await new Promise(resolve=>provider.listen(0,'127.0.0.1',resolve));
+  async function send(mode,text,prompt='把当前选中的文字图层内容精确改为 '+text+'。'){
+    replacement=text;
+    await main(`(() => {
+      localStorage.setItem('m0-figma-permission-mode',${JSON.stringify(mode)});
+      dispatchEvent(new CustomEvent('m0-figma-permission-mode-change',{detail:{mode:${JSON.stringify(mode)}}}));
+      const field=document.querySelector('.input-box[contenteditable]');
+      field.focus();
+      document.execCommand('insertText',false,${JSON.stringify(prompt)});
+    })()`);
+    await main(`document.querySelector('.input-box[contenteditable]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))`);
+  }
+  const chatHas = text => main(`document.body.innerText.includes(${JSON.stringify(text)})`);
+  const consent = () => main("Boolean(document.querySelector('.astrix-figma-approval'))");
+  const answer = approved => main(`document.querySelector('.astrix-figma-approval button:${approved?'last-child':'first-child'}').click()`);
+  try {
+    await request('/__local/model',{mode:'compatible',provider:'openai',engine:'local',workflow:'single',
+      baseUrl:'http://127.0.0.1:'+provider.address().port+'/v1',model:'figma-chat-fixture',
+      allowFigmaWriteTools:true},'PUT');
+    await frame('location.reload()');
+    await until(async()=>await frame('window.m0FigmaWorkspace?.getStatus().aiWrite===true') &&
+      await main(`window.__astrixFigmaChatContext()?.targetNodeIds.includes(${JSON.stringify(plugin.text.id)})`),
+      'Workspace reflects the fixture model and restores the selected layer');
+    const original = plugin.text.characters;
+    await send('deny','ASTRIX READ ONLY');
+    await until(()=>chatHas('当前模式只读。'),'Chat returns a read-only response');
+    report.assertions.chatDenyExposesNoWrite = plugin.text.characters===original && !(await consent());
+    await send('ask_each_time','ASTRIX REJECTED');
+    await until(consent,'Explicit Figma write confirmation is offered');
+    report.assertions.chatWaitsForConfirmation = plugin.text.characters===original && plugin.undos===0;
+    await answer(false);
+    await until(()=>chatHas('写入未确认。'),'Declined write reported');
+    report.assertions.chatDeclineDoesNotWrite = plugin.text.characters===original && plugin.undos===0;
+
+    await send('ask_each_time','ASTRIX CONFIRMED');
+    await until(consent,'Next write has its own confirmation');
+    const beforeWriteRevision=await main('window.__astrixFigmaChatContext()?.selectionRevision');
+    await answer(true);
+    await until(()=>plugin.text.characters==='ASTRIX CONFIRMED','Confirmed write reaches the selected plugin node');
+    await until(()=>chatHas('已收到 Figma 写入回执。'),'Confirmed write returns a receipt');
+    await until(()=>main(`window.__astrixFigmaChatContext()?.selectionRevision > ${beforeWriteRevision}`),'Refreshed Figma selection');
+
+    await send('allow_all','ASTRIX LINK TEST');
+    await until(()=>plugin.text.characters==='ASTRIX LINK TEST','Automatic mode writes without asking');
+    await until(()=>main(`document.querySelectorAll('.user-message-context').length >= 4`),'Sent messages show their Figma references');
+    const history=await request('/api/session/history_message?sessionId='+encodeURIComponent(sessionId));
+    report.assertions.chatReferenceHistory = Array.isArray(history) && history.some(message =>
+      message.messageRole==='user' && message.messageContext.design_figma?.some(node=>node.value===plugin.text.id));
+    report.assertions.chatWriteReceipt = requests.some(body=>body.messages.some(message=>
+      message.role==='tool'&&message.content.includes('"acknowledged":true'))) &&
+      !(await consent()) && plugin.frame.name === frameName && plugin.undos === 2;
+
+    await until(async()=> (await request('/__local/conversations/'+encodeURIComponent(sessionId))).status==='completed',
+      'Selected-layer chat completes before page generation');
+    selectFixtureLayers([]);
+    await until(()=>main(`window.__astrixFigmaChatContext()?.targetKind==='page' &&
+      document.querySelector('.rich-textarea-placeholder')?.textContent.includes('生成的设计')`),
+      'Empty selection enables the generation prompt');
+    const existingChildCount=plugin.page.children.length;
+    await send('allow_all',layoutName,'在当前 Figma 页面新建一个 420×240 的画框 '+layoutName+'，在其中放入文字 '+layoutText+'。');
+    const generated=await until(()=>plugin.page.children.find(node=>node.name===layoutName),
+      'Design chat generates a layout with no selection');
+    await until(()=>chatHas('已收到 Figma 布局生成回执。'),'Page generation returns a plugin receipt');
+    report.assertions.chatPageGeneration = layoutTools.includes('figma_create_layout') &&
+      !layoutTools.includes('figma_update_nodes') && generated.type==='FRAME' && generated.width===420 &&
+      generated.height===240 && generated.children.some(node=>node.type==='TEXT'&&node.characters===layoutText) &&
+      plugin.page.children.length===existingChildCount+1 && generated.parent===plugin.page &&
+      plugin.text.characters==='ASTRIX LINK TEST' && plugin.frame.name===frameName && plugin.undos===3;
+  } finally {
+    await request('/__local/model',{mode:'demo',allowFigmaWriteTools:false},'PUT');
+    provider.closeAllConnections();
+    await new Promise(resolve=>provider.close(resolve));
+  }
+}
 async function screenshot(name){await fs.mkdir(path.join(root,'diagnostics'),{recursive:true});await fs.writeFile(path.join(root,'diagnostics',name+'.png'),(await win.capturePage()).toPNG());}
 async function finish(ok,error){if(finishing)return;finishing=true;clearTimeout(watchdog);clearInterval(pump);report.ok=ok;if(error)report.error={message:error.message,stack:error.stack};try{report.url=win?.webContents.getURL();report.host=win?.figmaHost?.status();report.text=await main('document.body.innerText.slice(-12000)');report.frames=await main('[...document.querySelectorAll("iframe")].map(f=>({src:f.src,width:f.offsetWidth,height:f.offsetHeight}))');if(win&&!win.isDestroyed())await screenshot('real-figma-final');const remote=win?.figmaHost?.view?.webContents;if(remote&&!remote.isDestroyed()){report.remoteDOM=await remote.executeJavaScript('({readyState:document.readyState,html:document.documentElement.outerHTML.slice(0,12000),text:document.body.innerText.slice(0,5000)})');await fs.writeFile(path.join(root,'diagnostics/real-figma-remote.png'),(await remote.capturePage()).toPNG());}}catch{}await fs.mkdir(path.join(root,'diagnostics'),{recursive:true});await fs.writeFile(path.join(root,'diagnostics/real-figma-integration.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({ok,assertions:report.assertions,error:report.error?.message}));app.once('will-quit',event=>{event.preventDefault();app.exit(ok?0:1);});app.quit();setTimeout(()=>app.exit(ok?0:1),2000).unref();}
 app.once('browser-window-created',(_event,created)=>{win=created;win.webContents.once('did-finish-load',async()=>{try{
@@ -31,12 +212,15 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   const prefs=remote.getLastWebPreferences();report.assertions.remoteIsolated=prefs.nodeIntegration===false&&prefs.contextIsolation===true&&prefs.sandbox===true&&!prefs.preload;
   report.assertions.noBridgeInRemote=await remote.executeJavaScript(`typeof window.m0LocalDesktop==='undefined'&&typeof require==='undefined'`);
   report.assertions.nativeBounds=host.visible&&host.status().bounds.width>200&&host.status().bounds.height>200;
+  await fs.mkdir(path.join(root,'diagnostics'),{recursive:true});
   await fs.writeFile(path.join(root,'diagnostics/real-figma-login-native.png'),(await remote.capturePage()).toPNG());
   await screenshot('real-figma-official-site');
   await frame(`document.getElementById('connect-bridge').click()`);
   await until(()=>frame(`document.getElementById('pair-dialog').open`),'Bridge pairing dialog');report.assertions.modalHidesRemote=host.visible===false;
   await frame(`document.getElementById('create-pair').click()`);const code=await until(()=>frame(`/^[A-F0-9]{12}$/.test(document.getElementById('pair-code').textContent)?document.getElementById('pair-code').textContent:null`),'Pairing code');
-  const metadata=await request('/__local/figma/metadata?projectId='+project.id);report.assertions.materializedPlugin=JSON.parse(await fs.readFile(metadata.manifestPath,'utf8')).networkAccess.allowedDomains.includes(origin);
+  const metadata=await request('/__local/figma/metadata?projectId='+project.id);
+  const access=JSON.parse(await fs.readFile(metadata.manifestPath,'utf8')).networkAccess;
+  report.assertions.materializedPlugin=access.allowedDomains?.length===1&&access.allowedDomains[0]==='none'&&access.devAllowedDomains?.includes('http://localhost:'+port);
   const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));plugin=harness.createPluginHarness();ui=await harness.createPluginUiHarness({plugin,baseUrl:origin});await ui.pair(code);let busy=false;pump=setInterval(async()=>{if(busy)return;busy=true;try{await ui.tick()}catch(error){report.pumpError=error.message}finally{busy=false}},80);
   await frame(`document.getElementById('pair-dialog').close()`);
   await until(()=>host.visible,'Login page resumes after pairing dialog');report.assertions.loginResumesAfterModal=true;
@@ -46,6 +230,13 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   await frame(`document.getElementById('file-url').value='https://www.figma.com/design/${plugin.figma.fileKey}/Fixture';document.getElementById('open-form').requestSubmit()`);
   await until(()=>frame(`window.m0FigmaWorkspace.getStatus().online`),'Plugin fixture selected in original UI');
   report.assertions.realSelectionContext=await main(`window.__M0_FIGMA_CONTEXT__?.fileKey===${JSON.stringify(plugin.figma.fileKey)}&&window.__M0_FIGMA_CONTEXT__.targetNodeIds.includes('1:1')`);
+  await checkChatSelection();
+  await checkDesignPanelSwitch(host,remote);
+  if(checkDesignPanelsOnly){
+    await checkChatWrite(session.sessionId);
+    if(!Object.values(report.assertions).every(Boolean))throw Error('A Design panel integration assertion failed');
+    return await finish(true);
+  }
   await frame(`document.getElementById('edit-selection').click()`);await until(()=>frame(`document.getElementById('edit-dialog').open`),'Selection dialog');
   await frame(`document.getElementById('text-value').value='M0 UI → Bridge → Plugin fixture';document.getElementById('apply-text').click()`);await until(()=>plugin.text.characters==='M0 UI → Bridge → Plugin fixture','Actual Plugin text mutation');
   await until(()=>frame(`!window.m0FigmaWorkspace.getStatus().commandBusy`),'Native receipt');report.assertions.manualMutationAcknowledged=await frame(`document.getElementById('command-result').textContent.includes('"ok": true')`);

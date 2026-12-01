@@ -1,20 +1,66 @@
-import {createFigmaCatalog,figmaCatalogInput,figmaCatalogError,figmaCatalogDesignRoute,requestFigmaCatalogOpen,figmaCatalogReturnNeedsRefresh} from './figma-catalog-model.mjs';
+import {createFigmaCatalog,figmaCatalogInput,figmaCatalogError,figmaCatalogDesignRoute,requestFigmaCatalogOpen,figmaCatalogReturnNeedsRefresh,desktopFigmaDraftURL,bindDesktopFigmaDraft} from './figma-catalog-model.mjs';
+
+export function createHomeFigmaDraft({native,request,origin,navigate,isHome,onChange}) {
+  let draftURL=null,operation=null,phase='idle',message='',failed=false;
+  const snapshot=()=>({phase,message,failed,canResume:Boolean(draftURL)});
+  function status(next,notice,error=false){phase=next;message=notice;failed=error;onChange(snapshot());}
+  async function start() {
+    if(operation||!isHome())return;
+    const controller=new AbortController();operation=controller;
+    const active=()=>!controller.signal.aborted&&isHome();
+    try{
+      if(!draftURL){
+        status('creating','正在 Figma 中新建设计稿…');
+        draftURL=desktopFigmaDraftURL(await native.createDraft());
+      }
+      if(!active())return;
+      status('opening','设计稿已创建，正在 Astrix 打开…');
+      const route=await bindDesktopFigmaDraft(draftURL,{request,origin,signal:AbortSignal.any([controller.signal,AbortSignal.timeout(15000)])});
+      if(!active())return;
+      navigate(route);
+      draftURL=null;
+      status('idle','');
+    }catch(error){
+      if(!active())return;
+      status('idle',draftURL?'设计稿已在 Figma 创建。点击“继续打开”重试。':error?.message||'暂时无法在 Figma 新建设计稿，请重试。',true);
+    }finally{
+      operation=null;
+      if(!active())status('idle','');
+    }
+  }
+  return {snapshot,start,cancel(){operation?.abort();}};
+}
 
 export function installHomeFigmaCatalog({request=window.fetch.bind(window),navigate=url=>location.assign(url),now=()=>Date.now()}={}) {
   if(window.__astrixFigmaCatalogInstalled)return;
   window.__astrixFigmaCatalogInstalled=true;
   let host=null,controls=null,latest=null,queued=false,active=true,opening=null,dialog=null,returnFocus=null;
-  const home=()=>['/','/home','/home/'].includes(location.pathname)&&document.visibilityState!=='hidden';
+  const isHome=()=>['/','/home','/home/'].includes(location.pathname);
+  const home=()=>isHome()&&document.visibilityState!=='hidden';
+  const desktop=window.m0LocalDesktop?.isDesktop===true;
+  const native=desktop&&window.m0LocalFigma;
+  const draft=typeof native?.createDraft==='function'?createHomeFigmaDraft({native,request,navigate,origin:location.origin,isHome:()=>active&&isHome(),onChange:renderDraft}):null;
   const store=createFigmaCatalog({request,now,onChange:state=>{latest=state;if(opening&&(state.authenticated===false||state.accountId&&opening.accountId&&state.accountId!==opening.accountId)){opening.controller.abort();opening=null;}render();}});
   latest=store.snapshot();
+  function catalogError(code){
+    if(desktop&&code===401)return '点击“授权读取文件”，即可验证并读取可访问的 Figma 设计稿。';
+    if(desktop&&code===503)return '文件列表授权尚未配置。点击“授权读取文件”查看说明。';
+    return figmaCatalogError(code);
+  }
   function feedback(text){if(controls)controls.notice.textContent=text;}
+  function renderDraft(state=draft?.snapshot()){
+    if(!state||!controls?.create||!host?.isConnected)return;
+    controls.create.disabled=state.phase!=='idle';
+    controls.create.textContent=state.phase==='creating'?'正在新建…':state.phase==='opening'?'正在打开…':state.canResume?'继续打开':'新建设计稿';
+    controls.draftNotice.textContent=state.message;controls.draftNotice.dataset.kind=state.failed?'error':'info';
+  }
   async function openFile(file,button){
     if(opening)return;
     const operation={controller:new AbortController(),accountId:latest.accountId};opening=operation;
     button.disabled=true;feedback('正在打开“'+file.name+'”…');
     try{
-      const response=await requestFigmaCatalogOpen(file.url,{request,open:window.open.bind(window),desktop:window.m0LocalDesktop?.isDesktop===true,signal:AbortSignal.any([operation.controller.signal,AbortSignal.timeout(25000)])});
-      if(!response.ok){if(response.status===401)store.unauthorized();throw Error(figmaCatalogError(response.status));}
+      const response=await requestFigmaCatalogOpen(file.url,{request,open:window.open.bind(window),desktop,signal:AbortSignal.any([operation.controller.signal,AbortSignal.timeout(25000)])});
+      if(!response.ok){if(response.status===401)store.unauthorized();throw Error(catalogError(response.status));}
       const result=await response.json();
       if(!active||opening!==operation||operation.controller.signal.aborted)return;
       navigate(figmaCatalogDesignRoute(result.route,location.origin));
@@ -39,12 +85,13 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
     host.setAttribute('aria-busy',String(busy));controls.refresh.disabled=busy;controls.team.disabled=busy;controls.team.hidden=!state.teamConfigured;controls.add.disabled=state.phase==='adding';
     controls.refresh.textContent=state.phase==='loading'?'刷新中…':'刷新';
     controls.count.textContent=state.files.length?'· '+state.files.length:'';
-    controls.notice.textContent=state.message;
+    const catalogAuth=state.phase==='unauthorized'?401:state.phase==='unconfigured'?503:null;
+    controls.notice.textContent=desktop&&catalogAuth?catalogError(catalogAuth):state.message;
     controls.notice.dataset.kind=state.phase==='error'||state.phase==='unconfigured'?'error':'info';
     const files=state.files.filter(file=>file.name.toLocaleLowerCase().includes(query));
     controls.grid.replaceChildren(...files.map(card));
     controls.empty.hidden=files.length>0;
-    controls.empty.textContent=busy&&!state.files.length?'正在读取设计稿…':state.phase==='unauthorized'?'连接 Figma 后，添加你有权限访问的设计稿。':state.phase==='unconfigured'?'请先通过顶部“连接 Figma”配置授权。':query?'没有找到匹配的设计稿。':state.phase==='error'?'列表暂不可用，可点击刷新重试。':'添加 Figma 链接，即可在这里打开真实设计稿。';
+    controls.empty.textContent=desktop&&catalogAuth?'授权后可查看有权限访问的设计稿。':busy&&!state.files.length?'正在读取设计稿…':state.phase==='unauthorized'?'连接 Figma 后，添加你有权限访问的设计稿。':state.phase==='unconfigured'?'请先通过顶部“连接 Figma”配置授权。':query?'没有找到匹配的设计稿。':state.phase==='error'?'列表暂不可用，可点击刷新重试。':'添加 Figma 链接，即可在这里打开真实设计稿。';
   }
   function ensureDialog(){
     if(dialog)return;
@@ -59,7 +106,7 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
       event.preventDefault();if(submit.disabled)return;
       note.textContent='正在验证链接与访问权限…';input.disabled=true;submit.disabled=true;
       try{const kind=await store.add(input.value);if(dialog.open){dialog.close();feedback(kind==='source'?'来源已添加；列表仅显示实际有权限读取的设计稿。':'设计稿已添加。');}}
-      catch(error){if(dialog.open)note.textContent=error.name==='AbortError'?'连接状态已变化，请检查后重试。':error.status?figmaCatalogError(error.status):error.message;}
+      catch(error){if(dialog.open)note.textContent=error.name==='AbortError'?'连接状态已变化，请检查后重试。':error.status?catalogError(error.status):error.message;}
       finally{input.disabled=false;submit.disabled=false;}
     };
   }
@@ -67,6 +114,20 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
     host=next;host.classList.add('astrix-figma-catalog');
     host.innerHTML='<div class="figma-catalog-head"><div class="figma-catalog-heading"><h2>Figma 设计稿 <span class="figma-catalog-count"></span></h2><p>当前账号可访问的已连接文件</p></div><div class="figma-catalog-actions"><input type="search" aria-label="搜索设计稿" placeholder="搜索设计稿"><button type="button" class="catalog-team" hidden>同步来源</button><button type="button" class="catalog-refresh">刷新</button><button type="button" class="catalog-add catalog-primary">添加设计稿</button></div></div><p class="figma-catalog-notice" role="status" aria-live="polite"></p><div class="figma-catalog-grid"></div><p class="figma-catalog-empty"></p>';
     controls={search:host.querySelector('input'),team:host.querySelector('.catalog-team'),refresh:host.querySelector('.catalog-refresh'),add:host.querySelector('.catalog-add'),count:host.querySelector('.figma-catalog-count'),notice:host.querySelector('.figma-catalog-notice'),grid:host.querySelector('.figma-catalog-grid'),empty:host.querySelector('.figma-catalog-empty')};
+    if(desktop){
+      const oauthMount=document.createElement('span');
+      oauthMount.dataset.astrixFigmaOauthMount='';
+      controls.refresh.before(oauthMount);
+    }
+    if(draft){
+      const create=document.createElement('button'),draftNotice=document.createElement('p');
+      create.type='button';create.className='catalog-create catalog-primary';
+      draftNotice.className='figma-catalog-notice';draftNotice.setAttribute('role','status');draftNotice.setAttribute('aria-live','polite');
+      controls.add.classList.remove('catalog-primary');controls.add.before(create);controls.notice.before(draftNotice);
+      controls.create=create;controls.draftNotice=draftNotice;
+      create.onclick=async()=>{if(opening)return;await draft.start();window.dispatchEvent(new Event('astrix-figma-web-refresh'));};
+      renderDraft();
+    }
     controls.search.oninput=render;controls.refresh.onclick=()=>void store.refresh({force:true});controls.team.onclick=()=>void store.refresh({force:true,team:true});
     controls.add.onclick=()=>{ensureDialog();returnFocus=controls.add;dialog.showModal();dialog.querySelector('input').focus();};
     render();void store.refresh({force:true});
@@ -79,8 +140,8 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
   addEventListener('astrix-figma-session',event=>{store.setSession(event.detail,{refresh:active&&home()&&Boolean(host?.isConnected)});});
   addEventListener('focus',returning);document.addEventListener('visibilitychange',returning);addEventListener('popstate',schedule);
   const poll=setInterval(passive,60000);
-  addEventListener('pagehide',()=>{active=false;store.cancel();opening?.controller.abort();opening=null;dialog?.close();});
+  addEventListener('pagehide',()=>{active=false;store.cancel();opening?.controller.abort();opening=null;draft?.cancel();dialog?.close();});
   addEventListener('pageshow',()=>{active=true;schedule();returning();});
   reconcile();
-  return {store,refresh:()=>store.refresh({force:true}),dispose(){active=false;clearInterval(poll);store.dispose();opening?.controller.abort();dialog?.remove();}};
+  return {store,refresh:()=>store.refresh({force:true}),dispose(){active=false;clearInterval(poll);store.dispose();opening?.controller.abort();draft?.cancel();dialog?.remove();}};
 }

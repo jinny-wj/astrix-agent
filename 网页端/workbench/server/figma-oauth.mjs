@@ -1690,6 +1690,31 @@ export function createFigmaOAuthMiddleware(options) {
         saveCatalogFiles(context.accountId,[file]);
         return {accountId:context.accountId,file};
     }
+    async function resolveFileNode(request, response, fileKey, nodeId, { expectedAccountId } = {}) {
+        const key = validateFileKey(typeof fileKey === 'string' ? fileKey : '');
+        if (typeof nodeId !== 'string' || nodeId.length > 200 || !/^\d+:\d+$/.test(nodeId)) {
+            throw new ApiError({ status: 400, code: 'INVALID_FIGMA_IDS', message: '需要一个明确的 Figma 图层 ID。' });
+        }
+        const context = await catalogContext(request, response);
+        if (expectedAccountId != null && context.accountId !== String(expectedAccountId)) {
+            throw new ApiError({ status: 403, code: 'FIGMA_PROJECT_ACCOUNT_MISMATCH', message: '当前 Figma 文件读取授权与项目绑定账号不一致。' });
+        }
+        const query = safeNodesQuery(new URLSearchParams({ ids: nodeId, depth: '1' }));
+        const payload = await catalogFetch(context, response, `/v1/files/${encodeURIComponent(key)}/nodes?${query}`);
+        assertCatalogLive(context, response);
+        const nodes = payload?.nodes;
+        const node = isRecord(nodes) && Object.hasOwn(nodes, nodeId) ? nodes[nodeId]?.document : null;
+        if (!isRecord(node) || node.id !== nodeId || typeof node.type !== 'string' ||
+            !node.type || ['CANVAS', 'PAGE', 'DOCUMENT'].includes(node.type)) {
+            return null;
+        }
+        return {
+            id: nodeId,
+            name: typeof node.name === 'string' ? node.name.slice(0, 200) : '',
+            type: node.type,
+            ...(node.type === 'TEXT' && typeof node.characters === 'string' ? { characters: node.characters.slice(0, 4000) } : {}),
+        };
+    }
     function catalogError(error,extra={}) {
         const safe=catalogFailure(error);
         return {...extra,status:safe.status,error:safe.code,message:safe.message,...(safe.retryAfterSeconds===undefined?{}:{retryAfterSeconds:safe.retryAfterSeconds}),
@@ -2161,6 +2186,7 @@ export function createFigmaOAuthMiddleware(options) {
         });
     };
     middleware.resolveCatalogFile = resolveCatalogFile;
+    middleware.resolveFileNode = resolveFileNode;
     middleware.getCatalogContext = async (request,response) => { const context=await catalogContext(request,response); return {accountId:context.accountId,user:context.account}; };
     middleware.setCatalogCandidates = callback => { if(callback!==undefined&&typeof callback!=='function')throw Error('Invalid catalog candidates callback'); catalogCandidates=callback; };
     return middleware;

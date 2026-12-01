@@ -1091,6 +1091,198 @@ function assertBridgeBinding(command) {
 function assertWriteRevision(command) {
   if (!Number.isInteger(command.selectionRevision) || command.selectionRevision !== selectionRevision) throw new Error('选区已改变，请刷新后重试')
 }
+
+const LAYOUT_NODE_TYPES = ['FRAME', 'RECTANGLE', 'TEXT']
+const LAYOUT_FONT_STYLES = {
+  regular: ['Regular'],
+  medium: ['Medium'],
+  semibold: ['Semi Bold', 'SemiBold', 'Semibold'],
+  bold: ['Bold'],
+}
+
+function requireLayoutNumber(value, min, max) {
+  if (!Number.isFinite(value) || value < min || value > max) throw new Error('布局数值超出范围')
+}
+
+function validateLayoutNodes(nodes) {
+  if (!Array.isArray(nodes) || nodes.length < 1 || nodes.length > 80) throw new Error('布局需要 1 至 80 个图层')
+  const depths = []
+  for (let index = 0; index < nodes.length; index++) {
+    const node = nodes[index]
+    if (!node || !LAYOUT_NODE_TYPES.includes(node.type) || typeof node.name !== 'string' ||
+        !node.name.trim() || node.name.length > 200) throw new Error('布局图层的类型或名称无效')
+    if (index === 0) {
+      if (node.type !== 'FRAME' || node.parentIndex !== undefined) throw new Error('布局需要一个根画板')
+      depths.push(1)
+    } else {
+      const parent = node.parentIndex
+      if (!Number.isInteger(parent) || parent < 0 || parent >= index || nodes[parent].type !== 'FRAME') {
+        throw new Error('布局图层必须归属于前面的画板')
+      }
+      const depth = depths[parent] + 1
+      if (depth > 8) throw new Error('布局最多嵌套 8 层')
+      depths.push(depth)
+    }
+
+    requireLayoutNumber(node.x ?? 0, -100000, 100000)
+    requireLayoutNumber(node.y ?? 0, -100000, 100000)
+    if (node.type !== 'TEXT' || node.width !== undefined || node.height !== undefined) {
+      requireLayoutNumber(node.width, 0.01, 100000)
+      requireLayoutNumber(node.height, 0.01, 100000)
+    }
+    if (node.fill !== undefined) {
+      if (!node.fill || typeof node.fill !== 'object' || Array.isArray(node.fill)) throw new Error('布局填充颜色无效')
+      for (const channel of ['r', 'g', 'b']) requireLayoutNumber(node.fill[channel], 0, 1)
+      requireLayoutNumber(node.fill.a ?? 1, 0, 1)
+    }
+    if (node.cornerRadius !== undefined) {
+      if (node.type === 'TEXT') throw new Error('文本图层不支持圆角')
+      requireLayoutNumber(node.cornerRadius, 0, 10000)
+    }
+    if (node.type === 'TEXT') {
+      if (typeof node.characters !== 'string' || node.characters.length > 2000 || node.characters.includes('\0')) {
+        throw new Error('布局文本无效或超过 2000 字符')
+      }
+      requireLayoutNumber(node.fontSize ?? 16, 1, 1000)
+      const weight = node.fontWeight ?? 'regular'
+      if (typeof weight !== 'string' || !Object.prototype.hasOwnProperty.call(LAYOUT_FONT_STYLES, weight)) {
+        throw new Error('布局字重无效')
+      }
+    }
+    if (node.layout !== undefined || node.gap !== undefined || node.padding !== undefined) {
+      if (node.type !== 'FRAME' || !['horizontal', 'vertical'].includes(node.layout)) throw new Error('自动布局仅支持画板')
+      requireLayoutNumber(node.gap ?? 0, 0, 10000)
+      requireLayoutNumber(node.padding ?? 0, 0, 10000)
+    }
+  }
+}
+
+async function loadLayoutFont(weight) {
+  if (weight === 'regular') return ensureFont()
+  for (const family of ['Inter', 'Roboto']) {
+    for (const style of LAYOUT_FONT_STYLES[weight]) {
+      const font = { family, style }
+      try {
+        await figma.loadFontAsync(font)
+        return font
+      } catch { /* Try the next installed name for this weight. */ }
+    }
+  }
+  throw new Error('无法加载布局文本所需的字重')
+}
+
+function layoutParent(command, page) {
+  assertWriteRevision(command)
+  if (figma.currentPage.id !== page.id || (command.pageId !== undefined && command.pageId !== page.id)) {
+    throw new Error('Figma 页面已改变，请重新确认后重试')
+  }
+  if (command.parentId === undefined) return page
+  const [selected] = page.selection
+  if (page.selection.length !== 1 || selected.id !== command.parentId || selected.type !== 'FRAME') {
+    throw new Error('请仅选中要放置布局的画板')
+  }
+  let ancestor = selected
+  while (ancestor && ancestor.type !== 'PAGE') {
+    if (ancestor.locked || ancestor.type === 'INSTANCE') throw new Error('目标画板处于锁定图层或组件实例内')
+    ancestor = ancestor.parent
+  }
+  if (ancestor?.id !== page.id) throw new Error('目标画板已离开当前页面')
+  return selected
+}
+
+function configureLayoutNode(node, spec, font) {
+  if (font) {
+    node.fontName = font
+    node.fontSize = spec.fontSize ?? 16
+    node.textAutoResize = spec.width === undefined ? 'WIDTH_AND_HEIGHT' : 'NONE'
+    node.characters = spec.characters
+  }
+  if (spec.layout) {
+    node.layoutMode = spec.layout === 'horizontal' ? 'HORIZONTAL' : 'VERTICAL'
+    node.primaryAxisSizingMode = 'FIXED'
+    node.counterAxisSizingMode = 'FIXED'
+    node.itemSpacing = spec.gap ?? 0
+    node.paddingLeft = node.paddingRight = node.paddingTop = node.paddingBottom = spec.padding ?? 0
+  }
+  if (spec.width !== undefined) node.resize(spec.width, spec.height)
+  node.name = spec.name
+  if (spec.fill) node.fills = [solidPaint(spec.fill)]
+  if (spec.cornerRadius !== undefined) node.cornerRadius = spec.cornerRadius
+}
+
+function placeLayoutNode(node, parent, spec, absolute = false) {
+  parent.appendChild(node)
+  if (parent.layoutMode && parent.layoutMode !== 'NONE') {
+    if (!absolute) return
+    node.layoutPositioning = 'ABSOLUTE'
+    if (node.width !== spec.width || node.height !== spec.height) node.resize(spec.width, spec.height)
+  }
+  node.x = spec.x ?? 0
+  node.y = spec.y ?? 0
+}
+
+async function applyCreateLayout(command) {
+  const page = figma.currentPage
+  layoutParent(command, page)
+  validateLayoutNodes(command.nodes)
+  const specs = command.nodes
+  const fonts = new Map()
+  for (const spec of specs) {
+    const weight = spec.fontWeight ?? 'regular'
+    if (spec.type === 'TEXT' && !fonts.has(weight)) fonts.set(weight, await loadLayoutFont(weight))
+  }
+  assertBridgeBinding(command)
+  const parent = layoutParent(command, page)
+  const nodes = []
+  let staging
+  try {
+    // Complete the entire tree before attaching anything to the selected frame.
+    staging = figma.createFrame()
+    staging.visible = false
+    for (const spec of specs) {
+      let node
+      if (spec.type === 'FRAME') node = figma.createFrame()
+      else if (spec.type === 'RECTANGLE') node = figma.createRectangle()
+      else node = figma.createText()
+      nodes.push(node)
+      configureLayoutNode(node, spec, spec.type === 'TEXT' ? fonts.get(spec.fontWeight ?? 'regular') : undefined)
+      placeLayoutNode(node, nodes[spec.parentIndex] || staging, spec)
+    }
+    placeLayoutNode(nodes[0], parent, specs[0], true)
+    staging.remove()
+    staging = undefined
+    if (typeof figma.commitUndo === 'function') figma.commitUndo()
+  } catch (error) {
+    const cleanup = staging ? [staging, ...nodes] : nodes
+    let cleanupFailed = false
+    for (const node of cleanup.reverse()) {
+      try { node.remove() } catch { cleanupFailed = true }
+    }
+    if (cleanupFailed && cleanup.some(node => !node.removed)) throw new Error('布局创建失败，部分图层无法清理，请检查画布')
+    throw error
+  }
+
+  const root = nodes[0]
+  // The write is committed; selection and zoom are presentation steps.
+  try {
+    page.selection = [root]
+    publishSelection()
+    figma.viewport.scrollAndZoomIntoView([root])
+  } catch { /* Preserve the actual write receipt if the editor is closing. */ }
+  return resultFor(command, {
+    ok: true,
+    nodeId: root.id,
+    changedNodeIds: nodes.map(node => node.id),
+    summary: `已在 Figma 创建「${root.name}」`,
+    data: {
+      format: 'CONTEXT',
+      mimeType: 'application/json',
+      encoding: 'json',
+      content: { nodes: nodes.map(({ id, name, type }) => ({ id, name, type })) },
+    },
+  })
+}
+
 async function explicitNode(command) {
   if (typeof command.nodeId !== 'string' || !command.nodeId) throw new Error('必须明确指定 nodeId')
   const node = await figma.getNodeByIdAsync(command.nodeId)
@@ -1168,6 +1360,7 @@ async function applyCommand(command) {
     return resultFor(command,{ok:true,nodeId:node.id,data})
   }
   if(command.type==='patch-nodes')return applyPatchCommand(command)
+  if(command.type==='create-layout')return applyCreateLayout(command)
   if(!['create-frame','create-text'].includes(command.type))throw new Error('不支持的桥接命令')
   assertWriteRevision(command)
   const parent=command.parentId?await figma.getNodeByIdAsync(command.parentId):figma.currentPage

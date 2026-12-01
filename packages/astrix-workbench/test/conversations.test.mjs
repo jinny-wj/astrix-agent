@@ -118,6 +118,34 @@ test('captured file/selection is not replaced by an answer from a different targ
   assert.equal(first.task.context.figmaContext.fileKey,'file-a');
 });
 
+test('continuing a Figma task after clarification keeps the stricter write mode',()=>{
+  const figmaContext={fileKey:'file-a',sessionId:'bridge-a',selectionRevision:1,targetNodeIds:['1:2'],writeMode:'allow_all'};
+  const options={sessionId:'a',projectId:1,workspace:'/workspace',prompt:'修改选中图层'};
+  const first=beginConversationTurn(null,{...options,body:{figmaContext}}).record;
+  first.status='awaiting_user';
+  first.pending={id:'color',questions:[{id:'color',prompt:'什么颜色？',required:true}]};
+  const continued=beginConversationTurn(first,{...options,prompt:'红色',body:{figmaWriteMode:'deny'}}).record;
+  assert.equal(continued.task.context.figmaContext.writeMode,'deny');
+  assert.deepEqual(continued.task.context.figmaContext.targetNodeIds,['1:2']);
+  assert.throws(()=>beginConversationTurn(null,{...options,body:{figmaContext,figmaWriteMode:'unexpected'}}),/未知的 Figma 写入模式/);
+});
+
+test('an empty Figma page can receive new design, while an existing-layer edit asks for a selection',()=>{
+  const page={fileKey:'file-a',sessionId:'bridge-a',pageId:'0:1',targetKind:'page',selectionRevision:1,targetNodeIds:[]};
+  const scope={sessionId:'a',projectId:1,workspace:'/workspace'};
+  const create=beginConversationTurn(null,{...scope,prompt:'在 Figma 新建一张活动卡，把标题设为「春日」',body:{figmaContext:page}}).record;
+  assert.deepEqual(knownMissingQuestions(create.task),[]);
+  const edit=beginConversationTurn(null,{...scope,prompt:'把 Figma 里已有的文字图层改成「春日」',body:{figmaContext:page}}).record;
+  const questions=knownMissingQuestions(edit.task);
+  assert.equal(questions[0].id,'selection');
+  edit.status='awaiting_user';
+  edit.pending={id:'pick-layer',questions};
+  const selection={...page,targetKind:'selection',selectionRevision:2,targetNodeIds:['1:2']};
+  assert.throws(()=>beginConversationTurn(edit,{...scope,prompt:'已选中',body:{figmaContext:{...selection,pageId:'0:2'}}}),/选区已变化/);
+  const bound=beginConversationTurn(edit,{...scope,prompt:'已选中',body:{figmaContext:selection}}).record;
+  assert.deepEqual(bound.task.context.figmaContext,selection);
+});
+
 test('restart marks in-flight records interrupted while same process reads remain running',async t=>{
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'astrix-conversation-restart-'));t.after(()=>fs.rm(directory,{recursive:true,force:true}));
   const store=createConversationStore(directory);store.write({sessionId:'running',status:'running',task:{id:'task'}});

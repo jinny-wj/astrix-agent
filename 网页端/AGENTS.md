@@ -17,5 +17,5 @@ Read `skills/<name>/SKILL.md` before acting:
 
 - Reply in concise Chinese.
 - Do not modify the git repo or install packages unless the user asks.
-- Figma REST/OAuth can read layers only. Figma writes must be acknowledged by the connected Plugin Bridge; never pretend a write succeeded.
+- Figma REST/OAuth can read layers only. Figma writes require a verified acknowledgement from the connected Plugin Bridge or the official Figma MCP write tool.
 - Do not mention tokens, secrets, or internal URLs.

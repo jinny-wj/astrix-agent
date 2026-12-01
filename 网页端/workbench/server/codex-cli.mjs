@@ -50,7 +50,14 @@ function executable(file) {
 export function findCodexCli(baseEnv=process.env) {
   const env=codexChildEnv(baseEnv),home=env.HOME||env.USERPROFILE||homedir();
   const names=process.platform==='win32'?['codex.exe','codex.cmd','codex']:['codex'];
+  // Use the same installed Codex runtime as the ChatGPT desktop app when
+  // available. That runtime supports the model catalog used by the app's
+  // saved configuration. Other installs retain normal PATH discovery.
+  const desktopCodex = process.platform==='darwin' && env.ASTRIX_SURFACE==='desktop'
+    ? ['/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex']
+    : [];
   const candidates=[
+    ...desktopCodex,
     ...String(env.PATH||'').split(path.delimiter).filter(Boolean).flatMap(dir=>names.map(name=>path.join(dir,name))),
     '/Applications/Codex.app/Contents/Resources/codex',
     '/Applications/Codex.app/Contents/Resources/bin/codex',
