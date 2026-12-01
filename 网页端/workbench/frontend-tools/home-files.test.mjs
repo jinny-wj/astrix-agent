@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import {parseFigmaFilePath} from './figma-file-path.mjs';
-import {figmaCatalogInput,figmaThumbnailUrl,normalizeFigmaCatalog,figmaCatalogError,figmaCatalogWarnings,createFigmaCatalog,figmaCatalogDesignRoute,requestFigmaCatalogOpen,figmaCatalogReturnNeedsRefresh,desktopFigmaDraftURL} from './figma-catalog-model.mjs';
+import {figmaCatalogInput,figmaThumbnailUrl,normalizeFigmaCatalog,figmaCatalogError,figmaCatalogWarnings,createFigmaCatalog,figmaCatalogDesignRoute,requestFigmaCatalogOpen,desktopFigmaDraftURL} from './figma-catalog-model.mjs';
 import {createHomeFigmaDraft} from './home-figma-catalog.js';
 import {patchHomeFigmaCatalog} from './home-catalog-patch.mjs';
 
@@ -443,16 +443,27 @@ test('passive metadata refresh is throttled independently of account polling; ma
   await store.refresh({force:true});assert.equal(calls.length,3);assert.ok(calls.every(call=>call.url==='/api/auth/figma/catalog'&&call.options.credentials==='same-origin'&&call.options.cache==='no-store'));
 });
 
-test('returning after an error or partial permission failure retries immediately while successful catalogs keep their throttle',async()=>{
-  for(const first of [()=>Response.json({error:'unavailable'},{status:500}),()=>Response.json(catalog([],'account-a',{partial:true,errors:[{status:403}]}),{status:207})]){
-    let calls=0;const store=createFigmaCatalog({now:()=>0,request:async()=>++calls===1?first():Response.json(catalog())});
-    await store.refresh();assert.equal(figmaCatalogReturnNeedsRefresh(store.snapshot()),true);
-    await store.refresh();assert.equal(calls,1);
-    await store.refresh({force:figmaCatalogReturnNeedsRefresh(store.snapshot())});assert.equal(calls,2);assert.equal(store.snapshot().files.length,1);
-    assert.equal(figmaCatalogReturnNeedsRefresh(store.snapshot()),false);await store.refresh({force:figmaCatalogReturnNeedsRefresh(store.snapshot())});assert.equal(calls,2);
-  }
-  for(const state of [null,{phase:'unauthorized'},{phase:'loading'},{phase:'ready',partial:true,errors:[]},{phase:'ready',partial:false,errors:[{status:403}]}])assert.equal(figmaCatalogReturnNeedsRefresh(state),false);
+test('a recreated home restores verified cards and honors the server cache window even after partial failures',async()=>{
+  const calls=[];let time=0;
+  const store=createFigmaCatalog({now:()=>time,request:async url=>{
+    calls.push(url);
+    return url.includes('cached')?Response.json(catalog([file()],'account-a',{partial:true,errors:[{status:429}],refreshAfterMs:20_000}),{status:207}):Response.json(catalog());
+  }});
+  await store.resume();assert.equal(store.snapshot().files.length,1);assert.match(store.snapshot().message,/频率/);
+  await store.resume();time=19_999;await store.resume();assert.deepEqual(calls,['/api/auth/figma/catalog?cached=1']);
+  time=20_000;await store.resume();assert.deepEqual(calls,['/api/auth/figma/catalog?cached=1','/api/auth/figma/catalog']);
   const source=fs.readFileSync(new URL('./home-figma-catalog.js',import.meta.url),'utf8');assert.match(source,/addEventListener\('focus',returning\)/);assert.match(source,/addEventListener\('visibilitychange',returning\)/);assert.match(source,/setInterval\(passive,60000\)/);
+  assert.match(source,/render\(\);void store\.resume\(\)/);
+});
+
+test('a cold home displays current-account bindings while remote verification is pending and clears them on page hide',async()=>{
+  const first={...file(),localOnly:true};
+  let finish;
+  const store=createFigmaCatalog({request:url=>url.includes('cached')?Promise.resolve(Response.json(catalog([first]))):new Promise(resolve=>{finish=resolve;})});
+  const loading=store.resume();await settle();
+  assert.equal(store.snapshot().files[0].localOnly,true);assert.equal(store.snapshot().phase,'loading');
+  store.suspend();assert.deepEqual(store.snapshot().files,[]);assert.equal(store.snapshot().accountId,null);
+  finish(Response.json(catalog()));await loading;assert.deepEqual(store.snapshot().files,[]);
 });
 
 test('logout aborts a pending catalog and a late authenticated response cannot restore its files',async()=>{

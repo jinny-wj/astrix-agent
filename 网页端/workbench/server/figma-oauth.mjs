@@ -39,6 +39,7 @@ export function createFigmaOAuthMiddleware(options) {
     let catalogCandidates = options.getCatalogCandidates;
     const catalogBackoff = new Map();
     const recentCatalogFiles = new Map();
+    const catalogChecks = new Map();
     const namespace = options.cookieNamespace?.trim() ?? '';
     if (namespace && !/^[A-Za-z0-9_-]{1,80}$/.test(namespace)) {
         throw new Error('Invalid Figma OAuth cookie namespace.');
@@ -1619,8 +1620,8 @@ export function createFigmaOAuthMiddleware(options) {
         });
     }
 
-    // The catalog persists discovery URLs only. Every returned card is
-    // verified with this request's OAuth account.
+    // Stored discovery URLs carry no remote metadata. Remote cards must use
+    // this request's verified account and OAuth session.
     function catalogURL(value) {
         let url;
         try { url = new URL(typeof value === 'string' ? value.trim() : ''); } catch {}
@@ -1695,20 +1696,34 @@ export function createFigmaOAuthMiddleware(options) {
             throw catalogFailure(error);
         }
     }
+    const catalogFileCacheKey=(context,key)=>JSON.stringify([context.sessionId,context.accountId,key]);
+    function rememberCatalogFile(cacheKey,metadata) {
+        recentCatalogFiles.delete(cacheKey);
+        if(recentCatalogFiles.size>=MAX_SYNC_FILES*4)recentCatalogFiles.delete(recentCatalogFiles.keys().next().value);
+        recentCatalogFiles.set(cacheKey,{metadata,expiresAt:Date.now()+RECENT_CATALOG_VERIFICATION_MS});
+    }
+    function cachedCatalogFile(context,candidate,{includeBinding=false}={}) {
+        const recent=recentCatalogFiles.get(catalogFileCacheKey(context,candidate.key));
+        if(recent&&!recent.metadata)return null;
+        if(recent?.expiresAt>Date.now()) {
+            return {...recent.metadata,url:candidate.url,accountId:context.accountId,source:candidate.source,projectId:candidate.projectId};
+        }
+        if(includeBinding&&candidate.localName) {
+            return {key:candidate.key,url:candidate.url,name:candidate.localName,accountId:context.accountId,source:candidate.source,projectId:candidate.projectId,localOnly:true};
+        }
+        return null;
+    }
     async function verifiedCatalogFile(context,response,value,source='saved') {
-        const candidate=catalogURL(value);
-        const cacheKey=JSON.stringify([context.sessionId,context.accountId,candidate.key]);
+        const candidate=catalogURL(value),cacheKey=catalogFileCacheKey(context,candidate.key);
         let metadata;
         try{
             metadata=normalizeFileMetadata(candidate.key,await catalogFetch(context,response,`/v1/files/${encodeURIComponent(candidate.key)}/meta`));
         }catch(error){
-            if([401,403,404].includes(error.status))recentCatalogFiles.delete(cacheKey);
+            if([401,403,404].includes(error.status))rememberCatalogFile(cacheKey,null);
             throw error;
         }
         assertCatalogLive(context,response);
-        recentCatalogFiles.delete(cacheKey);
-        if(recentCatalogFiles.size>=MAX_SYNC_FILES*4)recentCatalogFiles.delete(recentCatalogFiles.keys().next().value);
-        recentCatalogFiles.set(cacheKey,{metadata,expiresAt:Date.now()+RECENT_CATALOG_VERIFICATION_MS});
+        rememberCatalogFile(cacheKey,metadata);
         // The URL is canonical and not copied from untrusted metadata fields.
         return {...metadata,url:candidate.url,accountId:context.accountId,source};
     }
@@ -1720,15 +1735,11 @@ export function createFigmaOAuthMiddleware(options) {
     async function resolveCatalogFile(request,response,value,{reuseRecent=false}={}) {
         const context=await catalogContext(request,response);
         const candidate=catalogURL(value);
-        const cacheKey=JSON.stringify([context.sessionId,context.accountId,candidate.key]);
-        const recent=reuseRecent?recentCatalogFiles.get(cacheKey):undefined;
         // The desktop card's click may immediately follow catalog verification.
         // The same live OAuth session is still required, and the native editor
         // separately checks access when opening the real Figma file.
         assertCatalogLive(context,response);
-        const file=recent?.expiresAt>Date.now()
-            ? {...recent.metadata,url:candidate.url,accountId:context.accountId,source:'saved'}
-            : await verifiedCatalogFile(context,response,candidate.url);
+        const file=(reuseRecent&&cachedCatalogFile(context,{...candidate,source:'saved'}))||await verifiedCatalogFile(context,response,candidate.url);
         saveCatalogFiles(context.accountId,[file]);
         return {accountId:context.accountId,file};
     }
@@ -1840,6 +1851,8 @@ export function createFigmaOAuthMiddleware(options) {
     }
     async function handleCatalogRequest(request,response,requestUrl) {
         const context=await catalogContext(request,response),stored=readCatalog(context.accountId),errors=[];
+        const cacheOnly=requestUrl.searchParams.get('cached')==='1';
+        const includeTeam=!cacheOnly&&requestUrl.searchParams.get('team')==='1';
         const sources=[...stored.sources];
         for(const id of readConfiguredTeamIds(options))if(!sources.some(source=>source.kind==='team'&&source.id===id))sources.push({kind:'team',id,url:`https://www.figma.com/files/team/${id}`});
         let candidates=[...stored.files],truncated=false;
@@ -1847,22 +1860,37 @@ export function createFigmaOAuthMiddleware(options) {
             const discovered=await catalogCandidates({accountId:context.accountId});
             for(const item of Array.isArray(discovered)?discovered.slice(0,MAX_SYNC_FILES*2):[]) {
                 if(item?.accountId!==undefined&&String(item.accountId)!==context.accountId)continue;
-                try{candidates.push({...catalogURL(item.url),source:'workspace',...(item.projectId===undefined?{}:{projectId:item.projectId})});}catch{}
+                try{
+                    const localName=item.accountId===context.accountId&&typeof item.localName==='string'?item.localName.trim().slice(0,128):'';
+                    candidates.push({...catalogURL(item.url),source:'workspace',projectId:item.projectId,localName});
+                }catch{}
             }
         }catch{errors.push(catalogError(null,{source:'workspace'}));}
-        if(requestUrl.searchParams.get('team')==='1') {
+        if(includeTeam) {
             const discovered=await sourceCandidates(context,response,sources,errors);candidates.push(...discovered.files);truncated=discovered.truncated;
         }
         const byKey=new Map();
         for(const file of candidates) {
             const key=file.key||catalogURL(file.url).key,existing=byKey.get(key);
-            if(!existing)byKey.set(key,file);
-            else if(existing.projectId===undefined&&file.projectId!==undefined)existing.projectId=file.projectId;
+            if(!existing)byKey.set(key,{...file,key});
+            else if(file.localName&&!existing.localName||existing.projectId===undefined&&file.projectId!==undefined)
+                Object.assign(existing,{projectId:file.projectId,localName:file.localName});
         }
         const unique=[...byKey.values()];
         truncated ||= unique.length>MAX_SYNC_FILES;
+        const bounded=unique.slice(0,MAX_SYNC_FILES);
+        if(cacheOnly) {
+            const files=bounded.flatMap(candidate=>cachedCatalogFile(context,candidate,{includeBinding:true})??[]);
+            const check=catalogChecks.get(context.sessionId),refreshAfterMs=Math.max(0,(check?.expiresAt??0)-Date.now());
+            const shownErrors=refreshAfterMs>0?check.errors:errors;
+            assertCatalogLive(context,response);
+            return sendJson(response,shownErrors.length?207:200,{account:context.account,files,sources,errors:shownErrors,
+                partial:truncated||files.length<bounded.length||files.some(file=>file.localOnly)||shownErrors.length>0,
+                team:{configured:sources.length>0,enabled:false},discovery:'known-files',refreshAfterMs});
+        }
         const files=[];
-        for(const candidate of unique.slice(0,MAX_SYNC_FILES)) {
+        const checkedAt=Date.now();
+        for(const candidate of bounded) {
             if(response.destroyed)return;
             if(errors.some(error=>error.status===429)){truncated=true;break;}
             try {
@@ -1873,10 +1901,23 @@ export function createFigmaOAuthMiddleware(options) {
         }
         assertCatalogLive(context,response);
         if(files.length)saveCatalogFiles(context.accountId,files);
-        const retry=errors.find(error=>error.status===429&&error.retryAfterSeconds);
-        if(retry)response.setHeader('Retry-After',String(retry.retryAfterSeconds));
+        const rateLimit=errors.find(error=>error.status===429);
+        if(rateLimit&&!includeTeam) {
+            const known=new Set(files.map(file=>file.key));
+            for(const candidate of bounded) {
+                if(known.has(candidate.key))continue;
+                const file=cachedCatalogFile(context,candidate,{includeBinding:true});
+                if(file)files.push(file);
+            }
+        }
+        if(!includeTeam) {
+            catalogChecks.delete(context.sessionId);
+            if(catalogChecks.size>=MAX_SYNC_FILES)catalogChecks.delete(catalogChecks.keys().next().value);
+            catalogChecks.set(context.sessionId,{expiresAt:checkedAt+RECENT_CATALOG_VERIFICATION_MS,errors});
+        }
+        if(rateLimit?.retryAfterSeconds)response.setHeader('Retry-After',String(rateLimit.retryAfterSeconds));
         sendJson(response,errors.length?207:200,{account:context.account,files,partial:errors.length>0||truncated,errors,truncated,sources,
-            team:{configured:sources.length>0,enabled:requestUrl.searchParams.get('team')==='1'},discovery:'known-files'});
+            team:{configured:sources.length>0,enabled:includeTeam},discovery:'known-files'});
     }
     async function handleCatalogFiles(request,response) {
         if(!/^application\/json(?:\s*;|$)/i.test(request.headers['content-type']||''))throw new ApiError({status:415,code:'JSON_REQUIRED',message:'请使用 JSON 提交 Figma 文件链接。'});

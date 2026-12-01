@@ -250,6 +250,32 @@ test('a recent desktop open expires and an explicitly denied metadata lookup cle
   assert.equal((await f.request(open,{cookie})).response.status,403);
 });
 
+test('first-screen snapshots reuse only the same live session metadata and its account-owned local bindings',async t=>{
+  const f=await fixture(t),cookie=await f.login('A'),sameAccount=await f.login('A'),otherAccount=await f.login('B');
+  const snapshot='/api/auth/figma/catalog?cached=1',remote='/api/auth/figma/catalog';
+  const savedURL='https://www.figma.com/design/SavedFile123';
+  const binding={url:'https://www.figma.com/design/BoundFile123',localName:'Local bound draft',accountId:'A',projectId:42};
+  f.setCandidates([binding,{url:'https://www.figma.com/design/LegacyFile123',localName:'Legacy private title'},{url:'https://www.figma.com/design/ForeignFile123',localName:'Foreign title',accountId:'B'}]);
+  await f.request(remote+'/files',{cookie,body:{url:savedURL}});
+  const before=f.calls.length;
+  const cached=(await f.request(snapshot,{cookie})).body;
+  assert.deepEqual(cached.files.map(file=>[file.key,file.name,file.localOnly]),[['SavedFile123','Real SavedFile123',undefined],['BoundFile123','Local bound draft',true]]);
+  assert.equal(cached.files[1].thumbnailUrl,undefined);assert.equal(cached.refreshAfterMs,0);
+  assert.deepEqual((await f.request(snapshot,{cookie:sameAccount})).body.files.map(file=>file.key),['BoundFile123']);
+  assert.deepEqual((await f.request(snapshot,{cookie:otherAccount})).body.files.map(file=>file.key),['ForeignFile123']);
+  assert.equal((await f.request(snapshot)).response.status,401);
+  assert.equal((await f.request(snapshot,{cookie,headers:{origin:'https://hostile.example'}})).response.status,403);
+  assert.equal(f.calls.length,before,'the snapshot makes no upstream metadata requests');
+  f.statuses.set('SavedFile123',403);f.statuses.set('BoundFile123',429);
+  const limited=await f.request(remote,{cookie});
+  assert.deepEqual(limited.body.files.map(file=>file.key),['BoundFile123']);assert.equal(limited.body.files[0].localOnly,true);
+  const after=(await f.request(snapshot,{cookie})).body;
+  assert.deepEqual(after.files.map(file=>file.key),['BoundFile123']);assert.ok(after.refreshAfterMs>0&&after.refreshAfterMs<=60_000);
+  assert.equal(after.partial,true);
+  await f.request('/api/auth/figma/session',{cookie,method:'DELETE'});
+  assert.equal((await f.request(snapshot,{cookie})).response.status,401);
+});
+
 test('team sources are account scoped and opt-in; missing list scope is explicit and does not change authorization',async t=>{
   const f=await fixture(t),cookie=await f.login('A');
   const added=await f.request('/api/auth/figma/catalog/sources',{cookie,body:{url:'https://www.figma.com/files/123456/team/9876543210/Workspace'}});assert.equal(added.response.status,201);

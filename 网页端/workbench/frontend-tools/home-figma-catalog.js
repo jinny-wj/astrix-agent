@@ -1,4 +1,4 @@
-import {createFigmaCatalog,figmaCatalogInput,figmaCatalogError,figmaCatalogDesignRoute,requestFigmaCatalogOpen,figmaCatalogReturnNeedsRefresh,desktopFigmaDraftURL,bindDesktopFigmaDraft} from './figma-catalog-model.mjs';
+import {createFigmaCatalog,figmaCatalogInput,figmaCatalogError,figmaCatalogDesignRoute,requestFigmaCatalogOpen,desktopFigmaDraftURL,bindDesktopFigmaDraft} from './figma-catalog-model.mjs';
 
 export function createHomeFigmaDraft({native,request,origin,navigate,isHome,onChange}) {
   let draftURL=null,operation=null,phase='idle',message='',failed=false;
@@ -101,7 +101,7 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
     const copy=document.createElement('span');copy.className='figma-file-copy';
     const name=document.createElement('strong');name.textContent=file.name;name.title=file.name;
     const meta=document.createElement('span');meta.className='figma-file-meta';
-    const source={saved:'已添加',workspace:'工作区',team:'团队'}[file.source];
+    const source=file.localOnly?'本地绑定 · 待验证':{saved:'已添加',workspace:'工作区',team:'团队'}[file.source];
     meta.textContent=[source,file.lastModified?'更新于 '+new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric'}).format(new Date(file.lastModified)):null].filter(Boolean).join(' · ')||'Figma 设计稿';
     copy.append(name,meta);button.append(cover,copy);button.onclick=()=>void openFile(file,button);return button;
   }
@@ -160,26 +160,31 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
     }
     controls.search.oninput=render;controls.refresh.onclick=()=>void store.refresh({force:true});controls.team.onclick=()=>void store.refresh({force:true,team:true});
     controls.add.onclick=()=>{ensureDialog();returnFocus=controls.add;dialog.showModal();dialog.querySelector('input').focus();};
-    render();void store.refresh({force:true});
+    render();void store.resume();
   }
   function syncDraftRoute(){
     const atHome=active&&isHome();
     if(atHome===wasHome)return;
     wasHome=atHome;
-    if(atHome)void draft?.restore();
-    else draft?.cancel();
+    if(atHome){
+      void draft?.restore();
+      if(host?.isConnected)void store.resume();
+    }else{
+      draft?.cancel();
+      if(active)store.suspend();
+    }
   }
   function reconcile(){queued=false;syncDraftRoute();const next=document.querySelector('[data-astrix-figma-catalog]');if(next&&next!==host)mount(next);}
   function schedule(){if(!queued){queued=true;requestAnimationFrame(reconcile);}}
   new MutationObserver(schedule).observe(document.body,{childList:true,subtree:true});
   const canRefresh=()=>active&&home()&&host?.isConnected&&!opening&&(!draft||draft.snapshot().phase==='idle');
   const passive=()=>{if(canRefresh())void store.refresh();};
-  const returning=()=>{if(canRefresh())void store.refresh({force:figmaCatalogReturnNeedsRefresh(latest)});};
+  const returning=()=>{if(canRefresh())void store.resume();};
   addEventListener('astrix-figma-session',event=>{store.setSession(event.detail,{refresh:active&&home()&&Boolean(host?.isConnected)});});
   addEventListener('focus',returning);document.addEventListener('visibilitychange',returning);addEventListener('popstate',()=>{syncDraftRoute();schedule();});
   const poll=setInterval(passive,60000);
-  addEventListener('pagehide',()=>{active=false;syncDraftRoute();store.cancel();opening?.controller.abort();opening=null;dialog?.close();});
-  addEventListener('pageshow',()=>{active=true;syncDraftRoute();schedule();returning();});
+  addEventListener('pagehide',()=>{active=false;syncDraftRoute();opening?.controller.abort();opening=null;dialog?.close();store.suspend();});
+  addEventListener('pageshow',()=>{active=true;syncDraftRoute();schedule();if(home()&&host?.isConnected)void store.resume();});
   reconcile();
   return {store,refresh:()=>store.refresh({force:true}),dispose(){active=false;clearInterval(poll);store.dispose();opening?.controller.abort();draft?.cancel();dialog?.remove();}};
 }

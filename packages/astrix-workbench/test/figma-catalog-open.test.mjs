@@ -42,6 +42,8 @@ test('real file open verifies metadata before creating a bound managed project a
   assert.equal(route.pathname,'/aicode-v2');assert.equal(route.searchParams.get('id'),String(project.id));assert.equal(route.searchParams.get('autoOpenFigma'),'true');assert.equal(route.searchParams.get('mode'),'spark');
   assert.deepEqual(await fs.readdir(project.projectPath),['README.md'],'opening never reconstructs the Figma canvas or downloads file contents');
   assert.deepEqual(f.service.candidates(),[{url:URL,projectId:project.id,accountId:'account-one'}]);
+  assert.deepEqual(f.service.candidates({accountId:'account-one'}),[{url:URL,projectId:project.id,accountId:'account-one',localName:'真实设计稿'}]);
+  assert.equal(f.service.candidates({accountId:'account-two'})[0].localName,undefined);
 });
 
 test('repeated and parallel opens revalidate access and reuse only the same account/file project and its own session',async t=>{

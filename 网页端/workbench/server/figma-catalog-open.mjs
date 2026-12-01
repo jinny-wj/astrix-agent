@@ -21,10 +21,11 @@ export function createFigmaCatalogOpen({api,workspace,resolveFile}) {
       return target.fileKey?target:null;
     }catch{return null;}
   }
-  function candidates() {
+  function candidates({accountId:currentAccount}={}) {
     return api.state.projects.flatMap(project=>{
       const target=binding(project);
-      return target?[{url:target.url,projectId:project.id,...(accountId(project.figmaAccountId)?{accountId:project.figmaAccountId}:{})}]:[];
+      const owner=accountId(project.figmaAccountId);
+      return target?[{url:target.url,projectId:project.id,...(owner?{accountId:owner}:{}),...(owner&&owner===currentAccount?{localName:project.projectName}:{})}]:[];
     });
   }
   async function open(request,response,body) {

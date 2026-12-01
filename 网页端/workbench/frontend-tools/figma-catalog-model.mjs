@@ -22,7 +22,7 @@ export function normalizeFigmaCatalog(value) {
     let input;try{input=figmaCatalogInput(file.url);}catch{continue;}
     const key=parseFigmaFilePath(new URL(input.url).pathname)?.fileKey;
     if(input.kind!=='file'||key!==file.key||seen.has(key))continue;
-    seen.add(key);files.push({key,name:file.name.trim().slice(0,500),url:input.url,thumbnailUrl:figmaThumbnailUrl(file.thumbnailUrl),lastModified:typeof file.lastModified==='string'&&!Number.isNaN(Date.parse(file.lastModified))?file.lastModified:null,source:['saved','workspace','team'].includes(file.source)?file.source:null});
+    seen.add(key);files.push({key,name:file.name.trim().slice(0,500),url:input.url,thumbnailUrl:figmaThumbnailUrl(file.thumbnailUrl),lastModified:typeof file.lastModified==='string'&&!Number.isNaN(Date.parse(file.lastModified))?file.lastModified:null,source:['saved','workspace','team'].includes(file.source)?file.source:null,...(file.localOnly===true?{localOnly:true}:{})});
   }
   return {files,accountId:['string','number'].includes(typeof value.account?.id)?String(value.account.id):null,errors:Array.isArray(value.errors)?value.errors.map(error=>({status:Number(error?.status)||0,action:error?.action==='reauthorize-library'?'reauthorize-library':null})):[],partial:value.partial===true,teamConfigured:value.team?.configured===true,sources:Array.isArray(value.sources)?value.sources.filter(source=>source&&typeof source.url==='string').map(source=>({kind:source.kind,url:source.url})):[]};
 }
@@ -41,15 +41,12 @@ export function figmaCatalogWarnings(errors=[]) {
   return reasons.length?reasons.join('，')+'。可稍后刷新或检查共享权限。':'';
 }
 
-export function figmaCatalogReturnNeedsRefresh(state) {
-  return state?.phase==='error'||state?.partial===true&&Array.isArray(state.errors)&&state.errors.length>0;
-}
-
 // Catalog metadata is fetched on demand, not on the account button's 5s poll.
 // Every operation is bound to a generation so logout/account changes invalidate
 // a late response even if its transport ignores AbortSignal.
 export function createFigmaCatalog({request,onChange=()=>{},now=()=>Date.now(),passiveInterval=60000}={}) {
-  let state={files:[],errors:[],sources:[],partial:false,teamConfigured:false,accountId:null,authenticated:null,phase:'idle',message:''};
+  const initial={files:[],errors:[],sources:[],partial:false,teamConfigured:false,accountId:null,authenticated:null,phase:'idle',message:''};
+  let state=initial;
   let generation=0,current=null,lastRefresh=-Infinity,disposed=false;
   const snapshot=()=>({...state,files:[...state.files],errors:[...state.errors],sources:[...state.sources]});
   const publish=next=>{state={...state,...next};onChange(snapshot());};
@@ -62,20 +59,33 @@ export function createFigmaCatalog({request,onChange=()=>{},now=()=>Date.now(),p
     if(!response.ok)throw Object.assign(Error(figmaCatalogError(response.status)),{status:response.status});
     return response.json();
   }
-  function refresh({force=false,team=false}={}){
+  function applyCatalog(value,op,phase='ready'){
+    if(!valid(op))return false;
+    const result=normalizeFigmaCatalog(value);
+    if(!result.accountId||state.accountId&&state.accountId!==result.accountId){
+      cancel();publish({...initial,accountId:state.accountId,authenticated:state.authenticated,phase:'error',message:'账号状态已变化，请刷新后重试。'});return false;
+    }
+    publish({...result,authenticated:true,phase,message:figmaCatalogWarnings(result.errors)});
+    return true;
+  }
+  function refresh({force=false,team=false,cached=false}={}){
     if(disposed)return Promise.resolve();
     if(current)return current.promise||Promise.resolve();
     if(!force&&(state.authenticated===false||now()-lastRefresh<passiveInterval))return Promise.resolve();
     const op=begin('loading');lastRefresh=now();
     op.promise=(async()=>{
       try{
-        const result=normalizeFigmaCatalog(await json('/api/auth/figma/catalog'+(team?'?team=1':''),{},op));
-        if(valid(op)&&state.accountId&&result.accountId&&state.accountId!==result.accountId){cancel();publish({files:[],errors:[],sources:[],phase:'error',message:'账号状态已变化，请刷新后重试。'});return;}
-        if(valid(op))publish({...result,authenticated:true,phase:'ready',message:figmaCatalogWarnings(result.errors)});
+        if(cached){
+          const value=await json('/api/auth/figma/catalog?cached=1',{},op);
+          const remaining=Number.isFinite(value?.refreshAfterMs)?Math.max(0,Math.min(value.refreshAfterMs,passiveInterval)):0;
+          if(!applyCatalog(value,op,remaining?'ready':'loading'))return;
+          if(remaining){lastRefresh=now()-passiveInterval+remaining;return;}
+        }
+        applyCatalog(await json('/api/auth/figma/catalog'+(team?'?team=1':''),{},op),op);
       }catch(error){
         if(!valid(op))return;
         if(error.status===401){unauthorized();return;}
-        publish({phase:error.status===503?'unconfigured':'error',message:figmaCatalogError(error.status),...(error.status===503?{files:[],sources:[],accountId:null}: {})});
+        publish({...(error.status===503?initial:{}),phase:error.status===503?'unconfigured':'error',message:figmaCatalogError(error.status)});
       }finally{if(current===op)current=null;}
     })();
     return op.promise;
@@ -85,7 +95,7 @@ export function createFigmaCatalog({request,onChange=()=>{},now=()=>Date.now(),p
     if(!value.authenticated){if(state.authenticated!==false||state.files.length||current)unauthorized();return;}
     const id=typeof value.accountId==='string'?value.accountId:null;
     const changed=state.authenticated!==true||Boolean(id&&state.accountId&&id!==state.accountId);
-    if(changed){cancel();lastRefresh=-Infinity;publish({files:[],errors:[],sources:[],partial:false,teamConfigured:false,authenticated:true,accountId:id,phase:'idle',message:''});if(shouldRefresh)void refresh({force:true});}
+    if(changed){cancel();lastRefresh=-Infinity;publish({...initial,authenticated:true,accountId:id});if(shouldRefresh)void refresh({cached:true});}
   }
   async function add(value){
     if(disposed)throw Error('页面已离开，请返回首页后重试。');
@@ -105,7 +115,7 @@ export function createFigmaCatalog({request,onChange=()=>{},now=()=>Date.now(),p
       throw error;
     }finally{if(current===op)current=null;}
   }
-  return {snapshot,refresh,add,setSession,cancel(){cancel();if(['loading','adding'].includes(state.phase))publish({phase:state.files.length?'ready':'idle'});},unauthorized,dispose(){disposed=true;cancel();}};
+  return {snapshot,refresh,add,setSession,resume(){return refresh({cached:state.authenticated!==true||state.phase==='idle'});},suspend(){cancel();lastRefresh=-Infinity;publish(initial);},cancel(){cancel();if(['loading','adding'].includes(state.phase))publish({phase:state.files.length?'ready':'idle'});},unauthorized,dispose(){disposed=true;cancel();}};
 }
 
 export function figmaCatalogDesignRoute(value,origin) {
