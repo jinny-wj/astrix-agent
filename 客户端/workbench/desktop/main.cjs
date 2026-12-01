@@ -60,6 +60,7 @@ let releaseServiceForQuit = null;
 let navigationPrepared = false;
 let navigationTarget = null;
 let shuttingDown = false;
+let resumeWorkbenchRenderer;
 const diagnostics = { url: baseURL.href, mode: 'local-reconstruction', errors: [], console: [] };
 function navigationTrace(step, extra={}) { diagnostics.navigation ||= [];if(diagnostics.navigation.length<80)diagnostics.navigation.push({step,time:Date.now(),...extra}); }
 
@@ -70,8 +71,9 @@ function reportLocalService(status,error) {
   if(diagnostics.localService.length>30)diagnostics.localService.shift();
   try{
     const contents=mainWindow&&!mainWindow.isDestroyed()?mainWindow.webContents:null;
-    if(contents&&!contents.isDestroyed()&&isLocalURL(contents.getURL()))contents.send('m0-local:service-status',status);
+    if(contents&&!contents.isDestroyed()&&!contents.isCrashed()&&isLocalURL(contents.getURL()))contents.send('m0-local:service-status',status);
   }catch{} // The native renderer can finish closing between the check and send.
+  if(status.state==='ready'||status.state==='failed')setImmediate(()=>resumeWorkbenchRenderer?.());
 }
 
 const localService=createLocalServiceSupervisor({
@@ -91,6 +93,7 @@ function cancelQuitPreparation(){
   preparingQuit=false;
   releaseServiceForQuit?.();
   releaseServiceForQuit=null;
+  setImmediate(()=>resumeWorkbenchRenderer?.());
 }
 
 function isLocalURL(value) {
@@ -143,7 +146,8 @@ function getInfo() {
 const enqueueLocalPage = createLocalNavigationQueue(async url => {
   requireLocalService();
   if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Local application window is closed');
-  if (mainWindow.webContents.getURL() === url && !mainWindow.webContents.isLoadingMainFrame()) return;
+  if (mainWindow.webContents.getURL() === url && !mainWindow.webContents.isLoadingMainFrame() &&
+      !mainWindow.webContents.isCrashed()) return;
   navigationTrace('local-page-request', { url });
   navigationTarget = url;
   activeSurface = 'none';surfaceRequest++;figmaHost?.hide();
@@ -164,6 +168,7 @@ const enqueueLocalPage = createLocalNavigationQueue(async url => {
     navigationPrepared = false;
     navigationTarget = null;
     if (originalEditor) originalEditor.allowNavigate = false;
+    setImmediate(()=>resumeWorkbenchRenderer?.());
   }
 });
 
@@ -175,7 +180,7 @@ function openLocalPage(url) {
 function navigateLocalFromShell(url){
   void openLocalPage(url).catch(error=>{
     diagnostics.errors.push({type:'local-navigation',message:error.message});
-    if(error.code!=='LOCAL_SERVICE_UNAVAILABLE')dialog.showErrorBox('页面尚未切换',error.message);
+    if(!['LOCAL_SERVICE_UNAVAILABLE','LOCAL_RENDERER_GONE'].includes(error.code))dialog.showErrorBox('页面尚未切换',error.message);
   });
 }
 
@@ -375,9 +380,11 @@ async function createWindow() {
       session: isolatedSession,
     },
   });
+  const window=mainWindow,contents=window.webContents;
   originalEditor = new OriginalEditorManager({ window: mainWindow, root: projectRoot, baseURL: baseURL.href,layout,statePaths });
   figmaHost = new FigmaHostManager({window:mainWindow,root:projectRoot,baseURL:baseURL.href,onStatus:status=>{
-    if(!mainWindow.isDestroyed()&&isLocalURL(mainWindow.webContents.getURL()))mainWindow.webContents.send('m0-local:figma-status',status);
+    if(!window.isDestroyed()&&!contents.isDestroyed()&&!contents.isCrashed()&&isLocalURL(contents.getURL()))
+      contents.send('m0-local:figma-status',status);
   }});
   // A Node-only reference for the desktop integration test; never exposed to
   // the browser page or to its context bridge.
@@ -387,7 +394,55 @@ async function createWindow() {
   let closePrepared = false;
   let preparingClose = false;
   let releaseServiceForClose = null;
-  const releaseCloseHold=()=>{releaseServiceForClose?.();releaseServiceForClose=null;};
+  const releaseCloseHold=()=>{
+    releaseServiceForClose?.();releaseServiceForClose=null;
+    setImmediate(()=>resumeWorkbenchRenderer?.());
+  };
+  let workbenchReady=false,rendererRecoveryURL=null,lastRendererRecovery=-Infinity;
+  const closing=()=>shuttingDown||window.isDestroyed()||contents.isDestroyed()||
+    closePrepared||preparingClose||Boolean(releaseServiceForClose)||Boolean(releaseServiceForQuit);
+  const recoveryProblem=()=>{
+    if(closing())return;
+    dialog.showErrorBox('工作台页面未能恢复',serviceStatus.state==='failed'
+      ? '本地服务尚未恢复，请重新打开 Astrix。'
+      : '工作台页面发生故障，可通过「文件 → 工作台首页」重新打开。');
+  };
+  resumeWorkbenchRenderer=()=>{
+    if(!rendererRecoveryURL||closing()||navigationTarget||
+       serviceStatus.state==='starting'||serviceStatus.state==='recovering')return;
+    const url=rendererRecoveryURL;
+    rendererRecoveryURL=null;
+    if(!contents.isCrashed())return;
+    if(serviceStatus.state==='failed'){recoveryProblem();return;}
+    lastRendererRecovery=Date.now();
+    navigationTrace('renderer-recovery-start',{url});
+    void openLocalPage(url).then(()=>navigationTrace('renderer-recovered',{url}),error=>{
+      navigationTrace('renderer-recovery-failed',{url,error:error.message});
+      if(error.code==='LOCAL_SERVICE_UNAVAILABLE'&&serviceStatus.state==='recovering'){
+        rendererRecoveryURL=url;
+        return;
+      }
+      if(error.code!=='LOCAL_RENDERER_GONE')recoveryProblem();
+    });
+  };
+  contents.on('did-finish-load',()=>{
+    if(isLocalURL(contents.getURL()))workbenchReady=true;
+  });
+  contents.on('render-process-gone',(_event,details)=>{
+    diagnostics.errors.push({type:'renderer',...details});
+    if(!workbenchReady||window.isDestroyed()||contents.isDestroyed()||shuttingDown)return;
+    const url=contents.getURL();
+    if(!isLocalURL(url)||!url.startsWith('http:'))return;
+    figmaHost?.hide();
+    if(!['abnormal-exit','crashed','killed','oom','memory-eviction'].includes(details?.reason)||
+       Date.now()-lastRendererRecovery<60000){
+      rendererRecoveryURL=null;
+      setImmediate(()=>{if(!closing()&&contents.isCrashed())recoveryProblem();});
+      return;
+    }
+    rendererRecoveryURL=url;
+    setImmediate(()=>resumeWorkbenchRenderer?.());
+  });
   mainWindow.on('close', event => {
     navigationTrace('close-request', { closePrepared, ready: originalEditor?.ready });
     if (closePrepared) return;
@@ -422,7 +477,7 @@ async function createWindow() {
       cancelQuitPreparation();
     }
   });
-  mainWindow.once('closed', () => { originalEditor?.dispose();figmaHost?.dispose();releaseCloseHold(); });
+  mainWindow.once('closed', () => { resumeWorkbenchRenderer=null;originalEditor?.dispose();figmaHost?.dispose();releaseCloseHold(); });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if(isOAuthStartURL(url,baseURL)){openFigmaOAuthWindow(url);return{action:'deny'};}
     navigationTrace('window-open',{url});
@@ -441,7 +496,6 @@ async function createWindow() {
     event.preventDefault();
     if (isLocalURL(url)) navigateLocalFromShell(url);
   });
-  mainWindow.webContents.on('render-process-gone', (_event, details) => diagnostics.errors.push({ type: 'renderer', ...details }));
   mainWindow.webContents.on('console-message', (details) => {
     if (diagnostics.console.length < 200) diagnostics.console.push({
       level: details.level, message: details.message, line: details.lineNumber, sourceId: details.sourceId,

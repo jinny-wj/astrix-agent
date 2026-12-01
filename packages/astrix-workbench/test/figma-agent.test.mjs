@@ -23,6 +23,13 @@ async function fixture(t,{initialSelection,prototype=false,...options}={}){
   const plugin=createPluginHarness(undefined,{prototype});
   if(initialSelection==='page')plugin.page.selection=[];
   if(initialSelection==='frame')plugin.page.selection=[plugin.frame];
+  if(initialSelection==='instance-sublayer'){
+    plugin.nodes.delete(plugin.text.id);
+    plugin.text.id='I5:10;20:30;40:50';
+    plugin.nodes.set(plugin.text.id,plugin.text);
+    plugin.frame.type='INSTANCE';
+    plugin.frame.appendChild(plugin.text);
+  }
   const ui=await createPluginUiHarness({plugin,baseUrl:origin});
   const code=await(await fetch(origin+'/__local/figma/bridge/pair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'create',projectId:1})})).json();await ui.pair(code.code);
   const live=await until(async()=>{try{return await bridge.getContext({projectId:1,fileKey:plugin.figma.fileKey,sessionId:plugin.id})}catch{}});
@@ -46,6 +53,24 @@ test('Agent writes use native receipts, continue after their own revision and re
   await assert.rejects(scope.call('figma_update_nodes',{updates:[{nodeId:'1:1',text:'stale write'}]}),/选区已变化/);assert.equal(f.plugin.text.characters,'第一步真实插件场景修改');
   const read=await scope.call('figma_get_node',{nodeId:'1:1'});assert.equal(read.acknowledged,true);
   await f.workspaceService.set(1,{url:'https://www.figma.com/design/OtherFile_456'});await assert.rejects(scope.call('figma_get_context',{}),/切换 Figma/);
+});
+
+test('a repeated native selection notification does not discard a confirmed creation revision',async t=>{
+  const f=await fixture(t,{initialSelection:'frame'}),scope=await f.scope(true);
+  const created=await scope.call('figma_create_text',{text:'First draft',x:24,y:32});
+  const id=created.data.nodeId;
+  assert.equal(f.plugin.page.selection[0].id,id);
+
+  // The native due-to-selection notification can arrive after the operation
+  // already published this selection and the server acknowledged creation.
+  f.plugin.publish();
+  await f.ui.tick();
+  const live=await f.bridge.getContext(f.context);
+  assert.equal(live.selectionRevision,created.data.selectionRevision);
+  const updated=await scope.call('figma_update_nodes',{updates:[{nodeId:id,text:'Second draft'}]});
+  assert.equal(updated.acknowledged,true);
+  assert.equal(f.plugin.nodes.get(id).characters,'Second draft');
+  assert.equal(f.plugin.undos,2);
 });
 
 test('creation locators come from the Bridge receipt and navigation selects the exact generated layer',async t=>{
@@ -195,6 +220,26 @@ test('compatible chat uses attached real Figma context and returns plugin ack to
   assert.match(config.requests[1].messages.find(m=>m.role==='tool').content,/"acknowledged":true/);
 });
 
+test('right-side chat writes and locates a selected component instance sublayer',async t=>{
+  const f=await fixture(t,{initialSelection:'instance-sublayer'});
+  const id=f.plugin.text.id,content='Text override inside the component instance';
+  const config=await model(t,body=>body.messages.some(message=>message.role==='tool')
+    ?{role:'assistant',content:'已确认实例文本写入。'}
+    :tool('figma_update_nodes',{updates:[{nodeId:id,text:content}]}));
+  const chat=createChatService({getModelConfig:()=>config,getWorkspace:()=>f.directory,
+    dataDir:path.join(f.directory,'chat'),getFigmaIntegration:()=>({bridge:f.bridge,workspaceService:f.workspaceService})});
+  const writes=[];
+  await chat.respond('修改选中的实例文本',[],()=>{},undefined,{projectId:1,figmaContext:f.context,
+    workspace:f.directory,onFigmaWrite:value=>writes.push(value)});
+  assert.equal(f.plugin.text.characters,content);
+  assert.equal(f.plugin.text.parent.type,'INSTANCE');
+  assert.deepEqual(writes.map(value=>value.nodes.map(node=>node.id)),[[id]]);
+
+  const result=await f.bridge.execute({...f.context,type:'select-node',nodeId:id});
+  assert.equal(result.result.data.content.selectedNodeId,id);
+  await assert.rejects(f.bridge.execute({...f.context,type:'select-node',nodeId:'I5:10;invalid'}),/nodeId 无效/);
+});
+
 const layoutNodes=[
   {type:'FRAME',name:'Campaign card',x:80,y:90,width:480,height:300,fill:'#FFFFFF'},
   {type:'RECTANGLE',parentIndex:0,name:'Background',x:16,y:16,width:448,height:160,fill:'#3355EE',cornerRadius:12},
@@ -266,10 +311,13 @@ test('layout creation accepts only the captured frame as its existing parent',as
   assert.deepEqual(f.ui.errors,[]);
 });
 
-test('layout creation rejects a page capture after the plugin reports a newer revision for that same page',async t=>{
+test('layout creation rejects a page capture after the user selects and deselects a layer on that page',async t=>{
   const f=await fixture(t,{initialSelection:'page'});
   const scope=await f.scope(true);
   const before=f.plugin.page.children.map(node=>node.id);
+  f.plugin.page.selection=[f.plugin.text];
+  f.plugin.publish();
+  f.plugin.page.selection=[];
   const snapshot=f.plugin.snapshot();
   f.plugin.figma.ui.postMessage({type:'selection-snapshot',snapshot});
   const fresh=await until(async()=>{

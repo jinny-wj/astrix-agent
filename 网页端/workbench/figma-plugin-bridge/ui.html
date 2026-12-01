@@ -27,7 +27,7 @@ async function request(value,route,body,{auth=true,duringPairing=false}={}){
   // The manifest permits localhost development URLs. Keep the original
   // canonical origin for pairing/storage/receipts; change transport only.
   const transport=new URL(value.origin+'/__local/figma/bridge/'+route);transport.hostname='localhost';
-  try{const response=await fetch(transport.href,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,...(controller?{signal:controller.signal}:{})});const result=await response.json();if(!current(value,requiresActiveConnection))throw Error('连接已切换，已忽略原请求结果');if(!response.ok)throw Object.assign(Error(result.error||'请求失败 '+response.status),{status:response.status});return result;}
+  try{const response=await fetch(transport.href,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,...(controller?{signal:controller.signal}:{})});const result=await response.json();if(!current(value,requiresActiveConnection))throw Error('连接已切换，已忽略原请求结果');if(!response.ok)throw Object.assign(Error(result.error||'请求失败 '+response.status),{status:response.status,code:result.code});return result;}
   finally{if(timer!==null)clearTimeout(timer);if(controller)value.connection.controllers.delete(controller);}
 }
 function persist(connection){const credentials={...connection.credentials,base:connection.origin,...scope()};saved[connection.origin]=credentials;parent.postMessage({pluginMessage:{type:'save-pairing',endpoint:connection.origin,credentials}},'*');}
@@ -43,7 +43,14 @@ function showSelection(connection,selection){
 function publish(connection){
   if(!connection.authorized||!connection.credentials||!snapshot)return connection.upload;
   const value=ticket(connection),selection=snapshot;
-  connection.upload=connection.upload.catch(()=>{}).then(()=>sendSelection(value,selection)).then(()=>{if(current(value,true))showSelection(connection,selection);}).catch(error=>failed(connection,value,error));
+  connection.upload=connection.upload.catch(()=>{}).then(async()=>{
+    try{
+      await sendSelection(value,selection);
+      if(!current(value,true))return false;
+      showSelection(connection,selection);
+      return true;
+    }catch(error){failed(connection,value,error);return false;}
+  });
   return connection.upload;
 }
 async function confirmPairing(value,result){
@@ -100,7 +107,22 @@ async function pair(connection){
 async function poll(connection){
   if(!connection.authorized||!connection.credentials||!snapshot||connection.busy)return;
   const value=ticket(connection);connection.busy=true;
-  try{await connection.upload;if(!current(value,true))return;if(Date.now()-connection.lastUpload>5000)await publish(connection);if(!current(value,true))return;const result=await request(value,'pull?'+new URLSearchParams({fileKey:value.fileKey,sessionId:value.sessionId}));if(!current(value,true)||!result.commands?.length)return;
+  try{
+    await connection.upload;
+    if(!current(value,true))return;
+    if(Date.now()-connection.lastUpload>5000)await publish(connection);
+    if(!current(value,true))return;
+    const route='pull?'+new URLSearchParams({fileKey:value.fileKey,sessionId:value.sessionId});
+    let result;
+    try{result=await request(value,route);}
+    catch(error){
+      if(error.code!=='SELECTION_REQUIRED'||!current(value,true))throw error;
+      // A restarted workbench remembers the pairing but loses its in-memory
+      // selection. Rehydrate it now instead of waiting for the next heartbeat.
+      if(!await publish(connection))return;
+      result=await request(value,route);
+    }
+    if(!current(value,true)||!result.commands?.length)return;
     const commands=result.commands;if(commands.some(command=>command.fileKey!==value.fileKey||command.sessionId!==value.sessionId||typeof command.id!=='string'))throw Error('服务返回了不属于当前文件会话的命令');
     const dispatchId=connection.generation+'-'+Date.now().toString(36)+'-'+(++sequence);pending.set(dispatchId,{ticket:value,ids:new Set(commands.map(command=>command.id))});while(pending.size>100)pending.delete(pending.keys().next().value);
     parent.postMessage({pluginMessage:{type:'apply-commands',connectionId:value.origin,dispatchId,commands}},'*');

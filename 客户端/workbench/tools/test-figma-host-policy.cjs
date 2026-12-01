@@ -268,6 +268,12 @@ test('figma.new launches once and resolves only a committed main-frame Figma des
   assert.equal(f.manager.createDraft(),draft);
   assert.equal(f.windows.length,2);
   const file='https://www.figma.com/design/DraftFixture123/Untitled';
+  const official={...event(),url:file};
+  window.webContents.emit('will-navigate',official);
+  assert.equal(official.prevented,false);
+  const other={...event(),url:'https://unrelated.example/design/DraftFixture123'};
+  window.webContents.emit('will-navigate',other);
+  assert.equal(other.prevented,true);
   window.webContents.emit('did-frame-navigate',event(),file,200,'OK',false);
   window.webContents.emit('did-navigate-in-page',event(),file,false);
   commitOfficialNavigation(window,'https://www.figma.com/design/new');
@@ -645,6 +651,59 @@ test('a scheduled Figma renderer recovery does not reopen a hidden or superseded
 test('clipboard permissions require own visible Figma main frame and a recent real input event',()=>{const f=fixture();f.manager.show({bounds});const c=f.manager.view.webContents;c.url='https://www.figma.com/design/a/name';const request=(name,details={isMainFrame:true,requestingUrl:c.url})=>{let result;f.session.permission(c,name,value=>result=value,details);return result;};assert.equal(request('clipboard-read'),false);c.emit('before-mouse-event',{}, {type:'mouseDown'});assert.equal(request('clipboard-read'),true);assert.equal(request('clipboard-sanitized-write'),true);assert.equal(request('fileSystem'),false);assert.equal(request('media'),false);assert.equal(request('clipboard-read',{isMainFrame:false,requestingUrl:c.url}),false);f.manager.hide();assert.equal(request('clipboard-read'),false);f.manager.dispose();});
 test('downloads require user interaction and retain a native save dialog rather than an automatic path',()=>{const f=fixture();f.manager.show({bounds});const c=f.manager.view.webContents;c.url='https://www.figma.com/design/a/name';const item={getFilename:()=>'/../../export.svg',setSaveDialogOptions(value){this.options=value;}};let e=event();f.session.emit('will-download',e,item,c);assert.equal(e.prevented,true);c.emit('before-input-event',{}, {type:'keyDown'});e=event();f.session.emit('will-download',e,item,c);assert.equal(e.prevented,false);assert.equal(item.options.defaultPath,'/tmp/export.svg');assert.equal(Object.hasOwn(item,'savePath'),false);e=event();f.session.emit('will-download',e,item,new Contents());assert.equal(e.prevented,true);f.manager.dispose();});
 test('login popups stay sandboxed without preload, reject local URLs and are destroyed with their owner',()=>{const f=fixture();f.manager.show({bounds});const c=f.manager.view.webContents;const allowed=c.popup({url:'https://accounts.google.com/o/oauth2/auth'});assert.equal(allowed.action,'allow');assert.equal(allowed.overrideBrowserWindowOptions.webPreferences.nodeIntegration,false);assert.equal(Object.hasOwn(allowed.overrideBrowserWindowOptions.webPreferences,'preload'),false);assert.equal(c.popup({url:'http://127.0.0.1:4317/__local/settings'}).action,'deny');assert.equal(c.popup({url:'file:///tmp/x'}).action,'deny');const popup=new Window();c.emit('did-create-window',popup);const e=event();popup.webContents.emit('will-navigate',e,'http://127.0.0.1:4317');assert.equal(e.prevented,true);f.manager.dispose();assert.equal(popup.destroyed,true);});
+test('an auth popup resumes the same signed-out design only after verifying the shared session',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  const file='https://www.figma.com/design/DraftFixture123/Untitled';
+  f.manager.show({bounds,url:file,projectId:'1'});
+  const view=f.manager.view;
+  commitOfficialNavigation(view,'https://www.figma.com/login');
+  const first=new Window();
+  view.webContents.emit('did-create-window',first);
+  const official={...event(),url:'https://www.figma.com/files/recent'};
+  first.webContents.emit('will-navigate',official);
+  assert.equal(official.prevented,false);
+  const untrusted={...event(),url:'http://127.0.0.1:4317/__local/settings'};
+  first.webContents.emit('will-navigate',untrusted);
+  assert.equal(untrusted.prevented,true);
+  first.destroy();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(view.webContents.loads,[file]);
+
+  const second=new Window();
+  view.webContents.emit('did-create-window',second);
+  f.account.signedIn=true;
+  second.destroy();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(view.webContents.loads,[file,file]);
+  assert.equal(view.webContents.reloaded,undefined);
+});
+test('a late auth result and links from an old popup cannot replace an unrelated current draft',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  const original='https://www.figma.com/design/DraftFixture123/Original';
+  const target='https://www.figma.com/design/DraftFixture456/Current';
+  f.manager.show({bounds,url:original,projectId:'1'});
+  const view=f.manager.view;
+  commitOfficialNavigation(view,'https://www.figma.com/login');
+  const closed=new Window(),stillOpen=new Window();
+  view.webContents.emit('did-create-window',closed);
+  view.webContents.emit('did-create-window',stillOpen);
+  let verify;
+  f.manager.getStatus=()=>new Promise(resolve=>{verify=resolve;});
+  closed.destroy();
+  assert.equal(typeof verify,'function');
+
+  f.manager.show({bounds,url:target,projectId:'2'});
+  commitOfficialNavigation(view,target);
+  stillOpen.webContents.popup({url:original});
+  stillOpen.destroy();
+  verify({state:'signed-in'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(view.webContents.loads,[original,target]);
+  assert.equal(view.webContents.reloaded,undefined);
+  assert.equal(f.manager.status().fileKey,'DraftFixture456');
+});
 test('subframe redirects leave the main Figma view and login windows alone',()=>{
   const f=fixture(),file='https://www.figma.com/design/A/name';
   f.manager.show({url:file,bounds});
@@ -780,10 +839,75 @@ test('attached Figma view closes when Electron clears its webContents before the
   assert.equal(f.window.children.length,0);
   assert.doesNotThrow(()=>f.manager.dispose());
 });
+test('close, layout and status tolerate a native view whose webContents is already cleared',async t=>{
+  const f=fixture();
+  t.after(()=>f.manager.dispose());
+  const url='https://www.figma.com/design/FixtureClose/Example';
+  f.manager.show({bounds,url});
+  const view=f.manager.view;
+  commitOfficialNavigation(view,url);
+  assert.equal(f.window.children.length,1);
+  delete view.webContents;
+  view.getBounds=()=>{throw Error('Object has been destroyed');};
+  assert.equal(f.manager.hasLivePage(),false);
+  assert.equal(await f.manager.prepareClose(),true);
+  assert.deepEqual(f.manager.status().bounds,bounds);
+  assert.equal(f.manager.updateBounds(bounds).visible,false);
+  assert.equal(f.window.children.length,0);
+  assert.equal(f.manager.show({url,bounds}).loading,true);
+  assert.notEqual(f.manager.view,view);
+});
 test('a real prevented unload can retain the Figma page; explicit leave permits a later close',async()=>{
   const f=fixture();f.manager.show({bounds});const contents=f.manager.view.webContents;contents.preventUnload=true;
   assert.equal(await f.manager.prepareClose(),false);assert.equal(contents.closed,false);assert.equal(f.manager.hasLivePage(),true);
   f.electron.dialog.showMessageBoxSync=()=>1;assert.equal(await f.manager.prepareClose(),true);assert.equal(contents.closed,true);f.manager.dispose();
+});
+test('choosing to stay after a draft switch immediately restores the original committed view',async t=>{
+  const f=fixture();
+  t.after(()=>f.manager.dispose());
+  const original='https://www.figma.com/design/DraftFixture123/Original?node-id=4-2';
+  const target='https://www.figma.com/design/DraftFixture456/Next';
+  f.manager.show({bounds,url:original,projectId:'1'});
+  const view=f.manager.view,contents=view.webContents;
+  commitOfficialNavigation(view,original);
+  contents.loadURL=url=>{
+    contents.loads.push(url);
+    const stay=event();
+    contents.emit('will-prevent-unload',stay);
+    assert.equal(stay.prevented,false);
+    return Promise.reject(Object.assign(Error('navigation stopped'),{code:'ERR_ABORTED'}));
+  };
+  const restored=f.manager.show({bounds,url:target,projectId:'1'});
+  assert.equal(restored.loading,false);
+  assert.equal(restored.error,null);
+  assert.equal(restored.canceledNavigation,true);
+  assert.equal(restored.url,original);
+  assert.equal(restored.nodeId,'4:2');
+  assert.equal(restored.visible,true);
+  assert.equal(contents.isDestroyed(),false);
+  assert.deepEqual(contents.loads,[original,target]);
+  assert.equal(f.manager.show({bounds,projectId:'1'}).url,original);
+  assert.deepEqual(contents.loads,[original,target]);
+});
+test('canceling a draft switch never attaches a previous project canvas to a different project',t=>{
+  const f=fixture();
+  t.after(()=>f.manager.dispose());
+  const original='https://www.figma.com/design/DraftFixture123/Original';
+  const target='https://www.figma.com/design/DraftFixture456/Next';
+  f.manager.show({bounds,url:original,projectId:'1'});
+  const view=f.manager.view;
+  commitOfficialNavigation(view,original);
+  view.webContents.loadURL=()=>{
+    view.webContents.emit('will-prevent-unload',event());
+    return Promise.reject(Object.assign(Error('navigation stopped'),{code:'ERR_ABORTED'}));
+  };
+  const stopped=f.manager.show({bounds,url:target,projectId:'2'});
+  assert.equal(stopped.loading,false);
+  assert.equal(stopped.canceledNavigation,false);
+  assert.match(stopped.error,/已留在原来的 Figma 页面/);
+  assert.equal(stopped.visible,false);
+  assert.equal(stopped.projectId,'2');
+  assert.equal(view.webContents.getURL(),original);
 });
 test('unresponsive Figma close fails closed and cleans listeners instead of silently destroying the page',async()=>{
   const f=fixture();f.manager.show({bounds});const contents=f.manager.view.webContents,close=contents.close;

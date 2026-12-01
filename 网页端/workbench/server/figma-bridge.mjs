@@ -18,6 +18,35 @@ const writeTypes=new Set(['create-frame','create-text','create-layout','patch-no
 const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema','get-prototype-links','get-annotations']);
 const safeEqual=(left,right)=>typeof left==='string'&&left.length===right.length&&timingSafeEqual(Buffer.from(left),Buffer.from(right));
 
+export function isFigmaLayerId(value,maxLength=256){
+  // Instance sublayers use a composite ID, e.g. I10:20;30:40.
+  // File and session identifiers keep their existing stricter grammar.
+  return typeof value==='string'&&value.length<=maxLength&&/^(?:[-A-Za-z0-9_:]+|I\d+:\d+(?:;I?\d+:\d+)+)$/.test(value);
+}
+function layerId(value,field){
+  if(!isFigmaLayerId(value))throw fail(field+' 无效');
+  return value;
+}
+
+function assertPatchReceipt(command,result){
+  const targets=new Map(command.targets.map(target=>[target.nodeId,target.patches.map(patch=>patch.kind)]));
+  const rows=result.nodeResults;
+  if(result.changedNodeIds.some(id=>!targets.has(id))||
+    Array.isArray(rows)&&rows.some(row=>!targets.has(row?.nodeId)))
+    throw fail('回执包含目标之外的图层',403);
+  if(!result.ok)return;
+  const changed=new Set(result.changedNodeIds);
+  if(changed.size!==targets.size||changed.size!==result.changedNodeIds.length||
+    !Array.isArray(rows)||rows.length!==targets.size||new Set(rows.map(row=>row.nodeId)).size!==targets.size||
+    result.failedCount!==0||result.succeededCount!==targets.size||result.partial!==false||
+    rows.some(row=>{
+      const expected=targets.get(row.nodeId);
+      return row.ok!==true||row.status!=='success'||row.patchCount!==expected.length||
+        !Array.isArray(row.changedPatchKinds)||row.changedPatchKinds.length!==expected.length||
+        expected.some((kind,index)=>row.changedPatchKinds[index]!==kind);
+    }))throw fail('Figma 修改回执未确认全部图层和修改项',409);
+}
+
 export function normalizeAnnotationLabel(value){
   const label=typeof value==='string'?value.replace(/\r\n?/g,'\n').trim():'';
   if(!label||label.length>500||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(label))
@@ -32,7 +61,7 @@ function normalizeAnnotationCommand(input,selection,command){
     throw fail('Figma 标注选区或页面已变化，请只选中一个图层后重试',409);
   if(source.supports?.annotations!==true)
     throw fail('当前图层未提供原生标注能力，请检查并重新打开 Figma 写入插件',409);
-  command.nodeId=binding(input.nodeId,'标注图层');
+  command.nodeId=layerId(input.nodeId,'标注图层');
   command.pageId=binding(input.pageId,'页面');
   command.selectionRevision=selection.revision;
   if(command.type==='append-annotation'){
@@ -75,7 +104,7 @@ function prototypeActionDescriptor(action,destinationId){
     if(destinationId!==undefined)throw fail('返回动作不接受目标画框');
     return {action};
   }
-  return {action,destinationId:binding(destinationId,'目标画框')};
+  return {action,destinationId:layerId(destinationId,'目标画框')};
 }
 
 function expectedPrototypeAction(value){
@@ -111,7 +140,7 @@ function normalizePrototypeCommand(input,selection,command){
     selection.pageId!==input.pageId||selection.revision!==input.selectionRevision)
     throw fail('Figma 原型选区或页面已变化，请只选中一个触发图层后重试',409);
   if(source.supports?.prototype!==true)throw fail('当前图层未提供原型能力，请检查并重新打开 Figma 写入插件',409);
-  command.nodeId=binding(input.nodeId,'触发图层');
+  command.nodeId=layerId(input.nodeId,'触发图层');
   command.pageId=binding(input.pageId,'页面');
   command.selectionRevision=selection.revision;
   if(command.type==='get-prototype-links'){
@@ -314,7 +343,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(!Number.isSafeInteger(input.selectionRevision)||input.selectionRevision!==session.selection.revision)throw fail('选区版本已改变，请刷新上下文后重试',409);
       command.selectionRevision=input.selectionRevision;
     }
-    if(['get-node','select-node','export-node','export-schema'].includes(type)){command.nodeId=binding(input.nodeId,'nodeId');if(input.expectedType)command.expectedType=binding(input.expectedType,'expectedType');}
+    if(['get-node','select-node','export-node','export-schema'].includes(type)){command.nodeId=layerId(input.nodeId,'nodeId');if(input.expectedType)command.expectedType=binding(input.expectedType,'expectedType');}
     if(type==='export-node'){if(!['PNG','SVG','JSON_REST_V1'].includes(input.format))throw fail('导出格式无效');command.format=input.format;}
     if(type==='get-prototype-links'||type==='set-prototype-link')normalizePrototypeCommand(input,session.selection,command);
     if(type==='get-annotations'||type==='append-annotation')normalizeAnnotationCommand(input,session.selection,command);
@@ -322,13 +351,13 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(!Array.isArray(input.targets)||!input.targets.length||input.targets.length>100)throw fail('必须明确提供 1–100 个目标图层');
       command.lock=input.lock==='nodes'?'nodes':'selection';command.executionMode=input.executionMode==='best-effort'?'best-effort':'atomic';
       const selected=new Map(session.selection.nodes.map(node=>[node.id,node])),ids=new Set();
-      command.targets=input.targets.map(target=>{if(!isObject(target))throw fail('目标无效');const nodeId=binding(target.nodeId,'nodeId'),expectedType=binding(target.expectedType,'expectedType');if(ids.has(nodeId))throw fail('目标重复');ids.add(nodeId);if(command.lock==='selection'&&(!selected.has(nodeId)||selected.get(nodeId).type!==expectedType))throw fail('目标不在已锁定选区或类型已变化',409);if(!Array.isArray(target.patches)||!target.patches.length||target.patches.length>20)throw fail('修改项数量无效');return {nodeId,expectedType,patches:target.patches.map(patch)};});
+      command.targets=input.targets.map(target=>{if(!isObject(target))throw fail('目标无效');const nodeId=layerId(target.nodeId,'nodeId'),expectedType=binding(target.expectedType,'expectedType');if(ids.has(nodeId))throw fail('目标重复');ids.add(nodeId);if(command.lock==='selection'&&(!selected.has(nodeId)||selected.get(nodeId).type!==expectedType))throw fail('目标不在已锁定选区或类型已变化',409);if(!Array.isArray(target.patches)||!target.patches.length||target.patches.length>20)throw fail('修改项数量无效');return {nodeId,expectedType,patches:target.patches.map(patch)};});
     }
     if(type==='create-layout'){
       command.pageId=binding(input.pageId,'页面');
       if(command.pageId!==session.selection.pageId)throw fail('Figma 页面已变化，请重新发送',409);
       if(input.parentId!==undefined){
-        const parentId=binding(input.parentId,'父级画框');
+        const parentId=layerId(input.parentId,'父级画框');
         const [parent]=session.selection.nodes;
         if(session.selection.nodes.length!==1||parent?.id!==parentId||parent.type!=='FRAME')throw fail('请只选中要放入内容的画框',409);
         command.parentId=parentId;
@@ -338,7 +367,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     if(type==='create-frame'||type==='create-text'){
       command.name=input.name===undefined?'Astrix '+(type==='create-frame'?'Frame':'Text'):string(input.name,'名称');
       command.x=input.x===undefined?0:number(input.x,'x',-1e7,1e7);command.y=input.y===undefined?0:number(input.y,'y',-1e7,1e7);
-      if(input.parentId)command.parentId=binding(input.parentId,'parentId');
+      if(input.parentId)command.parentId=layerId(input.parentId,'parentId');
       if(input.fills!==undefined){if(!Array.isArray(input.fills)||input.fills.length>10)throw fail('填充无效');command.fills=input.fills.map(color);}
       if(type==='create-frame'){command.width=input.width===undefined?360:number(input.width,'width',1,100000);command.height=input.height===undefined?240:number(input.height,'height',1,100000);}
       else {if(typeof input.characters!=='string'||input.characters.length>20000)throw fail('文字无效或过长');command.characters=input.characters;command.fontSize=input.fontSize===undefined?16:number(input.fontSize,'fontSize',1,1000);}
@@ -386,7 +415,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
   }
   async function publish(body,token){
     const pairing=await authenticate(body,token),snapshot=body.snapshot;if(!isObject(snapshot)||snapshot.fileKey!==pairing.fileKey||snapshot.sessionId!==pairing.sessionId||!Number.isSafeInteger(snapshot.revision)||snapshot.revision<0||!Array.isArray(snapshot.nodes)||snapshot.nodes.length>100||bytes(snapshot)>256*1024)throw fail('插件选区快照无效');
-    const ids=new Set();for(const node of snapshot.nodes){binding(node.id,'node.id');binding(node.type,'node.type');if(ids.has(node.id))throw fail('选区节点重复');ids.add(node.id);}
+    const ids=new Set();for(const node of snapshot.nodes){layerId(node.id,'node.id');binding(node.type,'node.type');if(ids.has(node.id))throw fail('选区节点重复');ids.add(node.id);}
     const key=sessionKey(pairing.fileKey,pairing.sessionId),previous=sessions.get(key);if(previous&&previous.pairingId!==pairing.id)throw fail('该插件会话已绑定其他项目',409);if(previous&&snapshot.revision<previous.selection.revision)throw fail('选区版本已过期',409);
     const selection=clone(snapshot);
     for(const {supports} of selection.nodes){
@@ -394,13 +423,18 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     }
     sessions.set(key,{pairingId:pairing.id,projectId:pairing.projectId,projectKey:pairing.projectKey,fileKey:pairing.fileKey,sessionId:pairing.sessionId,selection,seen:Date.now()});return {ok:true};
   }
-  async function pull(body,token){const pairing=await authenticate(body,token);const session=sessions.get(sessionKey(pairing.fileKey,pairing.sessionId));if(!session||session.pairingId!==pairing.id)throw fail('请先上报当前选区',409);session.seen=Date.now();const batch=[...commands.values()].filter(value=>value.status==='pending'&&value.pairingId===pairing.id&&value.command.fileKey===body.fileKey&&value.command.sessionId===body.sessionId&&value.leasedUntil<=Date.now()).slice(0,10);for(const value of batch)value.leasedUntil=Date.now()+leaseMs;return {commands:batch.map(value=>clone(value.command))};}
+  async function pull(body,token){const pairing=await authenticate(body,token);const session=sessions.get(sessionKey(pairing.fileKey,pairing.sessionId));if(!session||session.pairingId!==pairing.id)throw fail('请先上报当前选区',409,{code:'SELECTION_REQUIRED'});session.seen=Date.now();const batch=[...commands.values()].filter(value=>value.status==='pending'&&value.pairingId===pairing.id&&value.command.fileKey===body.fileKey&&value.command.sessionId===body.sessionId&&value.leasedUntil<=Date.now()).slice(0,10);for(const value of batch)value.leasedUntil=Date.now()+leaseMs;return {commands:batch.map(value=>clone(value.command))};}
   async function ack(body,token){
     const pairing=await authenticate(body,token);if(!Array.isArray(body.results)||body.results.length>10||bytes(body)>4.5*1024*1024)throw fail('执行回执无效或过大');const accepted=[];
     // Validate the complete batch before completing any waiters.
-    for(const result of body.results){const record=commands.get(result?.id);if(!record||record.pairingId!==pairing.id||record.command.fileKey!==body.fileKey||record.command.sessionId!==body.sessionId)throw fail('回执不属于该配对/文件/会话',403);if(result.fileKey!==body.fileKey||result.sessionId!==body.sessionId||typeof result.ok!=='boolean')throw fail('回执文件/会话不匹配',403);if(!Array.isArray(result.changedNodeIds)||result.changedNodeIds.length>100)throw fail('回执变更列表无效');if(record.command.type==='patch-nodes'){const ids=new Set(record.command.targets.map(target=>target.nodeId));if(result.changedNodeIds.some(id=>!ids.has(id))||result.nodeResults?.some(value=>!ids.has(value.nodeId)))throw fail('回执包含目标之外的图层',403);}}
+    for(const result of body.results){const record=commands.get(result?.id);if(!record||record.pairingId!==pairing.id||record.command.fileKey!==body.fileKey||record.command.sessionId!==body.sessionId)throw fail('回执不属于该配对/文件/会话',403);if(result.fileKey!==body.fileKey||result.sessionId!==body.sessionId||typeof result.ok!=='boolean')throw fail('回执文件/会话不匹配',403);if(!Array.isArray(result.changedNodeIds)||result.changedNodeIds.length>100)throw fail('回执变更列表无效');}
     for(const result of body.results){
       const record=commands.get(result.id);
+      if(record.command.type==='patch-nodes')assertPatchReceipt(record.command,result);
+      if(result.ok&&['create-frame','create-text'].includes(record.command.type)&&
+        (!isFigmaLayerId(result.nodeId)||
+          result.changedNodeIds.length!==1||result.changedNodeIds[0]!==result.nodeId))
+        throw fail('Figma 创建回执缺少已创建图层 ID',409);
       if(result.ok&&['get-prototype-links','set-prototype-link'].includes(record.command.type))
         assertPrototypeReceipt(record.command,result);
       if(result.ok&&['get-annotations','append-annotation'].includes(record.command.type))
@@ -448,7 +482,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       if(route==='commands'&&req.method==='POST'&&owner){const record=await enqueue(input);return send({id:record.id,commandId:record.id,status:'pending',pending:true},202);}
       if(route.startsWith('results/')&&req.method==='GET'&&owner)return send(await result(input,route.slice(8)));
       throw fail('桥接接口或方法不存在',404);
-    }catch(error){return send({error:error.message,...(error.commandId?{commandId:error.commandId}:{})},error.status||400);}
+    }catch(error){return send({error:error.message,...(error.commandId&&{commandId:error.commandId}),...(error.code==='SELECTION_REQUIRED'&&{code:error.code})},error.status||400);}
   }
   function close(){closed=true;for(const record of commands.values())complete(record,'cancelled');codes.clear();sessions.clear();}
   return {handle,close,preparePlugin,pluginDirectory,getContext,execute};

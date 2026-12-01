@@ -3,6 +3,7 @@ import {modelCompletion} from './model.mjs';
 import {createOriginalOpenCode} from './opencode.mjs';
 import {createFiles} from './files.mjs';
 import {createFigmaAgentScope,createFigmaMcpGateway} from './figma-agent.mjs';
+import {isFigmaLayerId} from './figma-bridge.mjs';
 import {chatImageIdPattern} from './chat-images.mjs';
 import {createConversationStore,conversationId,conversationError,clarificationQuestions,beginConversationTurn,knownMissingQuestions,pauseConversation,conversationSnapshot,resolvedTaskPrompt} from './conversations.mjs';
 
@@ -11,7 +12,6 @@ const tools = [
   {type:'function',function:{name:'read_file',description:'Read a UTF-8 workspace file',parameters:{type:'object',properties:{path:{type:'string'}},required:['path']}}},
   {type:'function',function:{name:'write_file',description:'Write a UTF-8 workspace file only when file changes are enabled',parameters:{type:'object',properties:{path:{type:'string'},content:{type:'string'}},required:['path','content']}}}
 ];
-const figmaResultNodeId=/^[-A-Za-z0-9_:]{1,200}$/;
 const maxFigmaResultNodes=80;
 
 export function extractPrompt(body) {
@@ -263,7 +263,7 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
             const nodes=[];
             for(const node of value.nodes.slice(0,maxFigmaResultNodes)){
               const id=node?.id;
-              if(typeof id!=='string'||!figmaResultNodeId.test(id)||
+              if(!isFigmaLayerId(id,200)||
                  !resultLayers.has(id)&&resultLayers.size>=maxFigmaResultNodes)continue;
               const name=(typeof node.name==='string'&&node.name.trim().slice(0,160))||id;
               if(resultLayers.get(id)===name)continue;

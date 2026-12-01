@@ -46,6 +46,22 @@ test('timeout rejects a navigation without commit and cleans every listener',asy
   contents.commit(target);contents.finish();assert.deepEqual(contents.eventNames(),[]);
 });
 
+test('losing the renderer releases navigation immediately so the same page can be recovered',async()=>{
+  const contents=mockContents();
+  const enqueue=createLocalNavigationQueue(url=>navigateAndWait(contents,url,{timeoutMs:5000}));
+  const first=assert.rejects(enqueue(target),{code:'LOCAL_RENDERER_GONE'});
+  await nextTurn();
+  contents.emit('render-process-gone',{}, {reason:'crashed'});
+  await first;
+  assert.deepEqual(contents.eventNames(),[]);
+  const retry=enqueue(target);
+  await nextTurn();
+  contents.commit(target);
+  contents.finish();
+  await retry;
+  assert.deepEqual(contents.eventNames(),[]);
+});
+
 test('only adjacent pending navigations share a promise and the latest A wins after A → B → A',async()=>{
   const home='http://127.0.0.1:4317/home';
   const commits=[];

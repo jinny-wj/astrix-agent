@@ -405,9 +405,16 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly,annotations:checkDesignPanelsOnly});ui=await harness.createPluginUiHarness({plugin,baseUrl:origin});await ui.pair(code);let busy=false;pump=setInterval(async()=>{if(busy)return;busy=true;try{await ui.tick()}catch(error){report.pumpError=error.message}finally{busy=false}},80);
   await frame(`document.getElementById('pair-dialog').close()`);
   await until(()=>host.visible,'Login page resumes after pairing dialog');report.assertions.loginResumesAfterModal=true;
-  // The synthetic file binding is explicitly scoped to this isolated test.
-  // Host navigation must use the real URL; its access/error state is not a fake canvas.
-  await request('/__local/figma/workspace?projectId='+project.id,{url:'https://www.figma.com/design/'+plugin.figma.fileKey+'/Fixture'},'PUT');
+  // The official sign-in page above is real. This disposable draft is paired
+  // with the test Plugin API and cannot depend on a made-up key resolving at Figma.
+  const fixtureURL='https://www.figma.com/design/'+plugin.figma.fileKey+'/Fixture';
+  const partition=host.session;
+  partition.protocol.handle('https',request=>request.url===fixtureURL
+    ? new Response('<!doctype html><title>Isolated Figma fixture</title><main>Isolated draft for Plugin API tests</main>',{
+      headers:{'content-type':'text/html; charset=utf-8'},
+    })
+    : partition.fetch(request,{bypassCustomProtocolHandlers:true}));
+  await request('/__local/figma/workspace?projectId='+project.id,{url:fixtureURL},'PUT');
   await frame(`document.getElementById('file-url').value='https://www.figma.com/design/${plugin.figma.fileKey}/Fixture';document.getElementById('open-form').requestSubmit()`);
   await until(()=>frame(`window.m0FigmaWorkspace.getStatus().online`),'Plugin fixture selected in original UI');
   report.assertions.realSelectionContext=await main(`window.__M0_FIGMA_CONTEXT__?.fileKey===${JSON.stringify(plugin.figma.fileKey)}&&window.__M0_FIGMA_CONTEXT__.targetNodeIds.includes('1:1')`);

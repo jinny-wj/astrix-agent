@@ -17,7 +17,7 @@ test('opening a Figma URL waits for its own host response and ignores the previo
   const location=new URL('http://127.0.0.1:4317/figma-workspace.html?projectId=12');
   const window={},elements=new Map(),messages=[],saves=[];
   const scope={
-    window,parent:{postMessage:message=>messages.push(message)},location,URL,URLSearchParams,parseFigmaFilePath,
+    window,parent:{postMessage:message=>messages.push(message)},location,URL,URLSearchParams,AbortController,AbortSignal,parseFigmaFilePath,
     document:{
       getElementById(id){
         if(!elements.has(id))elements.set(id,{dataset:{},replaceChildren(){},classList:{toggle(){}}});
@@ -198,6 +198,7 @@ test('native Figma selection ignores tracking changes and drops results after th
     },
     addEventListener(){},dispatchEvent(){},CustomEvent:class {},
     fetch(url,options){
+      if(url.startsWith('/__local/figma/bridge/status?'))return Response.json({sessions:[]});
       if(url.startsWith('/__local/figma/workspace?')){
         saves++;
         saved=JSON.parse(options.body).url;

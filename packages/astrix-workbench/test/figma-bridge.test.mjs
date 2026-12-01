@@ -40,9 +40,27 @@ test('every queued write, pull and acknowledgement is bound to its paired file, 
   const queued=await f.command();assert.equal(queued.status,202);assert.deepEqual((await f.pull(two)).data.commands,[]);const command=(await f.pull(one)).data.commands[0];assert.equal(command.id,queued.data.commandId);
   const forged=await f.request('ack',{fileKey:OTHER,sessionId:two.sessionId,results:[receipt(command)]},{plugin:true,token:two.token});assert.equal(forged.status,403);
   assert.equal((await f.request('ack',{fileKey:FILE,sessionId:SESSION,results:[receipt(command,{sessionId:'wrong'})]},{plugin:true,token:one.token})).status,403);
-  assert.equal((await f.request('ack',{fileKey:FILE,sessionId:SESSION,results:[receipt(command)]},{plugin:true,token:one.token})).status,200);
+  const send=result=>f.request('ack',{fileKey:FILE,sessionId:SESSION,results:[result]},{plugin:true,token:one.token});
+  const complete={succeededCount:1,failedCount:0,partial:false,nodeResults:[{
+    nodeId:'1:1',ok:true,status:'success',patchCount:1,changedPatchKinds:['replace-text'],
+  }]};
+  assert.equal((await send(receipt(command))).status,409);
+  assert.equal((await send(receipt(command,{...complete,changedNodeIds:[]}))).status,409);
+  assert.equal((await send(receipt(command,{...complete,nodeResults:[{...complete.nodeResults[0],changedPatchKinds:['rename']}]}))).status,409);
+  assert.equal((await send(receipt(command,complete))).status,200);
   const result=await f.request('results/'+command.id+'?projectId=1&fileKey='+FILE+'&sessionId='+SESSION);assert.equal(result.data.status,'completed');assert.equal(result.data.result.ok,true);
   assert.equal((await f.request('results/'+command.id+'?projectId=2&fileKey='+FILE+'&sessionId='+SESSION)).status,404);
+});
+
+test('Bridge will not complete a creation without the actual created layer ID',async t=>{
+  const f=await fixture(t),paired=await f.pair();
+  const queued=await f.command({type:'create-text',characters:'Actual layer'});
+  const command=(await f.pull(paired)).data.commands[0];
+  assert.equal(command.id,queued.data.commandId);
+  const send=values=>f.request('ack',{fileKey:FILE,sessionId:SESSION,results:[receipt(command,values)]},{plugin:true,token:paired.token});
+  assert.equal((await send({changedNodeIds:[]})).status,409);
+  assert.equal((await send({nodeId:'1:2'})).status,409);
+  assert.equal((await send({nodeId:'1:2',changedNodeIds:['1:2']})).status,200);
 });
 
 test('prototype bridge validates a single selected source and requires an exact applied link receipt',async t=>{
@@ -125,7 +143,7 @@ test('service execute waits for the adapted plugin VM receipt, preserves native 
 test('plugin guards missing or wrong binding, changed selection and old generic writes before changing nodes',async()=>{
   const p=plugin(),snap=p.snapshot(),command={id:'bound',fileKey:FILE,sessionId:p.id,type:'patch-nodes',selectionRevision:snap.revision,targets:[{nodeId:'1:1',expectedType:'TEXT',patches:[{kind:'replace-text',value:'Must not write'}]}]};
   await assert.rejects(p.execute({...command,fileKey:OTHER}),/不匹配/);await assert.rejects(p.execute({...command,sessionId:'different'}),/不匹配/);
-  p.snapshot();const stale=await p.execute(command);assert.equal(stale.ok,false);assert.match(stale.summary,/未修改/);assert.equal(p.text.characters,'Initial');
+  p.page.selection=[p.frame];p.snapshot();const stale=await p.execute(command);assert.equal(stale.ok,false);assert.match(stale.summary,/未修改/);assert.equal(p.text.characters,'Initial');
   const legacy=await p.execute({...command,id:'legacy',type:'set-characters',nodeId:'1:1',characters:'No'});assert.equal(legacy.ok,false);assert.equal(p.text.characters,'Initial');
   const noKey=plugin(undefined);noKey.figma.fileKey=undefined;await assert.rejects(noKey.execute({...command,sessionId:noKey.id}),/fileKey/);
 });
@@ -153,6 +171,30 @@ test('persistent pairing resumes only its file with a new session after restart 
   const wrong=await f.request('pair',{token:paired.token,fileKey:OTHER,sessionId:'resumed'},{plugin:true});assert.equal(wrong.status,403);
   const resumed=await f.request('pair',{token:paired.token,fileKey:FILE,sessionId:'resumed'},{plugin:true});assert.equal(resumed.status,200);
   assert.equal((await f.pull(paired)).status,403);const current=resumed.data;assert.equal((await f.request('selection',{fileKey:FILE,sessionId:'resumed',snapshot:snapshot(FILE,'resumed')},{plugin:true,token:current.token})).status,200);assert.equal((await f.service.getContext({projectId:1,fileKey:FILE})).sessionId,'resumed');
+});
+
+test('a live plugin re-publishes its current selection on the first poll after a backend restart',async t=>{
+  const f=await fixture(t),p=plugin(),routes=[];
+  const ui=await createPluginUiHarness({plugin:p,baseUrl:f.origin,fetchImpl:(url,options)=>{
+    routes.push(new URL(url).pathname.split('/').at(-1));
+    return fetch(url,options);
+  }});
+  const code=(await f.request('pair',{action:'create',projectId:1})).data.code;
+  await ui.pair(code);
+  await ui.tick();
+  const binding={projectId:1,fileKey:FILE,sessionId:p.id};
+  const before=await f.service.getContext(binding);
+  await f.restart();
+  await assert.rejects(f.service.getContext(binding),/未在线/);
+  routes.length=0;
+
+  await ui.tick();
+  const after=await f.service.getContext(binding);
+  assert.deepEqual(routes,['pull','selection','pull']);
+  assert.equal(after.selectionRevision,before.selectionRevision);
+  assert.equal(after.nodes[0].id,p.text.id);
+  assert.equal(p.undos,0);
+  assert.deepEqual(ui.errors,[]);
 });
 
 test('project directory changes and symlink materialization cannot silently redirect a pairing',async t=>{

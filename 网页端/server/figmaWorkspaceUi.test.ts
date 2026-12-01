@@ -26,7 +26,7 @@ async function fixture(context: { after: (fn: () => Promise<void>) => void }) {
   const calls: string[] = []
   async function load(query = '', unavailable = false, native = false, hooks: {
     beforeFetch?: (url: string) => Promise<void>
-    onShow?: (params: { url: string; projectId: string }) => void
+    onShow?: (params: { url: string; projectId: string }) => Record<string, unknown> | void
   } = {}) {
     const elements = new Map<string, any>()
     for (const match of html.matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g)) {
@@ -37,9 +37,9 @@ async function fixture(context: { after: (fn: () => Promise<void>) => void }) {
     const document = { hidden: false, activeElement: null, getElementById: (id: string) => elements.get(id), querySelector: () => null, querySelectorAll: (selector: string) => selector === 'dialog' ? [elements.get('pair-dialog'), elements.get('edit-dialog')] : [] }
     const sandbox: any = { document, URL, URLSearchParams, structuredClone, crypto, console, location: new URL(base + '/figma-workspace.html' + query), history: { replaceState() {} }, fetch: async (url: string, options?: RequestInit) => { calls.push(url); if (unavailable) return new Response(JSON.stringify({ error: '测试服务不可用' }), { status: 503 }); await hooks.beforeFetch?.(url); return fetch(base + url, options) }, addEventListener: (name: string, fn: (event?: any) => void) => { const list = listeners.get(name) || []; list.push(fn); listeners.set(name, list) }, dispatchEvent() {}, CustomEvent: class {}, ResizeObserver: class { observe() {} }, Option: class { text: string; value: string; constructor(text: string, value: string) { this.text = text; this.value = value } }, setInterval() {}, setTimeout() {}, clearTimeout() {}, open() { throw Error('This test must not open Figma') } }
     const nativeCalls: string[] = []
-    if (native) sandbox.m0LocalDesktop = { figmaHost: { available: async () => true, show: async (params: { url: string; projectId: string }) => { nativeCalls.push('show'); hooks.onShow?.(params); return {} }, hide: async () => { nativeCalls.push('hide') }, updateBounds: async () => ({}), onStatus() {} } }
+    if (native) sandbox.m0LocalDesktop = { figmaHost: { available: async () => true, show: async (params: { url: string; projectId: string }) => { nativeCalls.push('show'); return hooks.onShow?.(params) || {} }, hide: async () => { nativeCalls.push('hide') }, updateBounds: async () => ({}), onStatus() {} } }
     sandbox.window = sandbox; sandbox.parent = sandbox
-    sandbox.parseFigmaFilePath = parseFigmaFilePath
+    Object.assign(sandbox, { parseFigmaFilePath, AbortController, AbortSignal })
     vm.runInNewContext(script, sandbox, { filename: 'figma-workspace.js' })
     for (let count = 0; count < 100; count++) { if (sandbox.m0FigmaWorkspace.getStatus().phase !== 'loading') return { sandbox, elements, listeners, nativeCalls }; await new Promise(resolve => setTimeout(resolve, 5)) }
     throw Error('Figma page did not finish initialization')
@@ -107,4 +107,32 @@ test('真正的初始化错误保留错误状态并结束权限载入', async co
   assert.equal(page.elements.get('host-status').textContent, '工作区初始化失败')
   assert.equal(page.elements.get('ai-status').textContent, '聊天写入状态不可用')
   assert.equal(page.elements.get('connect-bridge').disabled, true)
+})
+
+test('取消原生切稿后恢复原稿件和保存绑定', async context => {
+  const f = await fixture(context)
+  const project = f.application.api.createProject({ projectName: '保留原稿测试' })
+  const original = 'https://www.figma.com/design/OriginalTestFile', next = 'https://www.figma.com/design/ReplacementTestFile'
+  const path = '/__local/figma/workspace?projectId=' + project.id
+  const binding = await fetch(f.base + path, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: original })
+  })
+  assert.equal(binding.status, 200)
+
+  const page = await f.load('?projectId=' + project.id, false, true, {
+    onShow: ({ url, projectId }) => ({ url: original, projectId, fileKey: 'OriginalTestFile', loading: false,
+      visible: true, canceledNavigation: url === next, title: '原稿件' })
+  })
+  page.elements.get('file-url').value = next
+  page.sandbox.document.activeElement = page.elements.get('file-url')
+  await page.elements.get('open-form').onsubmit({ preventDefault() {} })
+  assert.equal(page.sandbox.m0FigmaWorkspace.getStatus().fileKey, 'OriginalTestFile')
+  assert.equal(page.elements.get('file-url').value, original)
+  assert.match(page.elements.get('host-status').textContent, /原稿件/)
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const workspace = await fetch(f.base + path).then(result => result.json())
+    if (workspace.url === original) return
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.fail('恢复画布后没有保存原稿件绑定')
 })

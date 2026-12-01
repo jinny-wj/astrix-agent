@@ -16,6 +16,7 @@ const processedResults = new Map()
 const processingCommands = new Map()
 const prototypeWrites = new Set()
 let selectionRevision = 0
+let lastSelectionState
 
 function finiteNumber(value, fallback) {
   const number = Number(value)
@@ -195,28 +196,38 @@ function currentFileKey() {
     : undefined
 }
 
-function selectionSnapshot() {
-  selectionRevision += 1
-  return {
+function selectionSnapshot({documentChanged = false} = {}) {
+  const page = figma.currentPage
+  const selected = page.selection
+  const snapshot = {
     sessionId: BRIDGE_SESSION_ID,
     fileKey: currentFileKey(),
     documentName: figma.root && typeof figma.root.name === 'string'
       ? figma.root.name
       : undefined,
-    pageId: figma.currentPage.id,
-    pageName: figma.currentPage.name,
+    pageId: page.id,
+    pageName: page.name,
+    nodes: selected.slice(0,100).map(serializeSelectedNode),
+    totalSelectedNodes: selected.length,
+    selectionTruncated: selected.length>100,
+  }
+  // Figma can emit a native selection event after a command has already
+  // published its new selection. Only actual context changes and writes
+  // invalidate the revision returned by that command's receipt.
+  const state = JSON.stringify([snapshot, selected.slice(100).map(node => node.id)])
+  if (documentChanged || state !== lastSelectionState) selectionRevision += 1
+  lastSelectionState = state
+  return {
+    ...snapshot,
     revision: selectionRevision,
     updatedAt: Date.now(),
-    nodes: figma.currentPage.selection.slice(0,100).map(serializeSelectedNode),
-    totalSelectedNodes: figma.currentPage.selection.length,
-    selectionTruncated: figma.currentPage.selection.length>100,
   }
 }
 
-function publishSelection() {
+function publishSelection(options) {
   figma.ui.postMessage({
     type: 'selection-snapshot',
-    snapshot: selectionSnapshot(),
+    snapshot: selectionSnapshot(options),
   })
 }
 
@@ -326,7 +337,7 @@ async function applyCloneIntoFrame(command) {
 
   figma.currentPage.selection = [frame]
   figma.viewport.scrollAndZoomIntoView([frame])
-  publishSelection()
+  publishSelection({documentChanged: true})
   figma.notify(`已写入「${frame.name}」`)
   return resultFor(command, {
     ok: true,
@@ -1028,7 +1039,7 @@ async function applyPatchCommand(command) {
     : await applyAtomicPatchCommand(command)
 
   figma.notify(result.summary || (result.ok ? '批量修改完成' : '批量修改失败'))
-  if (result.changedNodeIds.length > 0) publishSelection()
+  if (result.changedNodeIds.length > 0) publishSelection({documentChanged: true})
   result.selectionRevision=selectionRevision
   return result
 }
@@ -1281,7 +1292,7 @@ async function writePrototypeLink(command) {
     }
     if (typeof figma.commitUndo === 'function') figma.commitUndo()
     if (figma.currentPage === page && page.selection.length === 1 && page.selection[0].id === source.id &&
-        selectionRevision === command.selectionRevision) publishSelection()
+        selectionRevision === command.selectionRevision) publishSelection({documentChanged: true})
     return prototypeReceipt(command, source, content, true)
   } finally {
     prototypeWrites.delete(source.id)
@@ -1462,7 +1473,7 @@ async function applyCreateLayout(command) {
   // The write is committed; selection and zoom are presentation steps.
   try {
     page.selection = [root]
-    publishSelection()
+    publishSelection({documentChanged: true})
     figma.viewport.scrollAndZoomIntoView([root])
   } catch { /* Preserve the actual write receipt if the editor is closing. */ }
   return resultFor(command, {
@@ -1589,7 +1600,7 @@ function appendAnnotation(command) {
   try {
     if (typeof figma.commitUndo === 'function') figma.commitUndo()
     if (figma.currentPage === page && page.selection.length === 1 && page.selection[0] === source &&
-        selectionRevision === command.selectionRevision) publishSelection()
+        selectionRevision === command.selectionRevision) publishSelection({documentChanged: true})
   } catch { /* The annotation was independently read back above. */ }
   return annotationReceipt(command, source, page, saved, {annotation: annotationPreview(added[0]), changed: true})
 }
@@ -1697,7 +1708,7 @@ async function applyCommand(command) {
     if(command.fills&&command.fills.length)node.fills=solidPaints(command.fills)
     parent.appendChild(node);figma.currentPage.selection=[node];figma.viewport.scrollAndZoomIntoView([node])
     if(typeof figma.commitUndo==='function')figma.commitUndo()
-    publishSelection();return resultFor(command,{ok:true,nodeId:node.id,changedNodeIds:[node.id]})
+    publishSelection({documentChanged: true});return resultFor(command,{ok:true,nodeId:node.id,changedNodeIds:[node.id]})
   }catch(error){try{node.remove()}catch{}throw error}
 }
 
@@ -1797,8 +1808,8 @@ figma.ui.onmessage = async (msg) => {
   }
 }
 
-figma.on('selectionchange', publishSelection)
-figma.on('currentpagechange', publishSelection)
+figma.on('selectionchange', () => publishSelection())
+figma.on('currentpagechange', () => publishSelection())
 
 // The UI also sends ui-ready; this initial publish covers hosts that finish
 // loading the plugin UI synchronously.

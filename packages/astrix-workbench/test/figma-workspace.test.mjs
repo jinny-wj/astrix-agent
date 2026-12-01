@@ -64,6 +64,7 @@ test('Figma workspace recovers branch identity from existing links and never fal
 test('project file bindings persist through the project store and captured selections require the exact live scope',async t=>{
   const f=await fixture(t),live=await f.connect(),captured=await f.workspace.capture(1,live.captured);assert.equal(captured.nodes[0].id,'1:1');assert.ok(f.saved>0);assert.equal((await f.workspace.get(1)).fileKey,FILE);
   await assert.rejects(f.workspace.capture(2,live.captured),error=>error.status===409);await assert.rejects(f.workspace.capture(1,{...live.captured,fileKey:OTHER}),error=>error.status===409);await assert.rejects(f.workspace.capture(1,{...live.captured,sessionId:'wrong-session'}),error=>error.status===409);await assert.rejects(f.workspace.capture(1,{...live.captured,targetNodeIds:['outside']}),error=>error.status===409);
+  live.plugin.page.selection=[live.plugin.frame];
   const next=live.plugin.snapshot(),saved=[...live.plugin.storage.values()][0],credentials=saved.version===2?saved.endpoints[f.origin]:saved;await fetch(f.origin+'/__local/figma/bridge/selection',{method:'POST',headers:{origin:'null','content-type':'application/json',authorization:'Bearer '+credentials.token},body:JSON.stringify({fileKey:FILE,sessionId:live.plugin.id,snapshot:next})});
   await assert.rejects(f.workspace.capture(1,live.captured),error=>error.status===409);await f.workspace.set(1,{url:'https://www.figma.com/design/'+OTHER});await assert.rejects(f.workspace.capture(1,{...live.captured,selectionRevision:next.revision}),error=>error.status===409);
 });
@@ -119,6 +120,7 @@ test('Bridge PNG and SVG downloads use the captured layer and actual plugin payl
   const payload={source:'bridge',...live.captured,nodeId:live.plugin.text.id};
   const originalExport=live.plugin.text.exportAsync.bind(live.plugin.text);
   live.plugin.text.exportAsync=async settings=>settings.format==='PNG'?Buffer.from(VALID_PNG,'base64'):originalExport(settings);
+  live.plugin.text.name='Updated while same layer is selected';
   live.plugin.publish();
   await until(async()=>{
     await live.ui.tick();

@@ -135,6 +135,7 @@
           (writable?'描述你想怎么修改引用的图层…':'询问引用的图层…')};
     }
     if(status.checkingNative)return {...display,hint:'画布已打开 · 正在连接聊天',checkingNative:true};
+    if(status.chooseBridge)return {...display,hint:'请在画布下方选择当前 Figma 会话'};
     if(status.nativeError)return {...display,hint:'聊天连接暂不可用 · 可在画布下方刷新选区'};
     if(!status.online)return {...display,hint:'连接写入插件以同步选区',action:'connect'};
     if(!context?.targetNodeIds.length){
@@ -163,7 +164,7 @@
          !/^[-A-Za-z0-9_]{1,128}$/.test(result.fileKey)||
          !['native-link','bridge'].includes(result.source)||!Array.isArray(result.nodes))continue;
       for(const node of result.nodes.slice(0,80)){
-        if(typeof node?.id!=='string'||!/^[-A-Za-z0-9_:]{1,200}$/.test(node.id))continue;
+        if(typeof node?.id!=='string'||node.id.length>200||!/^(?:[-A-Za-z0-9_:]+|I\d+:\d+(?:;I?\d+:\d+)+)$/.test(node.id))continue;
         const key=result.fileKey+':'+node.id;
         if(!references.has(key)&&references.size>=80)continue;
         references.set(key,{projectId,fileKey:result.fileKey,nodeId:node.id,
@@ -521,6 +522,7 @@
         if(!routeId||String(payload.projectId)!==routeId)return;
         const status={
           fileOpen:payload.chat?.fileOpen===true,online:payload.chat?.online===true,
+          chooseBridge:payload.chat?.chooseBridge===true,
           checkingNative:payload.chat?.checkingNative===true,nativeError:payload.chat?.nativeError===true,
           writeState:payload.chat?.writeState,
         };

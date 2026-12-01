@@ -15,6 +15,7 @@ function navigateAndWait(contents, url, { timeoutMs = 20000, trace = () => {} } 
       contents.removeListener('did-navigate-in-page', navigatedInPage);
       contents.removeListener('did-finish-load', loaded);
       contents.removeListener('did-fail-load', failed);
+      contents.removeListener('render-process-gone', rendererGone);
       contents.removeListener('destroyed', destroyed);
     };
     const settle = error => {
@@ -46,11 +47,15 @@ function navigateAndWait(contents, url, { timeoutMs = 20000, trace = () => {} } 
       if (isMainFrame && matches(actual)) settle(new Error(`Local page failed to load (${code}): ${description}`));
     }
     function destroyed() { settle(new Error('Local application window was closed during navigation')); }
+    function rendererGone() {
+      settle(Object.assign(new Error('Local renderer exited during navigation'), { code: 'LOCAL_RENDERER_GONE' }));
+    }
     const timer = setTimeout(() => settle(new Error('Local page navigation timed out')), timeoutMs);
     contents.on('did-navigate', navigated);
     contents.on('did-navigate-in-page', navigatedInPage);
     contents.on('did-finish-load', loaded);
     contents.on('did-fail-load', failed);
+    contents.once('render-process-gone', rendererGone);
     contents.once('destroyed', destroyed);
     try {
       Promise.resolve(contents.loadURL(url)).catch(error => settle(error));

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
+import {parseFigmaFilePath} from '../../../网页端/workbench/frontend-tools/figma-file-path.mjs';
 
 const source=readFileSync(new URL('../../../网页端/workbench/frontend-tools/figma-workspace.js',import.meta.url),'utf8')
   .replace(/^import \{parseFigmaFilePath\} from .*;\n/m,'');
@@ -11,12 +12,13 @@ const sourceNode={id:'1:2',name:'开始按钮',type:'RECTANGLE',supports:{protot
 const frames=[{id:'1:3',name:'详情页',type:'FRAME'},{id:'1:4',name:'完成页',type:'FRAME'}];
 
 function fixture(extraSupports={}){
-  const elements=new Map(),requests=[];
+  const elements=new Map(),requests=[],bridgeReads=[];
   const selected={...sourceNode,supports:{...sourceNode.supports,...extraSupports}};
   let content,selection={pageId:'0:1',revision:5,nodes:[selected]};
+  let statusResponse;
   const window={},location=new URL('http://localhost:4317/figma-workspace.html?projectId=12');
   const scope={
-    window,parent:window,location,URL,URLSearchParams,structuredClone,
+    window,parent:window,location,URL,URLSearchParams,structuredClone,parseFigmaFilePath,AbortController,AbortSignal,
     Option:class {constructor(text,value){this.text=text;this.value=value;}},
     document:{
       getElementById(id){
@@ -30,15 +32,18 @@ function fixture(extraSupports={}){
       querySelectorAll:()=>[],
     },
     fetch(url,options){
-      const route=new URL(url,location).pathname.split('/').at(-1);
+      const parsed=new URL(url,location),route=parsed.pathname.split('/').at(-1);
       if(route==='session')return Response.json({configured:false,authenticated:false});
       if(route==='commands'){
         requests.push(JSON.parse(options.body));
         return Response.json({commandId:'fixture-command'});
       }
       if(route==='fixture-command')return Response.json({result:{ok:true,fileKey,sessionId,data:{content}}});
-      if(route==='status')return Response.json({sessions:[{fileKey,sessionId,online:true}]});
-      if(route==='selection')return Response.json({online:true,selection});
+      if(route==='status'){
+        const request={fileKey:parsed.searchParams.get('fileKey'),signal:options.signal};
+        bridgeReads.push(request);
+        return statusResponse?.(request)??Response.json({sessions:[{fileKey,sessionId,online:true,selection:{...selection,fileKey,sessionId}}]});
+      }
       assert.fail('Unexpected route '+route);
     },
     setTimeout:()=>0,clearTimeout(){},addEventListener(){},dispatchEvent(){},CustomEvent:class {},
@@ -52,16 +57,71 @@ function fixture(extraSupports={}){
     globalThis.updateSelection=selection=>{state.selection=selection;renderSelection();};
     globalThis.serviceStatus=applyDesktopServiceStatus;
     globalThis.readToolContext=context;
+    globalThis.refreshBridge=poll;
+    globalThis.openFile=key=>setTargetURL('https://www.figma.com/design/'+key);
   `,scope);
   scope.updateSelection(selection);
   return {
-    elements,requests,
+    elements,requests,bridgeReads,
     receipt(value){content={source:selected,pageId:'0:1',...value};},
     select(nodes){selection={...selection,revision:selection.revision+1,nodes};scope.updateSelection(selection);},
     serviceStatus:scope.serviceStatus,
     readToolContext:scope.readToolContext,
+    refreshBridge:scope.refreshBridge,
+    openFile:scope.openFile,
+    setStatus(respond){statusResponse=respond;},
   };
 }
+
+function onlineSession(key,id,node){
+  return {fileKey:key,sessionId:id,online:true,selection:{fileKey:key,sessionId:id,pageId:'0:1',revision:1,nodes:[{...sourceNode,id:node}]}};
+}
+
+test('switching drafts cancels a stalled read and ignores its late reply after the new selection is ready',async()=>{
+  const f=fixture(),next='NewDraft456';
+  let completeOld;
+  f.setStatus(request=>request.fileKey===fileKey
+    ? new Promise(resolve=>{completeOld=resolve;})
+    : Response.json({sessions:[onlineSession(next,'new-session','1:8')]}));
+  const loadingOld=f.refreshBridge();
+  f.openFile(next);
+  assert.equal(f.bridgeReads[0].signal.aborted,true);
+  assert.equal(f.readToolContext().fileKey,'');
+  await f.refreshBridge();
+  assert.equal(f.bridgeReads[1].fileKey,next);
+  assert.deepEqual(Array.from(f.readToolContext().targetNodeIds),['1:8']);
+  completeOld(Response.json({sessions:[onlineSession(fileKey,sessionId,'1:2')]}));
+  await loadingOld;
+  assert.equal(f.readToolContext().fileKey,next);
+  assert.deepEqual(Array.from(f.readToolContext().targetNodeIds),['1:8']);
+  assert.equal(f.bridgeReads.length,2);
+});
+
+test('same-file plugin sessions require a choice and immediately clear the old context on change',async()=>{
+  const f=fixture(),next='NewDraft456',select=f.elements.get('session-select');
+  const response=()=>Response.json({sessions:[onlineSession(next,'session-one','1:7'),onlineSession(next,'session-two','1:8')]});
+  f.openFile(next);
+  f.setStatus(response);
+  await f.refreshBridge();
+  assert.equal(f.elements.get('edit-selection').disabled,true);
+  assert.equal(select.value,'');
+  assert.equal(select.hidden,false);
+  assert.match(f.elements.get('selection-title').textContent,/请选择当前 Figma 会话/);
+
+  select.value='session-two';
+  select.onchange();
+  await f.refreshBridge();
+  assert.equal(f.readToolContext().sessionId,'session-two');
+  assert.deepEqual(Array.from(f.readToolContext().targetNodeIds),['1:8']);
+
+  select.value='session-one';
+  select.onchange();
+  assert.equal(f.readToolContext().fileKey,'');
+  assert.equal(f.elements.get('edit-selection').disabled,true);
+  await f.refreshBridge();
+  assert.equal(f.readToolContext().sessionId,'session-one');
+  assert.deepEqual(Array.from(f.readToolContext().targetNodeIds),['1:7']);
+});
 
 test('reads one selected prototype source and uses explicit compare-and-swap for add and replacement',async()=>{
   const f=fixture();
