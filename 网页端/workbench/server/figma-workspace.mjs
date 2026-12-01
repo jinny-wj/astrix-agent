@@ -2,8 +2,56 @@ import path from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {generateKrn} from '../plugins/local-generators.mjs';
 import {parseFigmaFilePath} from '../frontend-tools/figma-file-path.mjs';
+import {documentToSVG,importDesignJSON,pageNodes,walkDocument} from '../canvas/model.mjs';
 
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
+const maxHTMLBytes=3*1024*1024;
+const editableFigmaTypes=new Set(['FRAME','GROUP','COMPONENT','INSTANCE','COMPONENT_SET','SECTION','RECTANGLE','ELLIPSE','TEXT']);
+const htmlEscape=value=>String(value).replace(/[&<>"']/g,char=>({
+  '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;',
+}[char]));
+
+function linkedSelection(binding){
+  if(!binding.fileKey||!binding.url)return '';
+  const url=new URL(binding.url);
+  if(!/^\/(design|file)\//.test(url.pathname))return '';
+  return url.searchParams.get('node-id')?.replace('-',':')||'';
+}
+
+function figmaHTMLDesign(root){
+  const notes=new Set();
+  let count=0;
+  function visit(node,depth){
+    if(++count>3000||depth>50)throw fail('图层结构过大，请选择较小的画板或图层',413);
+    const {children,fillGeometry,strokeGeometry,...rest}=node;
+    const nested=Array.isArray(children)?children:[];
+    // REST can return outline paths for frames and text as well as vectors.
+    // Keep the frame's child tree and editable text instead of flattening them.
+    const preserveGeometry=!editableFigmaTypes.has(node.type)&&(node.type==='BOOLEAN_OPERATION'||!nested.length);
+    if(node.clipsContent||node.isMask)notes.add('裁剪和蒙版可能与原稿有差异。');
+    if(node.interactions?.length||node.reactions?.length)notes.add('Figma 原型交互没有写入静态 HTML。');
+    if(node.layoutMode&&node.layoutMode!=='NONE')notes.add('自动布局按当前画布位置导出。');
+    return {...rest,...(preserveGeometry&&{fillGeometry,strokeGeometry}),children:nested.map(child=>visit(child,depth+1))};
+  }
+  return {design:{name:root.name,document:visit(root,0)},notes:[...notes]};
+}
+
+function renderSelectionHTML(design,name,notes=[]){
+  const {document,warnings}=importDesignJSON(design);
+  if(!pageNodes(document).some(node=>!node.hidden))throw fail('无法导出隐藏的 Figma 图层');
+  // The import stores Figma's measured positions. Do not run a second layout
+  // pass that would replace those coordinates with the local canvas layout.
+  walkDocument(document,node=>{node.layout.mode='none';});
+  const svg=documentToSVG(document);
+  const csp="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+  const html='<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">'+
+    '<meta name="viewport" content="width=device-width, initial-scale=1">'+
+    '<meta http-equiv="Content-Security-Policy" content="'+htmlEscape(csp)+'">'+
+    '<title>'+htmlEscape(name||'Figma 图层')+'</title><style>body{margin:0}svg{display:block}</style></head>'+
+    '<body><main>'+svg+'</main></body></html>';
+  if(Buffer.byteLength(html)>maxHTMLBytes)throw fail('HTML 导出超过 3 MB，请选择较小的画板或图层',413);
+  return {html,warnings:[...new Set([...warnings,...notes].filter(note=>typeof note==='string').map(note=>note.slice(0,300)))].slice(0,8)};
+}
 export function normalizeFigmaWorkspaceURL(value){
   if(typeof value!=='string'||value.length>4096)throw fail('请输入 Figma 文件链接');
   let url;try{url=new URL(value.trim());}catch{throw fail('请输入完整的 https://www.figma.com/design/… 文件链接');}
@@ -63,7 +111,7 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     const created=api.createProject({mode:'spark',projectName:'未命名设计稿'},{figmaDraft:draft});
     return {projectId:created.id,route:figmaWorkspaceRoute(api,created)};
   }
-  async function capture(projectId,raw){
+  async function capture(projectId,raw,{requireSingleSelection=false}={}){
     const binding=await get(projectId);
     if(!raw||String(raw.projectId)!==String(binding.projectId)||!binding.fileKey||raw.fileKey!==binding.fileKey||typeof raw.sessionId!=='string')throw fail('Figma 上下文与当前项目文件不一致，请重新选择图层',409);
     const live=await bridge.getContext({projectId:binding.projectId,fileKey:binding.fileKey,sessionId:raw.sessionId});
@@ -73,11 +121,50 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     if(!Array.isArray(ids)||ids.length>100||ids.some(id=>typeof id!=='string'||!live.nodes.some(node=>node.id===id)))throw fail('Figma 目标图层不在当前选区内',409);
     const targetKind=raw.targetKind??'selection';
     if(!['page','selection'].includes(targetKind))throw fail('Figma 目标类型无效');
+    if(requireSingleSelection&&(targetKind!=='selection'||ids.length!==1||live.nodes.length!==1||live.selection?.truncated===true))
+      throw fail('请先选中一个需要导出 HTML 的 Figma 图层',409);
     if(raw.pageId!==undefined&&raw.pageId!==live.pageId)throw fail('Figma 页面已变化，请重新发送',409);
     if(targetKind==='page'&&(ids.length||live.nodes.length||!raw.pageId||raw.pageId!==live.pageId))throw fail('请先取消选区，再对当前页面发起新建',409);
     return {projectId:binding.projectId,fileKey:binding.fileKey,sessionId:live.sessionId,selectionRevision:revision,
       pageId:live.pageId,pageName:live.pageName,targetKind,targetNodeIds:[...new Set(ids)],
       nodes:live.nodes.filter(node=>ids.includes(node.id)).map(node=>({id:node.id,name:String(node.name||'').slice(0,200),type:node.type})),url:binding.url};
+  }
+  async function exportHTML(projectId,body,signal,{resolveNode}={}){
+    const {fileKey,nodeId,source}=body||{};
+    if(typeof nodeId!=='string'||!nodeId||nodeId.length>200)throw fail('请先选中一个 Figma 图层');
+    const binding=await get(projectId);
+    if(!binding.fileKey||binding.fileKey!==fileKey||body.projectId!=null&&String(body.projectId)!==String(binding.projectId))
+      throw fail('Figma 稿件已切换，请重新选择图层',409);
+    let design,name,notes=[];
+    if(source==='bridge'){
+      const request={...body,projectId:binding.projectId};
+      const captured=await capture(binding.projectId,request,{requireSingleSelection:true});
+      if(captured.targetNodeIds[0]!==nodeId)
+        throw fail('请先选中一个需要导出 HTML 的 Figma 图层',409);
+      const ack=await bridge.execute({...captured,type:'export-schema',nodeId,signal});
+      if(!ack.ok)throw fail(ack.error?.message||ack.error||'Figma 插件未能导出所选节点',409);
+      design=ack.result?.data;
+      if(ack.result?.nodeId!==nodeId||design?.nodeTree?.id!==nodeId||design.metadata?.fileKey!==fileKey)
+        throw fail('Figma 插件未返回所选图层的导出结果',409);
+      await capture(binding.projectId,request,{requireSingleSelection:true});
+      name=captured.nodes[0]?.name;
+      notes=Array.isArray(design.metadata.notes)?design.metadata.notes.slice(0,8):[];
+    }else if(source==='native-link'){
+      if(!/^\d+:\d+$/.test(nodeId)||linkedSelection(binding)!==nodeId)throw fail('Figma 选区已变化，请重新选择图层',409);
+      if(typeof resolveNode!=='function')throw fail('文件读取授权尚未就绪，请连接 Figma 后重试',503);
+      const accountId=api.findProject(binding.projectId)?.figmaAccountId;
+      const node=await resolveNode(binding,nodeId,signal);
+      if(!node||node.id!==nodeId||typeof node.type!=='string'||['DOCUMENT','PAGE','CANVAS'].includes(node.type))
+        throw fail('当前授权未能读取所选 Figma 图层',404);
+      const current=await get(binding.projectId);
+      if(current.fileKey!==fileKey||linkedSelection(current)!==nodeId||accountId!==api.findProject(binding.projectId)?.figmaAccountId)
+        throw fail('Figma 稿件或选区已变化，请重新选择图层',409);
+      name=node.name;
+      ({design,notes}=figmaHTMLDesign(node));
+    }else throw fail('Figma 选区来源无效');
+    signal?.throwIfAborted();
+    const rendered=renderSelectionHTML(design,name,notes);
+    return {...rendered,fileKey,nodeId};
   }
   async function metadata(projectId){const binding=await get(projectId);await bridge.preparePlugin();return {...binding,pluginDirectory:bridge.pluginDirectory,manifestPath:path.join(bridge.pluginDirectory,'manifest.json'),port,baseURL:'http://127.0.0.1:'+port};}
   async function generate(projectId,body,signal){
@@ -101,5 +188,5 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     const imported=await context.files.importProject([...files,...assets.map(asset=>({...asset,path:directory+'/'+asset.path}))],{allowBinary:true});
     return {...output,files,assets:assets.map(asset=>({path:directory+'/'+asset.path,size:asset.content.length,sha256:createHash('sha256').update(asset.content).digest('hex')})),directory,imported,fileKey:captured.fileKey,projectId:context.projectId};
   }
-  return {get,set,openDraft,capture,metadata,generate,resolve};
+  return {get,set,openDraft,capture,metadata,generate,resolve,exportHTML};
 }

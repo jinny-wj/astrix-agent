@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('m0LocalFigma', Object.freeze({
   getStatus: () => ipcRenderer.invoke('m0-local:figma-host', 'getAccountStatus'),
   login: () => ipcRenderer.invoke('m0-local:figma-host', 'login'),
   createDraft: () => ipcRenderer.invoke('m0-local:figma-host', 'createDraft'),
+  getPendingDraft: () => ipcRenderer.invoke('m0-local:figma-host', 'getPendingDraft'),
 }));
 
 contextBridge.exposeInMainWorld('m0LocalDesktop', Object.freeze({

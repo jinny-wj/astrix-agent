@@ -166,12 +166,15 @@ test('native page layout checks an explicit confirmation, the live target and th
   await assert.rejects(scope.call('figma_create_layout',args),/链接已变化/);
 });
 
-test('the subtree tool grants a single batch only for descendants from this scope',async()=>{
+function subtreeFixture(){
   const f=fixture();
   Object.assign(f.node,{type:'FRAME',parent:{id:'0:1',type:'PAGE'}});
-  const context=await f.agent.inspect(1,'1:2');
   const originalUse=f.mcp.use;
   let writes=0;
+  const receipt={rootId:'1:2',results:[
+    {id:'1:3',type:'TEXT',name:'Title',applied:['fontSize']},
+    {id:'1:4',type:'RECTANGLE',name:'Button',applied:['cornerRadius']},
+  ]};
   f.mcp.use=async request=>{
     if(request.description.includes('图层树')){
       return {pageId:'0:1',root:{id:'1:2',type:'FRAME',name:'Frame',depth:0,parentId:null},layers:[
@@ -182,11 +185,14 @@ test('the subtree tool grants a single batch only for descendants from this scop
     if(!request.description.includes('批量修改'))return originalUse(request);
     await request.beforeCall();
     writes++;
-    return {rootId:'1:2',results:[
-      {id:'1:3',type:'TEXT',name:'Title',applied:['fontSize']},
-      {id:'1:4',type:'RECTANGLE',name:'Button',applied:['cornerRadius']},
-    ]};
+    return receipt;
   };
+  return {...f,receipt,get writeCount(){return writes;}};
+}
+
+test('the subtree tool grants a single batch only for descendants from this scope',async()=>{
+  const f=subtreeFixture();
+  const context=await f.agent.inspect(1,'1:2');
   const approvals=[];
   const scope=await f.agent.createScope({projectId:1,context,allowWrite:true,
     canWrite:()=>true,confirmWrite:async details=>{
@@ -201,9 +207,33 @@ test('the subtree tool grants a single batch only for descendants from this scop
   const receipt=await scope.call('figma_edit_subtree',args);
   assert.deepEqual(receipt.data.updates.map(update=>update.nodeId),['1:3','1:4']);
   assert.deepEqual(approvals.map(approval=>approval.targets.map(target=>target.name)),[['Title','Button']]);
-  assert.equal(writes,1);
+  assert.equal(f.writeCount,1);
   f.select('1-4');
   await assert.rejects(scope.call('figma_edit_subtree',args),/链接已变化/);
+});
+
+test('a partly confirmed subtree refreshes the active page and blocks any further writes in the turn',async()=>{
+  const f=subtreeFixture();
+  f.receipt.results[1].applied=[];
+  const context=await f.agent.inspect(1,'1:2');
+  const feedback=[],approvals=[];
+  const scope=await f.agent.createScope({projectId:1,context,allowWrite:true,canWrite:()=>true,
+    confirmWrite:async change=>{approvals.push(change);f.select('0-1');},onWrite:value=>feedback.push(value)});
+  const args={updates:[{nodeId:'1:3',fontSize:24},{nodeId:'1:4',cornerRadius:12}]};
+  await scope.call('figma_read_layers');
+  const result=await scope.call('figma_edit_subtree',args);
+  assert.equal(result.acknowledged,false);
+  assert.equal(result.status,'partial');
+  assert.deepEqual(result.data.updates.map(update=>update.nodeId),['1:3']);
+  assert.deepEqual(result.data.unconfirmed,[{nodeId:'1:4',name:'Button',confirmedProperties:[],unconfirmedProperties:['圆角']}]);
+  assert.match(result.message,/已确认全部指定改动的图层有 「Title」（1:3）/);
+  assert.match(result.message,/「Button」（1:4） 待核对 圆角/);
+  assert.deepEqual(feedback,[{projectId:1,fileKey:'FixtureFigmaKey',nodeId:'0:1',status:'partial',message:result.message}]);
+  assert.deepEqual(await scope.call('figma_edit_subtree',args),result);
+  assert.deepEqual((await scope.call('figma_read_layers')).layers.map(layer=>layer.id),['1:3','1:4']);
+  await assert.rejects(scope.call('figma_edit_subtree',{updates:[args.updates[0]]}),/待确认/);
+  assert.equal(f.writeCount,1);
+  assert.equal(approvals.length,1);
 });
 
 test('the linked image can resize without re-uploading and keeps its aspect ratio for one dimension',async()=>{

@@ -57,6 +57,7 @@ function officialWindowFixture() {
     close() {this.destroy();}
     show() {this.shown=true;}
     hide() {this.shown=false;}
+    isVisible() {return Boolean(this.shown);}
     focus() {this.focused=true;}
   };
   return {...f,windows,account,probes};
@@ -281,6 +282,51 @@ test('figma.new launches once and resolves only a committed main-frame Figma des
   assert.equal(f.windows.length,2);
   assert.equal(f.opened.length,0);
 });
+test('a draft remains pending after leaving Home until the exact project canvas is visible',async t=>{
+  const f=officialWindowFixture();
+  t.after(()=>f.manager.dispose());
+  f.account.signedIn=true;
+  await f.manager.getStatus();
+  const home='http://127.0.0.1:4317/home',project='http://127.0.0.1:4317/aicode-v2?id=1';
+  commitOfficialNavigation(f.window,home);
+  assert.equal(f.manager.getPendingDraft(),null);
+  t.mock.timers.enable({apis:['setTimeout']});
+  const original=f.manager.createDraft();
+  const staging=await windowAt(f,0);
+  commitOfficialNavigation(f.window,project);
+  t.mock.timers.tick(6_000);
+  assert.equal(staging.isVisible(),false);
+  assert.equal(f.manager.getPendingDraft(),original);
+
+  commitOfficialNavigation(f.window,home);
+  assert.equal(staging.isVisible(),true);
+  f.window.webContents.url=project;
+  f.window.webContents.emit('did-navigate-in-page',event(),project,true);
+  assert.equal(staging.isVisible(),false);
+
+  const url='https://www.figma.com/design/DraftFixture123';
+  commitOfficialNavigation(staging,url);
+  assert.deepEqual(await original,{url,fileKey:'DraftFixture123'});
+  assert.equal(f.manager.view,null);
+  assert.deepEqual(await f.manager.createDraft(),await original);
+  assert.equal(f.windows.length,1);
+
+  const branch=url+'/branch/BranchFixture123/Review';
+  f.manager.show({bounds,url:branch,projectId:'1'});
+  const view=f.manager.view;
+  commitOfficialNavigation(view,branch);
+  assert.equal(f.manager.getPendingDraft().fileKey,'DraftFixture123');
+  f.manager.show({bounds,url,projectId:'1'});
+  view.webContents.emit('did-navigate',event(),url,403,'Forbidden');
+  assert.equal(f.manager.getPendingDraft().fileKey,'DraftFixture123');
+  f.manager.show({bounds,url,projectId:'1'});
+  f.manager.hide();
+  commitOfficialNavigation(view,url);
+  assert.equal(f.manager.getPendingDraft().fileKey,'DraftFixture123');
+  f.manager.show({bounds,url,projectId:'1'});
+  assert.equal(view.getVisible(),true);
+  assert.equal(f.manager.getPendingDraft(),null);
+});
 test('a recently verified session skips the draft preflight and a sign-in redirect invalidates it',async t=>{
   const f=officialWindowFixture();
   t.after(()=>f.manager.dispose());
@@ -326,6 +372,7 @@ test('closing or timing out the official draft never reports a file and releases
   const f=officialWindowFixture();
   t.after(()=>f.manager.dispose());
   await completeOfficialLogin(f);
+  commitOfficialNavigation(f.window,'http://127.0.0.1:4317/home');
   t.mock.timers.enable({apis:['setTimeout']});
 
   const closed=assert.rejects(f.manager.createDraft(),/窗口已关闭.*请先检查 Figma 草稿列表/);
@@ -595,14 +642,15 @@ test('preload exposes narrow account, draft and host operations with a removable
   }});
   assert.deepEqual([...exposed.keys()].sort(),['m0LocalDesktop','m0LocalFigma']);
   const account=exposed.get('m0LocalFigma'),{figmaHost}=exposed.get('m0LocalDesktop');
-  assert.deepEqual(Object.keys(account).sort(),['createDraft','getStatus','login']);
+  assert.deepEqual(Object.keys(account).sort(),['createDraft','getPendingDraft','getStatus','login']);
   assert.deepEqual(Object.keys(figmaHost).sort(),['available','getStatus','hide','onStatus','openExternal','revealBridgePlugin','show','updateBounds'].sort());
   await account.getStatus();
   await account.login();
   await account.createDraft();
-  assert.deepEqual(calls,[['m0-local:figma-host','getAccountStatus'],['m0-local:figma-host','login'],['m0-local:figma-host','createDraft']]);
+  await account.getPendingDraft();
+  assert.deepEqual(calls,[['m0-local:figma-host','getAccountStatus'],['m0-local:figma-host','login'],['m0-local:figma-host','createDraft'],['m0-local:figma-host','getPendingDraft']]);
   await figmaHost.show({bounds,url:'https://figma.new'});
-  assert.equal(calls[3][0],'m0-local:figma-host');
+  assert.equal(calls[4][0],'m0-local:figma-host');
   let seen;
   const unsubscribe=figmaHost.onStatus(status=>seen=status);
   ipc.emit('m0-local:figma-status',{}, {url:'https://figma.new/'});
@@ -672,6 +720,25 @@ test('clean Figma page closes only through waitForBeforeUnload and releases its 
   const f=fixture();f.manager.show({bounds});const contents=f.manager.view.webContents;
   assert.equal(await f.manager.prepareClose(),true);assert.deepEqual(contents.closeOptions,{waitForBeforeUnload:true});
   assert.equal(f.manager.hasLivePage(),false);assert.equal(f.window.children.length,0);f.manager.dispose();
+});
+test('attached Figma view closes when Electron clears its webContents before the destroyed event',async()=>{
+  const f=fixture();
+  const url='https://www.figma.com/design/FixtureClose/Example';
+  f.manager.show({bounds,url});
+  const view=f.manager.view,contents=view.webContents;
+  commitOfficialNavigation(view,url);
+  assert.equal(f.window.children.length,1);
+  contents.close=options=>{
+    assert.deepEqual(options,{waitForBeforeUnload:true});
+    contents.closed=true;
+    delete view.webContents;
+    contents.emit('destroyed');
+  };
+  assert.equal(await f.manager.prepareClose(),true);
+  assert.equal(f.manager.hasLivePage(),false);
+  assert.equal(f.manager.view,null);
+  assert.equal(f.window.children.length,0);
+  assert.doesNotThrow(()=>f.manager.dispose());
 });
 test('a real prevented unload can retain the Figma page; explicit leave permits a later close',async()=>{
   const f=fixture();f.manager.show({bounds});const contents=f.manager.view.webContents;contents.preventUnload=true;

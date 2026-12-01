@@ -573,8 +573,25 @@ export function createFigmaOAuthMiddleware(options) {
     function basicAuthorization(options) {
         return `Basic ${Buffer.from(`${options.clientId}:${options.clientSecret}`).toString('base64')}`;
     }
-    async function readResponseBody(response) {
-        const text = await response.text();
+    async function readResponseBody(response, maxBytes) {
+        let text;
+        if (maxBytes === undefined) {
+            text = await response.text();
+        } else {
+            const tooLarge = () => new ApiError({status:413,code:'FIGMA_NODE_TOO_LARGE',message:'Figma 图层数据过大，请选择较小的画板或图层。'});
+            if (Number(response.headers.get('content-length')) > maxBytes) {
+                await response.body?.cancel().catch(() => {});
+                throw tooLarge();
+            }
+            const chunks = [];
+            let size = 0;
+            for await (const chunk of response.body || []) {
+                size += chunk.byteLength;
+                if (size > maxBytes) throw tooLarge();
+                chunks.push(Buffer.from(chunk));
+            }
+            text = Buffer.concat(chunks, size).toString('utf8');
+        }
         if (!text)
             return undefined;
         try {
@@ -867,7 +884,7 @@ export function createFigmaOAuthMiddleware(options) {
                 });
         }
     }
-    async function fetchFigmaJson(options, sessionId, upstreamUrl, fallbackContext) {
+    async function fetchFigmaJson(options, sessionId, upstreamUrl, fallbackContext, {maxBytes,signal} = {}) {
         let session = await refreshSession(options, sessionId);
         let tokenUsed = session.accessToken;
         const request = async (accessToken) => {
@@ -877,13 +894,15 @@ export function createFigmaOAuthMiddleware(options) {
                         Accept: 'application/json',
                         Authorization: `Bearer ${accessToken}`,
                     },
+                    signal,
                 });
                 return {
                     response,
-                    body: await readResponseBody(response),
+                    body: await readResponseBody(response, maxBytes),
                 };
             }
-            catch {
+            catch (error) {
+                if (error instanceof ApiError) throw error;
                 throw new ApiError({
                     status: 502,
                     code: 'FIGMA_UPSTREAM_UNAVAILABLE',
@@ -1661,14 +1680,14 @@ export function createFigmaOAuthMiddleware(options) {
     }
     function catalogFailure(error) {
         const status=error instanceof ApiError?error.status:502;
-        const messages={400:'Figma 文件链接无效。',401:'Figma 授权已失效，请重新连接账号。',403:'当前账号或授权无法读取此 Figma 资源。',404:'Figma 资源不存在或当前账号不可访问。',429:'Figma 请求达到频率限制，请稍后重试。'};
+        const messages={400:'Figma 文件链接无效。',401:'Figma 授权已失效，请重新连接账号。',403:'当前账号或授权无法读取此 Figma 资源。',404:'Figma 资源不存在或当前账号不可访问。',413:'Figma 图层数据过大，请选择较小的画板或图层。',429:'Figma 请求达到频率限制，请稍后重试。'};
         return new ApiError({status,code:error instanceof ApiError?error.code:'FIGMA_CATALOG_UNAVAILABLE',message:messages[status]||'暂时无法读取 Figma 文件，请稍后重试。',
             retryAfterSeconds:error instanceof ApiError?error.retryAfterSeconds:undefined,invalidatesSession:error instanceof ApiError&&error.invalidatesSession});
     }
-    async function catalogFetch(context,response,pathname) {
+    async function catalogFetch(context,response,pathname,requestOptions) {
         const remaining=Math.ceil(((catalogBackoff.get(context.accountId)||0)-Date.now())/1000);
         if(remaining>0)throw new ApiError({status:429,code:'FIGMA_RATE_LIMITED',message:'Figma 请求达到频率限制，请稍后重试。',retryAfterSeconds:remaining});
-        try { return await fetchFigmaJson(options,context.sessionId,new URL(pathname,FIGMA_API_ORIGIN),'文件目录'); }
+        try { return await fetchFigmaJson(options,context.sessionId,new URL(pathname,FIGMA_API_ORIGIN),'文件目录',requestOptions); }
         catch(error) {
             invalidateSessionForError(error,context.sessionId,response,secureCookies,options);
             if(error.status===429)catalogBackoff.set(context.accountId,Date.now()+Math.max(1,error.retryAfterSeconds||60)*1000);
@@ -1712,17 +1731,20 @@ export function createFigmaOAuthMiddleware(options) {
         saveCatalogFiles(context.accountId,[file]);
         return {accountId:context.accountId,file};
     }
-    async function resolveFileNode(request, response, fileKey, nodeId, { expectedAccountId } = {}) {
+    async function resolveFileNode(request, response, fileKey, nodeId, { expectedAccountId, fullNode = false, signal } = {}) {
         const key = validateFileKey(typeof fileKey === 'string' ? fileKey : '');
         if (typeof nodeId !== 'string' || nodeId.length > 200 || !/^\d+:\d+$/.test(nodeId)) {
             throw new ApiError({ status: 400, code: 'INVALID_FIGMA_IDS', message: '需要一个明确的 Figma 图层 ID。' });
         }
         const context = await catalogContext(request, response);
+        signal?.throwIfAborted();
         if (expectedAccountId != null && context.accountId !== String(expectedAccountId)) {
             throw new ApiError({ status: 403, code: 'FIGMA_PROJECT_ACCOUNT_MISMATCH', message: '当前 Figma 文件读取授权与项目绑定账号不一致。' });
         }
-        const query = safeNodesQuery(new URLSearchParams({ ids: nodeId, depth: '1' }));
-        const payload = await catalogFetch(context, response, `/v1/files/${encodeURIComponent(key)}/nodes?${query}`);
+        const query = safeNodesQuery(new URLSearchParams({ids:nodeId,...(fullNode?{geometry:'paths'}:{depth:'1'})}));
+        const requestOptions=fullNode?{maxBytes:5*1024*1024,signal}:undefined;
+        const payload = await catalogFetch(context, response, `/v1/files/${encodeURIComponent(key)}/nodes?${query}`,requestOptions);
+        signal?.throwIfAborted();
         assertCatalogLive(context, response);
         const nodes = payload?.nodes;
         const node = isRecord(nodes) && Object.hasOwn(nodes, nodeId) ? nodes[nodeId]?.document : null;
@@ -1730,6 +1752,7 @@ export function createFigmaOAuthMiddleware(options) {
             !node.type || ['CANVAS', 'PAGE', 'DOCUMENT'].includes(node.type)) {
             return null;
         }
+        if (fullNode) return node;
         return {
             id: nodeId,
             name: typeof node.name === 'string' ? node.name.slice(0, 200) : '',

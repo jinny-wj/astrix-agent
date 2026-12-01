@@ -251,7 +251,7 @@ function sceneValueMatches(actual,expected){
 
 async function readAppliedSceneProperties(node,properties){
   const current=await figma.getNodeByIdAsync(node.id);
-  if(!current||current.type!==node.type)return {problem:'target'};
+  if(!current||current.type!==node.type)return {id:node.id,problem:'target'};
   const applied=Object.keys(properties).filter(key=>sceneValueMatches(current[key],properties[key]));
   return {id:current.id,type:current.type,name:current.name,applied,
     ...(('width' in properties||'height' in properties)&&{width:current.width,height:current.height})};
@@ -321,22 +321,35 @@ function validateSceneEdit(args,target,definitions){
   const hasLayoutFields=keys.some(key=>key!=='layoutMode'&&Object.hasOwn(layoutProperties,key));
   if(changes.layoutMode==='NONE'&&hasLayoutFields)throw fail('关闭自动布局时不能同时修改自动布局间距或对齐');
   const input={...target,changes,hasTextFields,hasLayoutFields};
-  const receiptKeys=new Set(keys.map(key=>({fontFamily:'fontName',fontStyle:'fontName',strokeColor:'strokes',fill:'fills',text:'characters'})[key]||key));
-  if(receiptKeys.has('width')||receiptKeys.has('height')){
-    receiptKeys.add('width');
-    receiptKeys.add('height');
+  const nativeFields={fontFamily:'fontName',fontStyle:'fontName',strokeColor:'strokes',fill:'fills',text:'characters'};
+  const receiptFields=new Map(keys.map(key=>[nativeFields[key]||key,definitions[key][0]]));
+  if(receiptFields.has('fontName'))receiptFields.set('fontName','字体与样式');
+  if(receiptFields.has('width')||receiptFields.has('height')){
+    if(!receiptFields.has('width'))receiptFields.set('width','按原比例调整的宽度');
+    if(!receiptFields.has('height'))receiptFields.set('height','按原比例调整的高度');
   }
+  const confirmedFields=receipt=>{
+    if(receipt?.id!==target.id||receipt.type!==target.type||receipt.problem||!Array.isArray(receipt.applied))return new Set();
+    const confirmed=new Set(receipt.applied);
+    if(confirmed.size!==receipt.applied.length||[...confirmed].some(key=>!receiptFields.has(key)))return new Set();
+    return confirmed;
+  };
   return {
     input,
     summary:keys.map(key=>definitions[key][0]+'改为 '+String(changes[key]).slice(0,120)),
+    describeProgress(receipt){
+      const confirmed=confirmedFields(receipt);
+      const confirmedProperties=[],unconfirmedProperties=[];
+      for(const [key,label] of receiptFields)(confirmed.has(key)?confirmedProperties:unconfirmedProperties).push(label);
+      return {confirmedProperties,unconfirmedProperties};
+    },
     verify(receipt){
       if(Object.hasOwn(problems,receipt?.problem))throw fail(problems[receipt.problem]);
-      if(receipt?.id!==target.id||receipt.type!==target.type||!Array.isArray(receipt.applied)||
-        receipt.applied.length!==receiptKeys.size||![...receiptKeys].every(key=>receipt.applied.includes(key))){
+      if(confirmedFields(receipt).size!==receiptFields.size){
         throw fail('Figma 未确认全部编辑已写回，请核对原稿');
       }
       return {nodeId:target.id,type:target.type,name:String(receipt.name||'').slice(0,200),changes,
-        ...(receiptKeys.has('width')&&{width:receipt.width,height:receipt.height})};
+        ...(receiptFields.has('width')&&{width:receipt.width,height:receipt.height})};
     },
   };
 }
@@ -368,10 +381,30 @@ export function prepareFigmaSubtreeEdit(args,root,children){
         const node=children.get(receipt.nodeId);
         throw fail((node?.name?node.name+' · ':'')+problems[receipt.problem]);
       }
-      if(receipt?.rootId!==target.id||!Array.isArray(receipt.results)||receipt.results.length!==plans.length){
-        throw fail('Figma 未确认这批图层修改，请核对原稿');
+      const invalidReceipt=()=>fail('Figma 未确认这批图层修改，请核对原稿');
+      if(receipt?.rootId!==target.id||!Array.isArray(receipt.results)||receipt.results.length>plans.length){
+        throw invalidReceipt();
       }
-      return {rootNodeId:target.id,updates:plans.map(({plan},index)=>plan.verify(receipt.results[index]))};
+      const byId=new Map();
+      for(const row of receipt.results){
+        if(!ids.has(row?.id)||byId.has(row.id))throw invalidReceipt();
+        byId.set(row.id,row);
+      }
+      const updates=[],unconfirmed=[];
+      for(const {node,plan} of plans){
+        const row=byId.get(node.id);
+        const progress=plan.describeProgress(row);
+        if(progress.unconfirmedProperties.length){
+          unconfirmed.push({nodeId:node.id,name:node.name,...progress});
+        }else{
+          updates.push(plan.verify(row));
+        }
+      }
+      if(unconfirmed.length){
+        return {rootNodeId:target.id,updates,unconfirmed,
+          status:updates.length||unconfirmed.some(row=>row.confirmedProperties.length)?'partial':'unconfirmed'};
+      }
+      return {rootNodeId:target.id,updates};
     },
   };
 }

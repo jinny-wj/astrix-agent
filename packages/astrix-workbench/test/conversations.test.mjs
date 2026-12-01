@@ -8,7 +8,7 @@ import {createChatService} from '../../../网页端/workbench/server/chat.mjs';
 import {createM0Api} from '../../../网页端/workbench/server/m0-api.mjs';
 import {beginConversationTurn,createConversationStore,knownMissingQuestions,resolvedTaskPrompt} from '../../../网页端/workbench/server/conversations.mjs';
 
-async function fixture(t,handler,{mode='compatible'}={}){
+async function fixture(t,handler,{mode='compatible',figmaIntegration}={}){
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'astrix-conversation-'));
   const workspace=path.join(directory,'workspace'),dataDir=path.join(directory,'state');await fs.mkdir(workspace);
   t.after(()=>fs.rm(directory,{recursive:true,force:true}));
@@ -21,9 +21,14 @@ async function fixture(t,handler,{mode='compatible'}={}){
   });
   await new Promise(resolve=>modelServer.listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise(resolve=>{modelServer.closeAllConnections();modelServer.close(resolve);}));
-  const config={mode,provider:'openai',model:'mock-only',baseUrl:`http://127.0.0.1:${modelServer.address().port}/v1`,allowWriteTools:true};
+  const config={mode,provider:'openai',model:'mock-only',baseUrl:`http://127.0.0.1:${modelServer.address().port}/v1`,allowWriteTools:true,
+    allowFigmaWriteTools:Boolean(figmaIntegration)};
   let chat,api;
-  function restart(){chat?.close();chat=createChatService({getModelConfig:()=>config,getWorkspace:()=>workspace,dataDir});api=createM0Api({dataDir,workspaceRoot:workspace});}
+  function restart(){
+    chat?.close();
+    chat=createChatService({getModelConfig:()=>config,getWorkspace:()=>workspace,dataDir,getFigmaIntegration:()=>figmaIntegration});
+    api=createM0Api({dataDir,workspaceRoot:workspace});
+  }
   restart();const project=api.createProject({projectName:'test',projectPath:workspace});
   const server=http.createServer(async(req,res)=>{
     try{
@@ -44,6 +49,49 @@ const assess=body=>body.messages[0].content.includes('需求预检器');
 const ready=()=>({content:JSON.stringify({ready:true,questions:[]})});
 const question=()=>({content:JSON.stringify({ready:false,questions:[{id:'date',prompt:'活动日期保留还是更新？',required:true}]})});
 const write=()=>({content:null,tool_calls:[{id:'write-once',type:'function',function:{name:'write_file',arguments:JSON.stringify({path:'result.txt',content:'mock-task-proof'})}}]});
+
+test('a verified partial Figma receipt appears in chat and history even if the model omits it',async t=>{
+  const report='Figma 批量写入只确认了部分修改。\n\n标题（1:3）已确认。按钮（1:4）待核对。';
+  const receipt={fileKey:'Fixture',nodeId:'1:2',status:'partial',message:report};
+  const partial={...receipt,acknowledged:false};
+  let writes=0;
+  const nativeAgent={async createScope({projectId,onWrite}){
+    return {
+      prompt:'Use test Figma scope.',tools:[{type:'function',function:{name:'figma_edit_subtree',parameters:{type:'object',properties:{}}}}],
+      async call(){
+        writes++;
+        onWrite({...receipt,projectId});
+        return partial;
+      },
+    };
+  }};
+  const f=await fixture(t,body=>{
+    if(assess(body))return ready();
+    const result=body.messages.find(item=>item.role==='tool');
+    if(result){
+      assert.deepEqual(JSON.parse(result.content),partial);
+      if(body.messages.some(item=>item.role==='user'&&item.content==='修改当前容器的第二批图层'))throw Error('model response failed');
+      return {content:'已核对 Figma。'};
+    }
+    return {content:null,tool_calls:[{id:'subtree-fixture',type:'function',function:{name:'figma_edit_subtree',arguments:'{}'}}]};
+  },{figmaIntegration:{nativeAgent}});
+  const figmaContext={source:'native-link',projectId:f.project.id,fileKey:receipt.fileKey,targetKind:'selection',targetNodeIds:[receipt.nodeId]};
+  const body={figmaContext,message:'修改当前容器的图层',requestId:'subset-fixture'};
+  const answer=await f.post(body);
+  const content=answer.events.filter(event=>event.type==='TEXT_MESSAGE_CONTENT').map(event=>event.delta).join('');
+  assert.equal(content,'已核对 Figma。\n\n'+report);
+  assert.deepEqual(answer.events.find(event=>event.name==='local-figma-written').value,{
+    projectId:f.project.id,fileKey:receipt.fileKey,nodeId:receipt.nodeId,
+  });
+  assert.equal((await f.get()).data.messages.at(-1).content,content);
+  await f.post(body);
+  assert.equal(writes,1);
+
+  const failed=await f.post({...body,message:'修改当前容器的第二批图层',requestId:'model-error-fixture'});
+  assert.ok(failed.events.find(event=>event.type==='RUN_ERROR').message.includes(report));
+  assert.ok((await f.get()).data.error.includes(report));
+  assert.equal(writes,2);
+});
 
 test('clarification survives restart and resumes original task before one actual mock write',async t=>{
   let writes=0;

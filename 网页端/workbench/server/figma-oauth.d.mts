@@ -6,7 +6,7 @@ export type FigmaCatalogCandidate = { url: string; projectId?: string | number; 
 export type FigmaCatalogFile = { key: string; name: string; url: string; thumbnailUrl: string | null; lastModified: string | null; editorType: string | null; accountId: string; source: string; projectId?: string | number }
 export type FigmaOAuthMiddleware = ((request: IncomingMessage, response: ServerResponse, next: () => void) => void) & {
   resolveCatalogFile(request: IncomingMessage, response: ServerResponse, url: string, options?: { reuseRecent?: boolean }): Promise<{ accountId: string; file: FigmaCatalogFile }>
-  resolveFileNode(request: IncomingMessage, response: ServerResponse, fileKey: string, nodeId: string, options?: { expectedAccountId?: string }): Promise<{ id: string; name: string; type: string; characters?: string } | null>
+  resolveFileNode(request: IncomingMessage, response: ServerResponse, fileKey: string, nodeId: string, options?: { expectedAccountId?: string; fullNode?: boolean; signal?: AbortSignal }): Promise<{ id: string; name: string; type: string; characters?: string } | null>
   getCatalogContext(request: IncomingMessage, response: ServerResponse): Promise<{ accountId: string; user: { id: string; name: string } }>
   setCatalogCandidates(callback?: (context: { accountId: string }) => Promise<FigmaCatalogCandidate[]> | FigmaCatalogCandidate[]): void
 }

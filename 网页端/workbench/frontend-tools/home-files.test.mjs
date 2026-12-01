@@ -484,6 +484,56 @@ test('a canceled desktop draft binding ignores a late route and an unsafe reply 
   assert.deepEqual(routes,[]);assert.equal(draft.snapshot().canResume,true);
 });
 
+test('returning Home offers the draft completed during a renderer change without opening it unasked',async()=>{
+  const events=[],routes=[],requests=[];
+  let nativeCalls=0,completeDraft,firstHome=true;
+  const creating=new Promise(resolve=>{completeDraft=resolve;});
+  const native={createDraft:()=>{nativeCalls++;return creating;},getPendingDraft:()=>creating};
+  const route='/aicode-v2?id=3&mode=spark&autoOpenFigma=true';
+  const options={
+    native,origin:'http://127.0.0.1:4317',navigate:next=>routes.push(next),onChange:state=>events.push(state),
+    request:async(url,request)=>{requests.push({url,request});return Response.json({projectId:3,route});},
+  };
+  const first=createHomeFigmaDraft({...options,isHome:()=>firstHome});
+  const started=first.start();
+  firstHome=false;
+  first.cancel();
+
+  const returned=createHomeFigmaDraft({...options,isHome:()=>true});
+  const restoring=returned.restore();
+  assert.equal(returned.snapshot().phase,'restoring');
+  assert.equal(await returned.start(),undefined);
+  completeDraft({url:file().url,fileKey:'realFile'});
+  await Promise.all([started,restoring]);
+  assert.equal(nativeCalls,1);
+  assert.deepEqual(routes,[]);
+  assert.deepEqual(requests,[]);
+  assert.equal(returned.snapshot().canResume,true);
+  assert.match(events.at(-1).message,/继续打开/);
+
+  assert.equal(await returned.start(),true);
+  assert.equal(nativeCalls,1);
+  assert.deepEqual(routes,[route]);
+  assert.equal(requests.length,1);
+  assert.deepEqual(JSON.parse(requests[0].request.body),{url:desktopFigmaDraftURL({url:file().url,fileKey:'realFile'})});
+});
+
+test('returning to the same Home renderer ignores the previous restore after leaving',async()=>{
+  const reads=[];
+  const draft=createHomeFigmaDraft({
+    native:{getPendingDraft:()=>new Promise(resolve=>reads.push(resolve))},
+    origin:'http://127.0.0.1:4317',isHome:()=>true,navigate:()=>assert.fail('restore never navigates'),onChange:()=>{},
+  });
+  const previous=draft.restore();
+  draft.cancel();
+  const current=draft.restore();
+  reads[1](null);
+  await current;
+  reads[0]({url:file().url,fileKey:'realFile'});
+  await previous;
+  assert.equal(draft.snapshot().canResume,false);
+});
+
 test('the reliable local Vue mount bypasses recovered recent files and is idempotent',()=>{
   const old='Ue.value==="home"&&unref(x)?(openBlock(),createElementBlock("section",_hoisted_35,["enterprise file"])):createCommentVNode("",!0)';
   const next=patchHomeFigmaCatalog(old);assert.equal(patchHomeFigmaCatalog(next),next);assert.throws(()=>patchHomeFigmaCatalog('changed recovered section'));

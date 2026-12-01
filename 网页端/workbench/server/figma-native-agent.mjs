@@ -130,6 +130,21 @@ return {id:current.id,type:current.type,name:current.name,applied,
 `;
 }
 
+function describeIncompleteBatch({status,updates,unconfirmed}){
+  const label=({name,nodeId})=>{
+    const safe=String(name||'').replace(/\s+/g,' ').replace(/[\\*_!<>\[\]()]/g,'\\$&');
+    return (safe?'「'+safe+'」':'图层')+'（'+nodeId+'）';
+  };
+  const lines=[status==='partial'?'Figma 批量写入只确认了部分修改。':'Figma 尚未确认这批图层的修改。'];
+  if(updates.length)lines.push('已确认全部指定改动的图层有 '+updates.map(label).join('、')+'。');
+  for(const row of unconfirmed){
+    const confirmed=row.confirmedProperties.length?'已确认 '+row.confirmedProperties.join('、')+'，':'';
+    lines.push('- '+label(row)+' '+confirmed+'待核对 '+row.unconfirmedProperties.join('、')+'。');
+  }
+  lines.push('本轮已暂停后续写入，请在 Figma 里核对待确认的属性。');
+  return lines.join('\n\n');
+}
+
 export function createFigmaNativeAgent({workspaceService,mcp}){
   const cached=new Map();
 
@@ -207,7 +222,7 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
     const attemptedImages=new Map();
     const attemptedPlans=new Map();
     let childLayers=new Map();
-    let writing=false;
+    let writing=false,unconfirmedBatch=false;
     const assertLive=async(operationSignal,allowPageFallback=false)=>{
       operationSignal?.throwIfAborted();
       const live=canvasTarget(await workspaceService.get(projectId));
@@ -259,6 +274,7 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
         if(previous)return previous;
         throw fail('本轮已尝试执行同一项 Figma 操作，请先核对原稿');
       }
+      if(unconfirmedBatch)throw fail('本轮批量写入仍有待确认的修改，请先在 Figma 核对原稿');
       const image=name==='figma_place_image';
       const svg=name==='figma_import_svg';
       const asset=image||svg?assets.get(args?.imageId):undefined;
@@ -296,9 +312,24 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
           attemptedPlans.set(planKey,null);
           const receipt=await mcp.use({fileKey:captured.fileKey,code:plan.code,description:plan.description,
             skillNames:'figma-use',signal:operationSignal,beforeCall});
-          const result={acknowledged:true,fileKey:captured.fileKey,data:plan.verify(receipt)};
+          const data=plan.verify(receipt);
+          const batch=name===editSubtreeTool.function.name;
+          const status=batch?data.status:undefined;
+          const message=status?describeIncompleteBatch(data):undefined;
+          unconfirmedBatch=Boolean(status);
+          const result={acknowledged:!status,fileKey:captured.fileKey,data,...(status&&{status,message})};
           attemptedPlans.set(planKey,result);
-          onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:node.id});
+          let refreshNodeId=node.id;
+          if(batch){
+            for(const {nodeId} of [...data.updates,...(data.unconfirmed||[])]){
+              cached.delete(JSON.stringify([captured.projectId,captured.fileKey,nodeId]));
+            }
+            try{
+              const current=canvasTarget(await workspaceService.get(projectId));
+              if(current?.fileKey===captured.fileKey&&current.id===captured.pageId)refreshNodeId=current.id;
+            }catch{} // A later workspace lookup cannot invalidate the write receipt.
+          }
+          onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:refreshNodeId,...(status&&{status,message})});
           return result;
         }
         if(svg){
@@ -343,7 +374,7 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
       (allowWrite?'\n新建设计用 figma_create_layout，一次创建原生可编辑的图层树。图层没选中也可在当前页面新建；只有用户要求放进当前选中容器时才用 selection。'+
         (!onPage&&figmaLayoutContainers.has(node.type)?'当前所选图层可容纳新图层。':'')+
         (!onPage?'已有选区的文本、尺寸、可见性、填色、圆角使用 figma_update_nodes，排版、位置、描边和自动布局使用 figma_edit_layer，复制、排序和同页点击跳转使用 figma_manage_layer。':'')+
-        (canEditSubtree?'用户要求编辑当前容器内的子图层时，先用 figma_read_layers 查找真实 ID，再用一次 figma_edit_subtree 写入所有指定子图层。用户已明确指定子图层时无需让他逐个选择。':'')+
+        (canEditSubtree?'用户要求编辑当前容器内的子图层时，先用 figma_read_layers 查找真实 ID，再用一次 figma_edit_subtree 写入所有指定子图层。用户已明确指定子图层时无需让他逐个选择。若回执包含 partial 或 unconfirmed 状态，按回执区分已确认与待核对的图层和属性，停止本轮写入。':'')+
         '样式与变量先用 figma_get_design_system 核对，再用 figma_update_design_system 修改。需要操作选区及其子树之外的已有图层时，先请用户在画布选中。':'')+
       (assetList.length?'\n仅按用户请求导入附件。使用 figma_place_image 放入或替换位图，使用 figma_import_svg 导入当前附件中的 SVG 并保留可编辑路径。附件作为参考时不写回。\n<figma-image-attachments>'+JSON.stringify(assetList)+'</figma-image-attachments>':'')+
       '\n<figma-context>'+JSON.stringify(captured)+'</figma-context>';

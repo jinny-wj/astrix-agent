@@ -62,7 +62,32 @@
 .design-pane[hidden] { display: none; }
 #design-skills-frame { width: 100%; height: 100%; border: 0; }
 
+#figma-html-status { color: #355e9f; white-space: normal; }
+#figma-html-status[hidden] { display: none; }
+#figma-html-status[data-error='true'] { color: #9d342d; }
+
+#figma-html-feedback {
+  color: #55647a;
+  margin: 0 0 12px;
+}
+
+#figma-html-source {
+  display: block;
+  width: 100%;
+  height: min(40vh, 280px);
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid #dee6f1;
+  border-radius: 7px;
+  resize: vertical;
+  background: #f7f9fc;
+  color: #26364c;
+  font: 12px/1.55 ui-monospace, monospace;
+}
+
 @media (max-width: 560px) {
   .design-shell { grid-template-columns: 52px minmax(0, 1fr); }
   .design-rail { padding-inline: 4px; }
+  footer { flex-wrap: wrap; }
+  footer > div { flex-basis: 100%; }
 }

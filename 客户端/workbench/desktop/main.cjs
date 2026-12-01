@@ -218,6 +218,7 @@ function installBridge() {
     if(method==='getAccountStatus')return figmaHost.getStatus();
     if(method==='login')return figmaHost.login();
     if(method==='createDraft')return figmaHost.createDraft();
+    if(method==='getPendingDraft')return figmaHost.getPendingDraft();
     if(method==='openExternal')return figmaHost.openExternal(typeof value==='string'?value:value?.url);
     if(method==='revealBridgePlugin')return figmaHost.revealBridgePlugin(value||{});
     throw new Error('Unsupported Figma host operation');

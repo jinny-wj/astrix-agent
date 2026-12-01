@@ -10,6 +10,16 @@ async function fixture(t) {
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'astrix-catalog-'));
   const original=globalThis.fetch,calls=[],statuses=new Map();let middleware,candidates=[],folderStatus=403;
   const server=http.createServer((req,res)=>{
+    if(req.url.startsWith('/resolve-node?')){
+      const query=new URL(req.url,'http://local').searchParams;
+      middleware.resolveFileNode(req,res,query.get('file'),query.get('node'),{
+        fullNode:query.get('full')==='1',expectedAccountId:query.get('account')||undefined,
+      }).then(value=>res.end(JSON.stringify(value))).catch(error=>{
+        res.statusCode=error.status||500;
+        res.end(JSON.stringify({message:error.message}));
+      });
+      return;
+    }
     if(req.url.startsWith('/open?')) {
       const query=new URL(req.url,'http://local').searchParams;
       middleware.resolveCatalogFile(req,res,query.get('url'),{reuseRecent:query.get('desktop')==='1'}).then(value=>{res.setHeader('content-type','application/json');res.end(JSON.stringify(value));}).catch(error=>{res.statusCode=error.status||500;res.end(JSON.stringify({message:error.message}));});return;
@@ -23,10 +33,14 @@ async function fixture(t) {
   globalThis.fetch=async(input,init={})=>{
     const url=new URL(String(input));if(url.hostname!=='api.figma.com')return original(input,init);
     const authorization=init.headers?.Authorization||'',account=authorization.replace('Bearer fixture-token-','');
-    calls.push({path:url.pathname,account});
+    calls.push({path:url.pathname,account,...(url.pathname.endsWith('/nodes')&&{query:Object.fromEntries(url.searchParams)})});
     if(url.pathname==='/v1/oauth/token')return Response.json({access_token:'fixture-token-'+new URLSearchParams(init.body).get('code'),refresh_token:'fixture-refresh',expires_in:3600});
     if(url.pathname==='/v1/oauth/refresh')return Response.json({err:'invalid fixture'},{status:400});
     if(url.pathname==='/v1/me')return Response.json({id:account,handle:'Account '+account,email:'private@example.test'});
+    if(url.pathname==='/v1/files/LargeFile123/nodes')return new Response('x'.repeat(5*1024*1024+1));
+    if(url.pathname==='/v1/files/BranchFileKey456/nodes')return Response.json({nodes:{'1:2':{document:{
+      id:'1:2',type:'FRAME',name:'Fixture',children:[{id:'1:3',type:'TEXT',name:'Child',characters:'真实内容'}],
+    }}}});
     const key=/^\/v1\/files\/([^/]+)\/meta$/.exec(url.pathname)?.[1];
     if(key) {
       const status=statuses.get(key)||200;
@@ -63,6 +77,23 @@ test('catalog requires the actual OAuth cookie and never accepts cross-origin re
   for(const url of ['https://www.figma.com.evil.test/design/FileKey123','http://www.figma.com/design/FileKey123','https://name:password@www.figma.com/design/FileKey123','https://www.figma.com/files'])
     assert.equal((await f.request('/api/auth/figma/catalog/files',{cookie,body:{url}})).response.status,400);
   assert.equal(f.calls.filter(call=>call.path.includes('/files/')).length,0);
+});
+
+test('HTML export OAuth opt-in reads full branch geometry only for the authorized account and bounds the response',async t=>{
+  const f=await fixture(t),cookie=await f.login('A');
+  const route='/resolve-node?file=BranchFileKey456&node=1%3A2';
+  assert.equal((await f.request(route+'&full=1')).response.status,401);
+  assert.equal((await f.request(route+'&account=B&full=1',{cookie})).response.status,403);
+  assert.equal(f.calls.filter(call=>call.path.endsWith('/nodes')).length,0);
+  const summary=await f.request(route+'&account=A',{cookie});
+  assert.deepEqual(summary.body,{id:'1:2',type:'FRAME',name:'Fixture'});
+  assert.deepEqual(f.calls.at(-1).query,{ids:'1:2',depth:'1'});
+  const full=await f.request(route+'&account=A&full=1',{cookie});
+  assert.equal(full.body.children[0].characters,'真实内容');
+  assert.deepEqual(f.calls.at(-1),{path:'/v1/files/BranchFileKey456/nodes',account:'A',query:{ids:'1:2',geometry:'paths'}});
+  const large=await f.request('/resolve-node?file=LargeFile123&node=1%3A2&full=1',{cookie});
+  assert.equal(large.response.status,413);
+  assert.match(large.body.message,/数据过大/);
 });
 
 test('workspace candidates are reverified for this account, foreign accounts and cached names stay hidden',async t=>{

@@ -10,6 +10,7 @@ let designPane='layers',switchingPane=false;
 let disposed=false,directNative=window.m0LocalDesktop?.figmaHost||null,hostShown=false,hostPending=false,hostWanted=false,noticeTimer,contextKey='',savedURL='',pollFlight=null,directVersion=0,directInFlightVersion=0,persistTail=Promise.resolve();
 let nativeProbe=null;
 let pendingOpen=null,openSequence=0;
+let htmlCopy=null,htmlCopyStatusTimer;
 let nextBridgePoll=0;
 const nativeProbeTimeout=20000;
 const hostAcks=new Map();
@@ -187,6 +188,25 @@ function context(){
     nodes:selection.nodes.map(node=>({id:node.id||node.nodeId,name:node.name||'',type:node.type||'',...(node.characters!==undefined?{characters:String(node.characters).slice(0,4000)}:{})})),
   };
 }
+function htmlCopyTarget(){
+  if(disposed||pendingOpen||!state.ready||designPane!=='layers'||document.hidden)return null;
+  if(state.online){
+    const {fileKey,sessionId,selectionRevision,targetNodeIds}=context();
+    if(!sessionId||!Number.isInteger(selectionRevision)||targetNodeIds.length!==1)return null;
+    return {source:'bridge',projectId,fileKey,sessionId,selectionRevision,targetNodeIds,nodeId:targetNodeIds[0]};
+  }
+  const target=nativeLinkTarget();
+  if(!sameNativeLocation(target,nativeProbe)||nativeProbe.context?.targetKind!=='selection')return null;
+  return {source:'native-link',fileKey:target.fileKey,nodeId:target.nodeId};
+}
+function renderHTMLCopy(){
+  const target=htmlCopyTarget();
+  if(htmlCopy&&JSON.stringify(target)!==htmlCopy.key)htmlCopy.controller.abort();
+  const button=$('copy-figma-html');
+  button.disabled=!target||Boolean(htmlCopy);
+  button.textContent=htmlCopy?'正在导出…':'复制 HTML';
+  button.ariaBusy=String(Boolean(htmlCopy));
+}
 function publishContext(){
   const value=pendingOpen?{projectId,fileKey:'',sessionId:'',targetNodeIds:[]}:
     state.online?context():nativeProbe?.context||context();
@@ -201,8 +221,8 @@ function publishContext(){
 }
 function sameSnapshot(){const current=context(),snapshot=state.snapshot;return snapshot&&snapshot.fileKey===current.fileKey&&snapshot.sessionId===current.sessionId&&String(snapshot.selectionRevision)===String(current.selectionRevision)&&JSON.stringify(snapshot.targetNodeIds)===JSON.stringify(current.targetNodeIds);}
 function renderSelection(){
-  const nodes=state.selection?.nodes||[],linkedContext=!state.online&&nativeProbe?.context;
-  const linkedNode=linkedContext?.nodes[0],linkedPage=linkedContext?.targetKind==='page';
+  const nodes=state.selection?.nodes||[],linkedContext=state.online?null:nativeProbe?.context;
+  const linkedNode=linkedContext?.nodes?.[0],linkedPage=linkedContext?.targetKind==='page';
   const readOnlyLink=linkedContext?.readOnly===true;
   $('bridge-status').textContent=state.online?'写入插件已连接':readOnlyLink?'Figma 图层已引用':linkedContext?'Figma 联动已连接':'写入插件未连接';
   $('bridge-status').title=linkedContext?'当前页面或图层已通过 Figma 官方接口验证。':'当前稿件的 Astrix Figma Bridge 连接状态。';
@@ -214,6 +234,7 @@ function renderSelection(){
       linkedPage?'在右侧聊天中创建画框、图层和组件，或导入图片与 SVG。':nativeProbe?.checking?'核对后会显示页面或图层名称。':nativeProbe?.error||'在目标文件运行插件并输入一次性配对码。';
   $('edit-selection').disabled=!state.online||!nodes.length||!projectId;
   $('generate-krn').disabled=!state.online||nodes.length!==1||!projectId||state.commandBusy;
+  renderHTMLCopy();
   const sessions=state.sessions.filter(session=>session.fileKey===state.fileKey&&session.online);
   const stale=!!state.sessionId&&!sessions.some(session=>session.sessionId===state.sessionId),signature=(stale?'stale:'+state.sessionId+'|':'')+sessions.map(session=>session.sessionId).join('|');
   if($('session-select').dataset.signature!==signature){
@@ -285,7 +306,7 @@ function updateHostStatus(status){
     try{setTargetURL(status.url,{persist:true});}catch{}
   }
   void syncNativeLink();
-  if(acknowledgingOpen)publishContext();
+  if(acknowledgingOpen){publishContext();renderHTMLCopy();}
   $('host-status').textContent=status.error?'Figma 页面加载失败：'+status.error:status.loading?'Figma 正在加载…':status.title?'Figma · '+status.title:'Figma 页面已打开 · 登录与插件状态独立';
   if(status.error){$('host-description').textContent='真实 Figma 页面加载失败，可重试或在外部 Figma 打开。';notice(status.error,true);}
 }
@@ -315,6 +336,7 @@ async function switchDesignPane(pane){
     if(showSkills&&state.native)await hostRequest('suspend');
     if(disposed)return;
     designPane=pane;
+    renderHTMLCopy();
     $('design-panel-layers').setAttribute('aria-pressed',String(!showSkills));
     $('design-panel-skills').setAttribute('aria-pressed',String(showSkills));
     $('design-layers-panel').hidden=showSkills;
@@ -377,6 +399,7 @@ $('open-form').onsubmit=async event=>{
     attempt={id:++openSequence,fileKey,dispatched:false};
     pendingOpen=attempt;
     setTargetURL(url);
+    renderHTMLCopy();
     publishContext();
     await persistURL(url);
     if(disposed||pendingOpen!==attempt)return;
@@ -386,11 +409,12 @@ $('open-form').onsubmit=async event=>{
     }else{
       pendingOpen=null;
       publishContext();
+      renderHTMLCopy();
       await openExternal();
     }
     void poll();
   }catch(error){
-    if(attempt&&pendingOpen===attempt){pendingOpen=null;publishContext();}
+    if(attempt&&pendingOpen===attempt){pendingOpen=null;publishContext();renderHTMLCopy();}
     if(!attempt||attempt.id===openSequence)notice(error.message,true);
   }
 };
@@ -398,6 +422,62 @@ async function openExternal(){if(!state.ready)return;if(parent!==window&&state.n
 $('open-external').onclick=()=>void openExternal();$('placeholder-open').onclick=()=>void openExternal();$('connect-bridge').onclick=()=>showDialog('pair-dialog');$('plugin-folder').onclick=()=>showDialog('pair-dialog');$('reveal-plugin').onclick=()=>void hostRequest('revealBridgePlugin');
 $('create-pair').onclick=async()=>{const button=$('create-pair');button.disabled=true;try{if(!projectId)throw Error('请先打开一个本地项目，再配对目标文件。');const result=await api(bridge('pair'),{method:'POST',body:JSON.stringify({action:'create',projectId})});$('pair-code').textContent=result.code;$('pair-expiry').textContent='有效期至 '+new Date(result.expiresAt).toLocaleTimeString();if(result.pluginDirectory)$('plugin-directory').value=result.pluginDirectory;}catch(error){notice(error.message,true);}finally{button.disabled=false;}};
 $('refresh-selection').onclick=()=>{void poll();void syncNativeLink(true);};$('session-select').onchange=()=>{state.sessionId=$('session-select').value;activePairingId='';void poll();};
+function htmlCopyStatus(message,error=false){
+  clearTimeout(htmlCopyStatusTimer);
+  const status=$('figma-html-status');
+  status.textContent=message;
+  status.dataset.error=String(error);
+  status.hidden=!message;
+  if(message)htmlCopyStatusTimer=setTimeout(()=>{status.hidden=true;},error?12000:8000);
+}
+async function copyFigmaHTML(){
+  const target=htmlCopyTarget();
+  if(!target||htmlCopy)return;
+  const operation={controller:new AbortController(),key:JSON.stringify(target)};
+  htmlCopy=operation;
+  htmlCopyStatus('');
+  renderHTMLCopy();
+  const stillSelected=()=>!operation.controller.signal.aborted&&JSON.stringify(htmlCopyTarget())===operation.key;
+  try{
+    const signal=AbortSignal.any([operation.controller.signal,AbortSignal.timeout(45000)]);
+    const result=await api('/__local/figma/export-html?'+query(),{
+      method:'POST',body:JSON.stringify(target),signal,
+    });
+    if(!stillSelected())return;
+    if(result.fileKey!==target.fileKey||result.nodeId!==target.nodeId||typeof result.html!=='string'||!result.html.trim()){
+      throw Error('Figma 未返回当前图层的 HTML。');
+    }
+    const warnings=Array.isArray(result.warnings)?result.warnings.filter(item=>typeof item==='string').slice(0,3).join(' '):'';
+    try{
+      await navigator.clipboard.writeText(result.html);
+      htmlCopyStatus(['已复制 HTML。',warnings].filter(Boolean).join(' '));
+    }catch{
+      if(!stillSelected())return;
+      const source=$('figma-html-source');
+      source.value=result.html;
+      $('figma-html-feedback').textContent=['HTML 已生成，可手动复制。',warnings].filter(Boolean).join(' ');
+      if(await showDialog('figma-html-dialog'))source.select();
+    }
+  }catch(error){
+    if(stillSelected())htmlCopyStatus(error.name==='TimeoutError'?'导出 HTML 超时，请重新试一次。':error.message,true);
+  }finally{
+    htmlCopy=null;
+    if(!disposed)renderHTMLCopy();
+  }
+}
+$('copy-figma-html').onclick=copyFigmaHTML;
+$('figma-html-dialog').onclose=()=>{$('figma-html-source').value='';};
+$('copy-figma-html-manually').onclick=async()=>{
+  const source=$('figma-html-source');
+  try{
+    await navigator.clipboard.writeText(source.value);
+    $('figma-html-dialog').close();
+    htmlCopyStatus('已复制 HTML。');
+  }catch{
+    source.select();
+    $('figma-html-feedback').textContent='剪贴板不可用。代码已选中，请使用系统复制快捷键。';
+  }
+};
 async function openEdit(){state.snapshot=structuredClone(context());state.exportData=null;$('download-result').hidden=true;$('command-result').textContent='尚未执行操作';$('command-targets').textContent=state.snapshot.nodes.map(node=>node.name||node.id).join(' · ');const opened=await showDialog('edit-dialog');renderSelection();return opened;}
 $('edit-selection').onclick=openEdit;
 
@@ -482,7 +562,19 @@ async function initialize(){
   if(!disposed)state.phase='ready';
 }
 
-new ResizeObserver(()=>{if(directNative)void updateDirectHost();else emit('host-request',{action:'layout'});}).observe($('figma-native-host'));addEventListener('visibilitychange',()=>{if(document.hidden){if(directNative)void directNative.hide();else emit('host-request',{action:'hide'});}else if(!document.querySelector('dialog[open]'))void hostRequest('show');});addEventListener('pagehide',()=>{disposed=true;clearNativeLink();if(directNative)void directNative.hide();else emit('host-request',{action:'hide'});emit('context',{fileKey:'',sessionId:'',targetNodeIds:[]});});
+new ResizeObserver(()=>{if(directNative)void updateDirectHost();else emit('host-request',{action:'layout'});}).observe($('figma-native-host'));
+addEventListener('visibilitychange',()=>{
+  renderHTMLCopy();
+  if(document.hidden){if(directNative)void directNative.hide();else emit('host-request',{action:'hide'});}
+  else if(!document.querySelector('dialog[open]'))void hostRequest('show');
+});
+addEventListener('pagehide',()=>{
+  disposed=true;
+  htmlCopy?.controller.abort();
+  clearNativeLink();
+  if(directNative)void directNative.hide();else emit('host-request',{action:'hide'});
+  emit('context',{fileKey:'',sessionId:'',targetNodeIds:[]});
+});
 setInterval(()=>{
   if(document.hidden||!state.ready)return;
   const now=Date.now();

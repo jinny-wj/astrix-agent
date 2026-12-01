@@ -4,38 +4,59 @@ export function createHomeFigmaDraft({native,request,origin,navigate,isHome,onCh
   let draftURL=null,operation=null,phase='idle',message='',failed=false;
   const snapshot=()=>({phase,message,failed,canResume:Boolean(draftURL)});
   function status(next,notice,error=false){phase=next;message=notice;failed=error;onChange(snapshot());}
+  const owns=controller=>operation===controller&&!controller.signal.aborted&&isHome();
+  async function restore() {
+    if(typeof native.getPendingDraft!=='function'||operation||!isHome())return;
+    const controller=new AbortController();operation=controller;
+    status('restoring','正在检查是否有待打开的设计稿…');
+    try{
+      const pending=await native.getPendingDraft();
+      if(!owns(controller))return;
+      draftURL=pending?desktopFigmaDraftURL(pending):null;
+      status('idle',draftURL?'已在 Figma 创建，点击“继续打开”。':'');
+    }catch(error){
+      if(owns(controller))status('idle',error?.message||'未能检查待打开的设计稿，请重试。',true);
+    }finally{
+      if(operation===controller){operation=null;if(!isHome())status('idle','');}
+    }
+  }
   async function start() {
     if(operation||!isHome())return;
     const controller=new AbortController();operation=controller;
-    const active=()=>!controller.signal.aborted&&isHome();
     try{
       if(!draftURL){
         status('creating','正在 Figma 中新建设计稿…');
-        draftURL=desktopFigmaDraftURL(await native.createDraft());
+        const created=await native.createDraft();
+        if(!owns(controller))return;
+        draftURL=desktopFigmaDraftURL(created);
       }
-      if(!active())return;
+      if(!owns(controller))return;
       status('opening','设计稿已创建，正在 Astrix 打开…');
       const route=await bindDesktopFigmaDraft(draftURL,{request,origin,signal:AbortSignal.any([controller.signal,AbortSignal.timeout(15000)])});
-      if(!active())return;
+      if(!owns(controller))return;
       navigate(route);
       draftURL=null;
       status('idle','');
       return true;
     }catch(error){
-      if(!active())return;
+      if(!owns(controller))return;
       status('idle',draftURL?'设计稿已在 Figma 创建。点击“继续打开”重试。':error?.message||'暂时无法在 Figma 新建设计稿，请重试。',true);
     }finally{
-      operation=null;
-      if(!active())status('idle','');
+      if(operation===controller){operation=null;if(!isHome())status('idle','');}
     }
   }
-  return {snapshot,start,cancel(){operation?.abort();}};
+  return {snapshot,restore,start,cancel(){
+    if(!operation)return;
+    operation.abort();
+    operation=null;
+    status('idle','');
+  }};
 }
 
 export function installHomeFigmaCatalog({request=window.fetch.bind(window),navigate=url=>location.assign(url),now=()=>Date.now()}={}) {
   if(window.__astrixFigmaCatalogInstalled)return;
   window.__astrixFigmaCatalogInstalled=true;
-  let host=null,controls=null,latest=null,queued=false,active=true,opening=null,dialog=null,returnFocus=null;
+  let host=null,controls=null,latest=null,queued=false,active=true,wasHome=false,opening=null,dialog=null,returnFocus=null;
   const isHome=()=>['/','/home','/home/'].includes(location.pathname);
   const home=()=>isHome()&&document.visibilityState!=='hidden';
   const desktop=window.m0LocalDesktop?.isDesktop===true;
@@ -55,7 +76,8 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
     controls.create.disabled=pending;
     controls.grid.inert=pending;
     controls.notice.hidden=pending;
-    controls.create.textContent=state.phase==='creating'?'正在新建…':state.phase==='opening'?'正在打开…':state.canResume?'继续打开':'新建设计稿';
+    controls.create.textContent={restoring:'检查中…',creating:'正在新建…',opening:'正在打开…'}[state.phase]||
+      (state.canResume?'继续打开':'新建设计稿');
     controls.draftNotice.textContent=state.message;controls.draftNotice.dataset.kind=state.failed?'error':'info';
   }
   async function openFile(file,button){
@@ -140,17 +162,24 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
     controls.add.onclick=()=>{ensureDialog();returnFocus=controls.add;dialog.showModal();dialog.querySelector('input').focus();};
     render();void store.refresh({force:true});
   }
-  function reconcile(){queued=false;const next=document.querySelector('[data-astrix-figma-catalog]');if(next&&next!==host)mount(next);}
+  function syncDraftRoute(){
+    const atHome=active&&isHome();
+    if(atHome===wasHome)return;
+    wasHome=atHome;
+    if(atHome)void draft?.restore();
+    else draft?.cancel();
+  }
+  function reconcile(){queued=false;syncDraftRoute();const next=document.querySelector('[data-astrix-figma-catalog]');if(next&&next!==host)mount(next);}
   function schedule(){if(!queued){queued=true;requestAnimationFrame(reconcile);}}
   new MutationObserver(schedule).observe(document.body,{childList:true,subtree:true});
   const canRefresh=()=>active&&home()&&host?.isConnected&&!opening&&(!draft||draft.snapshot().phase==='idle');
   const passive=()=>{if(canRefresh())void store.refresh();};
   const returning=()=>{if(canRefresh())void store.refresh({force:figmaCatalogReturnNeedsRefresh(latest)});};
   addEventListener('astrix-figma-session',event=>{store.setSession(event.detail,{refresh:active&&home()&&Boolean(host?.isConnected)});});
-  addEventListener('focus',returning);document.addEventListener('visibilitychange',returning);addEventListener('popstate',schedule);
+  addEventListener('focus',returning);document.addEventListener('visibilitychange',returning);addEventListener('popstate',()=>{syncDraftRoute();schedule();});
   const poll=setInterval(passive,60000);
-  addEventListener('pagehide',()=>{active=false;store.cancel();opening?.controller.abort();opening=null;draft?.cancel();dialog?.close();});
-  addEventListener('pageshow',()=>{active=true;schedule();returning();});
+  addEventListener('pagehide',()=>{active=false;syncDraftRoute();store.cancel();opening?.controller.abort();opening=null;dialog?.close();});
+  addEventListener('pageshow',()=>{active=true;syncDraftRoute();schedule();returning();});
   reconcile();
   return {store,refresh:()=>store.refresh({force:true}),dispose(){active=false;clearInterval(poll);store.dispose();opening?.controller.abort();draft?.cancel();dialog?.remove();}};
 }

@@ -67,6 +67,52 @@ test('project file bindings persist through the project store and captured selec
   await assert.rejects(f.workspace.capture(1,live.captured),error=>error.status===409);await f.workspace.set(1,{url:'https://www.figma.com/design/'+OTHER});await assert.rejects(f.workspace.capture(1,{...live.captured,selectionRevision:next.revision}),error=>error.status===409);
 });
 
+test('native HTML export reads the bound Figma branch node and escapes real text without external requests',async t=>{
+  const f=await fixture(t);
+  await f.workspace.set(1,{url:'https://www.figma.com/design/MainFileKey123/branch/'+FILE+'/Fixture?node-id=1-2'});
+  const payload={source:'native-link',fileKey:FILE,nodeId:'1:2'};
+  const resolveNode=async(binding,nodeId)=>{
+    assert.equal(binding.fileKey,FILE);
+    assert.equal(nodeId,'1:2');
+    return {id:nodeId,name:'Export </title>',type:'FRAME',absoluteBoundingBox:{x:50,y:100,width:120,height:48},
+      fillGeometry:[{path:'M0 0 L120 0 L120 48 Z'}],
+      effects:[{type:'DROP_SHADOW'}],children:[{id:'1:3',name:'Quote " &',type:'TEXT',
+        fillGeometry:[{path:'M0 0 L98 0 L98 30 Z'}],
+        characters:'Figma <img src=https://example.invalid/> & 你好',absoluteBoundingBox:{x:62,y:106,width:98,height:30}}]};
+  };
+  const result=await f.workspace.exportHTML(1,payload,undefined,{resolveNode});
+  assert.equal(result.fileKey,FILE);
+  assert.equal(result.nodeId,'1:2');
+  assert.match(result.html,/^<!doctype html>/);
+  assert.match(result.html,/Content-Security-Policy/);
+  assert.match(result.html,/Figma &lt;img src=https:\/\/example.invalid\/&gt; &amp; 你好/);
+  assert.match(result.html,/translate\(12 6\)/);
+  assert.doesNotMatch(result.html,/<(?:script|img|iframe)\b/i);
+  assert.ok(result.warnings.some(warning=>/阴影/.test(warning)));
+  assert.deepEqual(await fs.readdir(f.projects[0].projectPath),[]);
+  await assert.rejects(f.workspace.exportHTML(1,{...payload,nodeId:'1:3'},undefined,{resolveNode}),error=>error.status===409);
+  await assert.rejects(f.workspace.exportHTML(1,{...payload,fileKey:'MainFileKey123'},undefined,{resolveNode}),error=>error.status===409);
+  await assert.rejects(f.workspace.exportHTML(1,{...payload,projectId:2},undefined,{resolveNode}),error=>error.status===409);
+  await assert.rejects(f.workspace.exportHTML(1,payload,undefined,{resolveNode:async(...args)=>{
+    const node=await resolveNode(...args);
+    await f.workspace.set(1,{url:'https://www.figma.com/design/'+FILE+'/Fixture?node-id=1-3'});
+    return node;
+  }}),error=>error.status===409);
+});
+
+test('Bridge HTML export verifies the plugin schema and keeps a rendered PNG inline',async t=>{
+  const f=await fixture(t),live=await f.connect({node:'frame',image:true});
+  const payload={source:'bridge',...live.captured,nodeId:live.plugin.frame.id};
+  const result=await pumpUi(live.ui,f.workspace.exportHTML(1,payload));
+  assert.equal(result.fileKey,FILE);
+  assert.equal(result.nodeId,live.plugin.frame.id);
+  assert.match(result.html,/<image href="data:image\/png;base64,iVBORw0KGgo/);
+  assert.ok(result.warnings.some(warning=>/真实 Figma PNG/.test(warning)));
+  assert.deepEqual(await fs.readdir(f.projects[0].projectPath),[]);
+  assert.equal(live.ui.errors.length,0);
+  await assert.rejects(f.workspace.exportHTML(1,{...payload,selectionRevision:0}),error=>error.status===409);
+});
+
 test('actual plugin schema export runs the recovered KRN generator and saves matching PNG bytes and SHA in only its project',async t=>{
   const f=await fixture(t),live=await f.connect({node:'frame',image:true}),generation=f.request('/generate?projectId=1',{...live.captured,nodeId:'1:2'});const response=await pumpUi(live.ui,generation);assert.equal(response.status,200,JSON.stringify(response.data));const value=response.data;
   assert.equal(value.engine,'recovered-original-krn');assert.equal(value.fileKey,FILE);assert.equal(value.assets.length,1);assert.equal(value.projectId,1);assert.equal(value.assets[0].path,value.directory+'/assets/figma-1-2.png');

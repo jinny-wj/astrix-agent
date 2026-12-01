@@ -9,7 +9,7 @@ import {
   readLayersTool,
 } from '../../../网页端/workbench/server/figma-native-scene.mjs';
 
-function fixture(){
+function fixture({accept=()=>true}={}){
   const page={id:'1:1',name:'Design',type:'PAGE',children:[]};
   const frame={id:'1:2',name:'Card',type:'FRAME',parent:page,children:[],x:8,y:12,width:120,height:88,rotation:0,
     layoutMode:'NONE',layoutWrap:'NO_WRAP',itemSpacing:0,paddingLeft:0,primaryAxisAlignItems:'MIN',
@@ -32,7 +32,13 @@ function fixture(){
   };
   const fig={
     get(id){return {set(properties){written.push({id,properties});}};},
-    async done(){for(const {id,properties} of written)Object.assign(byId.get(id),properties);},
+    async done(){
+      for(const {id,properties} of written){
+        for(const [field,value] of Object.entries(properties)){
+          if(accept(id,field))byId.get(id)[field]=value;
+        }
+      }
+    },
   };
   const run=plan=>new (Object.getPrototypeOf(async function(){}).constructor)('figma','$fig',plan.code)(figma,fig);
   return {page,frame,text,button,fonts,figma,loaded,written,run};
@@ -121,6 +127,29 @@ test('a single subtree batch confirms and writes two native children with differ
   assert.deepEqual(f.written.map(entry=>entry.id),[f.text.id,f.button.id]);
   assert.equal(f.text.fontSize,24);
   assert.equal(f.button.cornerRadius,12);
+});
+
+test('a subtree receipt keeps only confirmed properties and reports missing or mismatched results',async()=>{
+  const f=fixture({accept:(id,field)=>id==='1:4'&&field==='fontSize'});
+  const plan=prepareFigmaSubtreeEdit({updates:[
+    {nodeId:f.text.id,fontSize:24,lineHeight:28},{nodeId:f.button.id,cornerRadius:12},
+  ]},f.frame,new Map([[f.text.id,f.text],[f.button.id,f.button]]));
+  const receipt=await f.run(plan);
+  const expected={
+    rootNodeId:f.frame.id,updates:[],status:'partial',unconfirmed:[
+      {nodeId:f.text.id,name:'Heading',confirmedProperties:['字号'],unconfirmedProperties:['行高（像素）']},
+      {nodeId:f.button.id,name:'Button',confirmedProperties:[],unconfirmedProperties:['圆角']},
+    ],
+  };
+  assert.equal(f.text.fontSize,24);
+  assert.deepEqual(f.text.lineHeight,{unit:'AUTO'});
+  assert.equal(f.button.cornerRadius,8);
+  assert.deepEqual(plan.verify(receipt),expected);
+  assert.deepEqual(plan.verify({...receipt,results:[receipt.results[0]]}),expected);
+  const wrongType={...receipt.results[0],type:'FRAME'};
+  assert.equal(plan.verify({...receipt,results:[wrongType]}).status,'unconfirmed');
+  assert.throws(()=>plan.verify({...receipt,results:[receipt.results[0],receipt.results[0]]}),/未确认这批/);
+  assert.throws(()=>plan.verify({...receipt,rootId:'2:1'}),/未确认这批/);
 });
 
 test('a child moved or locked before dispatch rejects the entire subtree batch before changes',async()=>{

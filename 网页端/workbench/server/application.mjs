@@ -63,8 +63,9 @@ const figmaCatalogOpen=createFigmaCatalogOpen({api,workspace:figmaWorkspace,reso
 const setFigmaCatalogResolver=resolver=>{if(typeof resolver!=='function')throw new TypeError('Figma catalog resolver must be a function');resolveFigmaCatalogFile=resolver;};
 let resolveFigmaNode=options.resolveFigmaNode;
 const setFigmaNodeResolver=resolver=>{if(typeof resolver!=='function')throw new TypeError('Figma node resolver must be a function');resolveFigmaNode=resolver;};
-const figmaNodeReader=(req,res)=>typeof resolveFigmaNode==='function'?(binding,nodeId)=>resolveFigmaNode(req,res,binding.fileKey,nodeId,{
+const figmaNodeReader=(req,res,{fullNode=false}={})=>typeof resolveFigmaNode==='function'?(binding,nodeId,signal)=>resolveFigmaNode(req,res,binding.fileKey,nodeId,{
   expectedAccountId:api.findProject(binding.projectId)?.figmaAccountId,
+  ...(fullNode&&{fullNode:true,signal}),
 }):undefined;
 const collaboration=createCanvasCollaboration({dataDir,resolveWorkspace:canvas.target,readCanvas:canvas.read,transactCanvas:canvas.transact,subscribeCanvas:canvas.subscribe,staticDir:path.join(publicRoot,'local-canvas')});
 const designCloud=createDesignCloud({dataDir,resolveWorkspace:canvas.target,readCanvas:canvas.read,saveCanvas:canvas.save});
@@ -170,6 +171,28 @@ async function handle(req,res) {
     if(url.pathname==='/__local/figma/metadata'){
       if(req.method!=='GET')return json(res,{error:'Method not allowed'},405);
       return json(res,await figmaWorkspace.metadata(url.searchParams.get('projectId')));
+    }
+    if(url.pathname==='/__local/figma/export-html'){
+      if(req.method!=='POST')return json(res,{error:'Method not allowed'},405);
+      const projectId=url.searchParams.get('projectId');
+      if(!projectId||url.searchParams.getAll('projectId').length!==1)return json(res,{error:'请明确选择要导出 HTML 的项目'},400);
+      const abort=new AbortController(),onClose=()=>{if(!res.writableEnded)abort.abort();};
+      const timer=setTimeout(()=>abort.abort(Object.assign(new Error('读取 Figma 图层超时，请稍后重试'),{status:504})),20000);
+      let rejectAborted;
+      const onAbort=()=>rejectAborted(abort.signal.reason);
+      const interrupted=new Promise((_,reject)=>{rejectAborted=reject;abort.signal.addEventListener('abort',onAbort,{once:true});});
+      res.once('close',onClose);
+      try{
+        const result=await Promise.race([
+          figmaWorkspace.exportHTML(projectId,body,abort.signal,{resolveNode:figmaNodeReader(req,res,{fullNode:true})}),
+          interrupted,
+        ]);
+        if(!res.destroyed)return json(res,result);
+      }finally{
+        clearTimeout(timer);
+        abort.signal.removeEventListener('abort',onAbort);
+        res.removeListener('close',onClose);
+      }
     }
     if(url.pathname==='/__local/figma/generate'){
       if(req.method!=='POST')return json(res,{error:'Method not allowed'},405);

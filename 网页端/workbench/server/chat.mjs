@@ -214,6 +214,7 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
     const send=data=>{messageEvents.push(data);if(!res.destroyed)res.write(`data: ${JSON.stringify(data)}\n\n`);};
     const chunk={chunkDetailId:'local-'+messageId,chunkDetailSessionId:sessionId,chunkDetailMessageId:messageId};
     let streamedText='';
+    let figmaBatchReport='';
     const onText=delta=>{streamedText+=delta;send({type:'TEXT_MESSAGE_CONTENT',messageId,delta,...chunk});};
     send({type:'RUN_STARTED',threadId:sessionId,runId});
     send({type:'TEXT_MESSAGE_START',messageId,role:'assistant',...chunk});
@@ -244,10 +245,19 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
         text=await respond(resolvedTaskPrompt(record.task),history,tool=>send({type:'CUSTOM',name:'local-tool',value:tool}),controller.signal,{
           sessionId,workspace,projectId:record.projectId,figmaContext:record.task.context.figmaContext,figmaReadPreview,
           figmaImageIds:record.task.context.figmaImageIds,confirmFigmaWrite,onText,
-          onFigmaWrite:value=>send({type:'CUSTOM',name:'local-figma-written',value}),
+          onFigmaWrite:value=>{
+            if(value.status==='partial'||value.status==='unconfirmed')figmaBatchReport=value.message;
+            if(value.status!=='unconfirmed')send({type:'CUSTOM',name:'local-figma-written',value:{
+              projectId:value.projectId,fileKey:value.fileKey,nodeId:value.nodeId,
+            }});
+          },
           workflow:record.task.context.workflow,onStep:step=>send({type:'CUSTOM',name:'local-workflow',value:step}),
         });
         controller.signal.throwIfAborted();record.status='completed';
+      }
+      if(figmaBatchReport){
+        if(streamedText&&!streamedText.includes(figmaBatchReport))onText('\n\n'+figmaBatchReport);
+        if(!text.includes(figmaBatchReport))text=[text,figmaBatchReport].filter(Boolean).join('\n\n');
       }
       if(!streamedText)for(const delta of text.match(/.{1,48}/gs)||[]) onText(delta);
       send({type:'TEXT_MESSAGE_END',messageId,...chunk});
@@ -263,7 +273,9 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
     } catch(error) {
       const cancelled=controller.signal.aborted&&controller.signal.reason?.code==='USER_CANCELLED';
       record.status=cancelled?'cancelled':controller.signal.aborted?'interrupted':'error';
-      record.error=cancelled?'任务已停止':controller.signal.aborted?'连接或服务已中断，任务上下文已保留。请查看实际执行结果后继续。':error.message;conversations.write(record);
+      record.error=cancelled?'任务已停止':controller.signal.aborted?'连接或服务已中断，任务上下文已保留。请查看实际执行结果后继续。':error.message;
+      if(figmaBatchReport)record.error+='\n\n'+figmaBatchReport;
+      conversations.write(record);
       send({type:'CUSTOM',name:'local-conversation',value:conversationSnapshot(record)});
       send({type:'RUN_ERROR',message:record.error,code:'LOCAL_MODEL_ERROR'});
       if(turn.requestId){Object.assign(record.requests.find(item=>item.id===turn.requestId),{state:'error',events:messageEvents});conversations.write(record);}
