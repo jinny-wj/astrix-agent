@@ -130,9 +130,12 @@ export function knownMissingQuestions(task){
   const hasSource=hasSelection||Boolean(context.figmaImageIds?.length)||containsImage(context.attachmentContext)||/https?:\/\/|\.(png|jpe?g|webp|svg)\b/.test(source+'\n'+answers);
   // Defaults are sufficient for resource sizes; do not ask for optional preferences.
   if(/资源位|主视觉.*延展|KV.*延展/i.test(source)&&!hasSource)return [{id:'source',prompt:'请提供要延展的原始主视觉图片，或在 Figma 中选中源画板。',required:true}];
-  const creatingOnPage=context.figmaContext?.targetKind==='page'&&/(新建|创建|新增|生成|制作|绘制|放入|放到|放置|导入|插入|加到)/.test(source)&&
-    !/(所选|选中|已有|现有|这个画框|这个图层)/.test(source);
-  if(/(?:把|将|修改|更改|改成|设为|调整)/.test(source)&&/Figma|图层|选中/.test(source)&&!hasSelection&&!creatingOnPage)return [{id:'selection',prompt:'请在已连接的 Figma 中选中要操作的图层，再回答“已选中”。',required:true}];
+  const onPage=context.figmaContext?.targetKind==='page';
+  const creatingOnPage=onPage&&/(新建|创建|新增|添加|生成|做一[个套]|制作|绘制|放入|放到|放置|导入|插入|加到)/.test(source)&&
+    !/(选中的|所选|这个画框|这个图层|替换|(?:修改|调整|重命名).{0,10}(?:已有|现有))/.test(source);
+  const editingDesignSystem=onPage&&context.figmaContext.source==='native-link'&&/(变量|样式|设计令牌|设计系统)/.test(source)&&
+    !/(选中的|所选|这个画框|这个图层|(?:绑定|应用).{0,20}(?:图层|选区))/.test(source);
+  if(/(?:把|将|修改|更改|改成|设为|调整)/.test(source)&&/Figma|图层|选中/.test(source)&&!hasSelection&&!creatingOnPage&&!editingDesignSystem)return [{id:'selection',prompt:'请在已连接的 Figma 中选中要操作的图层，再回答“已选中”。',required:true}];
   if(/战报/.test(source)&&!/\b(?:302[6-9]|303[0-5]|303[78]|000[1-8])\b/.test(source+'\n'+answers)&&!hasSource)return [{id:'template',prompt:'请提供战报模板编号、模板图片，或选中已有战报画板。',required:true}];
   return [];
 }

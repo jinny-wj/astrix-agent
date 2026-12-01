@@ -9,7 +9,7 @@ import {createModelConfig,modelCompletion} from './model.mjs';
 import {getCodexCliStatus} from './codex-cli.mjs';
 import {createFiles} from './files.mjs';
 import {createChatService} from './chat.mjs';
-import {createChatImageStore,maxChatImageBytes} from './chat-images.mjs';
+import {createChatImageStore,isChatImageType,maxChatImageBytes} from './chat-images.mjs';
 import {handleSkills} from './skills.mjs';
 import {createPreview} from './preview.mjs';
 import {createCanvasService} from './canvas.mjs';
@@ -113,12 +113,13 @@ async function handle(req,res) {
         if(req.method!=='GET')return json(res,{error:'Method not allowed'},405);
         const image=await chatImages.readImage(projectId,id);
         if(!image)return json(res,{error:'此项目中没有这张图片'},404);
-        res.writeHead(200,{'content-type':image.contentType,'content-length':image.size,'cache-control':'private, no-store','cross-origin-resource-policy':'same-origin'});
+        res.writeHead(200,{'content-type':image.contentType,'content-length':image.size,'cache-control':'private, no-store','cross-origin-resource-policy':'same-origin',
+          ...(image.contentType==='image/svg+xml'&&{'content-security-policy':"default-src 'none'; style-src 'unsafe-inline'; sandbox"})});
         return res.end(image.bytes);
       }
       if(req.method!=='POST')return json(res,{error:'Method not allowed'},405);
       const contentType=req.headers['content-type'];
-      if(!['image/png','image/jpeg'].includes(contentType))return json(res,{error:'请选择 PNG 或 JPG 图片'},415);
+      if(!isChatImageType(contentType))return json(res,{error:'请选择 PNG、JPG、SVG 或静态 WebP 图片'},415);
       let name;
       try{name=decodeURIComponent(req.headers['x-astrix-file-name']||'');}
       catch{return json(res,{error:'图片文件名无效'},400);}

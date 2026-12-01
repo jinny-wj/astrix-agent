@@ -167,8 +167,8 @@
   Object.defineProperty(window,'__astrixUploadChatImage',{value:async(fileName,file,contentType)=>{
     const projectId=new URLSearchParams(location.search).get('id');
     if(!projectId||!window.__astrixFigmaChatView()?.canAttachImage)throw new Error('请先打开要添加图片的 Figma 稿件。');
-    if(!(file instanceof Blob)||!['image/png','image/jpeg'].includes(contentType))
-      throw new Error('请选择 JPG 或 PNG 图片。');
+    if(!(file instanceof Blob)||!['image/png','image/jpeg','image/svg+xml','image/webp'].includes(contentType))
+      throw new Error('请选择 JPG、PNG、SVG 或静态 WebP 图片。');
     if(!file.size||file.size>3*1024*1024)throw new Error('单张图片须大于 0 且不超过 3 MB。');
     const response=await nativeFetch('/__local/chat-images?'+new URLSearchParams({projectId}),{
       method:'POST',credentials:'same-origin',headers:{'content-type':contentType,

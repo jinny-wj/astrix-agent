@@ -111,14 +111,40 @@ test('an empty official Figma page exposes image placement only for current atta
   assert.equal(context.pageId,'1:2');
   const options={projectId:1,context,allowWrite:true,canWrite:()=>true};
   const noImage=await f.agent.createScope(options);
-  assert.deepEqual(noImage.tools.map(tool=>tool.function.name),['figma_get_context']);
+  const pageTools=['figma_get_context','figma_read_layers','figma_get_design_system','figma_create_layout','figma_update_design_system'];
+  assert.deepEqual(noImage.tools.map(tool=>tool.function.name),pageTools);
   const attached=[{id:'fixture-image',name:'Fixture.png',contentType:'image/png'}];
   const scope=await f.agent.createScope({...options,images:attached});
-  assert.deepEqual(scope.tools.map(tool=>tool.function.name),['figma_get_context','figma_place_image']);
+  assert.deepEqual(scope.tools.map(tool=>tool.function.name),[...pageTools,'figma_place_image']);
   assert.deepEqual((await scope.call('figma_get_context')).images,attached);
   await assert.rejects(scope.call('figma_place_image',{imageId:'another-image'}),/当前任务/);
   await assert.rejects(scope.forRole(true).call('figma_place_image',{imageId:attached[0].id}),/未授权/);
   await assert.rejects(f.agent.createScope({...options,context:{...context,targetKind:'selection',targetNodeIds:[context.pageId]}}),/无法验证/);
+});
+
+test('native page layout checks an explicit confirmation, the live target and the Figma receipt',async()=>{
+  const f=fixture();
+  f.node.type='PAGE';
+  const context=await f.agent.inspect(1,'1:2');
+  const originalUse=f.mcp.use;
+  let writes=0;
+  f.mcp.use=async request=>{
+    if(!request.description.includes('原生图层'))return originalUse(request);
+    await request.beforeCall();
+    writes++;
+    return {rootParentId:'1:2',nodes:[{id:'4:1',parentId:'1:2',type:'FRAME',name:'Native card'}]};
+  };
+  const approvals=[];
+  const scope=await f.agent.createScope({projectId:1,context,allowWrite:true,
+    canWrite:()=>true,confirmWrite:async details=>approvals.push(details)});
+  const args={destination:'page',nodes:[{type:'FRAME',name:'Native card',width:120,height:80}]};
+  await assert.rejects(scope.forRole(true).call('figma_create_layout',args),/未授权/);
+  assert.deepEqual((await scope.call('figma_create_layout',args)).data.nodes.map(node=>node.id),['4:1']);
+  await scope.call('figma_create_layout',args);
+  assert.equal(writes,1);
+  assert.match(approvals[0].targets[0].changes.join(' '),/Native card/);
+  f.select('1-3');
+  await assert.rejects(scope.call('figma_create_layout',args),/链接已变化/);
 });
 
 test('the linked image can resize without re-uploading and keeps its aspect ratio for one dimension',async()=>{

@@ -1,3 +1,5 @@
+import {staticWebpDimensions} from './figma-webp.mjs';
+
 const NODE_ID=/^\d+:\d+$/;
 const IMAGE_HASH=/^[a-f\d]{40}$/i;
 const UPLOAD_PATH=/^\/mcp\/upload\/[A-Za-z0-9_-]{1,256}\/submit$/;
@@ -12,30 +14,34 @@ function fail(message,status=409,code='FIGMA_IMAGE_UPLOAD_FAILED'){
   return Object.assign(new Error(message),{status,code});
 }
 
-function checkedBytes(asset){
+function checkAsset(asset){
+  if(asset?.contentType==='image/webp'){
+    const dimensions=asset?.bytes?.length<=MAX_ASSET_BYTES&&staticWebpDimensions(asset.bytes);
+    if(!dimensions)throw fail('请使用格式有效且不超过 10 MB 的静态 WebP。',400,'FIGMA_IMAGE_INVALID_ASSET');
+    return dimensions;
+  }
   const signature=asset?.contentType==='image/png'?pngSignature:
     asset?.contentType==='image/jpeg'?jpegSignature:null;
   if(!signature||!(asset?.bytes instanceof Uint8Array)||asset.bytes.length<=signature.length||
     asset.bytes.length>MAX_ASSET_BYTES||!signature.every((value,index)=>asset.bytes[index]===value)){
-    throw fail('请使用格式有效且不超过 10 MB 的 PNG 或 JPEG 图片。',400,'FIGMA_IMAGE_INVALID_ASSET');
+    throw fail('请使用格式有效且不超过 10 MB 的 PNG、JPEG 或静态 WebP 图片。',400,'FIGMA_IMAGE_INVALID_ASSET');
   }
-  return asset.bytes;
 }
 
 function uploadURL(descriptor,nodeId,pageId){
   if(!Array.isArray(descriptor?.uploads)||descriptor.uploads.length!==1){
-    throw fail('Figma 没有返回单个图片上传地址。',502);
+    throw fail('Figma 没有返回单个素材上传地址。',502);
   }
   const [upload]=descriptor.uploads;
-  if((upload?.targetNodeId??null)!==(nodeId??null))throw fail('Figma 返回的图片上传目标与当前画布不一致。',502);
+  if((upload?.targetNodeId??null)!==(nodeId??null))throw fail('Figma 返回的素材上传目标与当前画布不一致。',502);
   let url;
   try{url=new URL(upload?.submitUrl);}catch{}
   if(url?.origin!=='https://mcp.figma.com'||url.username||url.password||url.hash||!UPLOAD_PATH.test(url.pathname)){
-    throw fail('Figma 返回了无法验证的图片上传地址。',502);
+    throw fail('Figma 返回了无法验证的素材上传地址。',502);
   }
   const pages=url.searchParams.getAll('currentPageId');
   if((!nodeId&&!pages.length)||pages.length>1||(pages.length&&pages[0]!==pageId)){
-    throw fail('Figma 返回的图片上传页面与当前画布不一致。',502);
+    throw fail('Figma 返回的素材上传页面与当前画布不一致。',502);
   }
   return url;
 }
@@ -43,10 +49,10 @@ function uploadURL(descriptor,nodeId,pageId){
 async function uploadReceipt(response){
   if(!response.ok){
     await response.body?.cancel().catch(()=>{});
-    throw fail('Figma 未接收图片（HTTP '+response.status+'）。',502);
+    throw fail('Figma 未接收素材（HTTP '+response.status+'）。',502);
   }
   const reader=response.body?.getReader();
-  if(!reader)throw fail('Figma 没有返回图片写入回执。',502);
+  if(!reader)throw fail('Figma 没有返回素材写入回执。',502);
   const chunks=[];
   let size=0;
   try{
@@ -56,17 +62,45 @@ async function uploadReceipt(response){
       size+=value.byteLength;
       if(size>MAX_RECEIPT_BYTES){
         await reader.cancel().catch(()=>{});
-        throw fail('Figma 图片写入回执超过大小限制。',502);
+        throw fail('Figma 素材写入回执超过大小限制。',502);
       }
       chunks.push(value);
     }
   }finally{reader.releaseLock();}
   let receipt;
   try{receipt=JSON.parse(Buffer.concat(chunks,size).toString('utf8'));}catch{}
-  if(!IMAGE_HASH.test(receipt?.imageHash||'')||receipt.error||receipt.success===false){
-    throw fail('Figma 没有返回有效的图片写入回执。',502);
+  if(!receipt||typeof receipt!=='object'||Array.isArray(receipt)||receipt.error||receipt.success===false){
+    throw fail('Figma 没有返回有效的素材写入回执。',502);
   }
   return receipt;
+}
+
+export async function uploadFigmaAsset({mcp,fileKey,pageId,nodeId,scaleMode,asset,beforeCall,signal,fetcher=globalThis.fetch}){
+  await beforeCall?.();
+  signal?.throwIfAborted();
+  const descriptor=await mcp.prepareAssetUpload({fileKey,currentPageId:pageId,signal,
+    ...(nodeId&&{nodeId}),...(scaleMode&&{scaleMode})});
+  const url=uploadURL(descriptor,nodeId,pageId);
+  await beforeCall?.();
+  signal?.throwIfAborted();
+
+  const timeout=AbortSignal.timeout(60000);
+  const uploadSignal=signal?AbortSignal.any([signal,timeout]):timeout;
+  try{
+    const response=await fetcher(url,{method:'POST',body:asset.bytes,headers:{'content-type':asset.contentType},
+      credentials:'omit',redirect:'error',signal:uploadSignal});
+    return await uploadReceipt(response);
+  }catch(error){
+    signal?.throwIfAborted();
+    if(error.code==='FIGMA_IMAGE_UPLOAD_FAILED')throw error;
+    if(timeout.aborted)throw fail('等待 Figma 素材写入回执超时，请先核对原稿。',504);
+    throw fail('无法确认素材是否写入 Figma，请先核对原稿再试。',502);
+  }
+}
+
+export function placedFigmaAssetId(receipt){
+  const nodeId=receipt.placedOnNodeId??receipt.nodeId??receipt.placement?.nodeId;
+  return typeof nodeId==='string'?nodeId.replace('-',':'):undefined;
 }
 
 function targetScript(target){
@@ -128,7 +162,7 @@ return {id:node.id,type:node.type,name:node.name,width:node.width,height:node.he
 }
 
 export async function writeFigmaImage({mcp,fileKey,node,asset,beforeCall,signal,fetcher=globalThis.fetch}){
-  const bytes=checkedBytes(asset);
+  const imageSize=checkAsset(asset);
   if(!NODE_ID.test(node?.id||'')||typeof node.type!=='string')throw fail('请重新选择 Figma 页面或图层。');
   const target=await mcp.use({fileKey,code:targetScript(node),signal,skillNames:readSkill,
     description:'核对图片要放入的 Figma 页面或图层'});
@@ -140,30 +174,10 @@ export async function writeFigmaImage({mcp,fileKey,node,asset,beforeCall,signal,
   const oldPaint=target.paint;
   const scaleMode=['FIT','TILE'].includes(oldPaint?.scaleMode)?oldPaint.scaleMode:'FILL';
 
-  await beforeCall?.();
-  signal?.throwIfAborted();
-  const descriptor=await mcp.prepareAssetUpload({fileKey,currentPageId:target.pageId,scaleMode,signal,
-    ...(selected&&{nodeId:node.id})});
-  const url=uploadURL(descriptor,selected?node.id:undefined,target.pageId);
-  await beforeCall?.();
-  signal?.throwIfAborted();
-
-  const timeout=AbortSignal.timeout(60000);
-  const uploadSignal=signal?AbortSignal.any([signal,timeout]):timeout;
-  let receipt;
-  try{
-    const response=await fetcher(url,{method:'POST',body:bytes,headers:{'content-type':asset.contentType},
-      credentials:'omit',redirect:'error',signal:uploadSignal});
-    receipt=await uploadReceipt(response);
-  }catch(error){
-    signal?.throwIfAborted();
-    if(error.code==='FIGMA_IMAGE_UPLOAD_FAILED')throw error;
-    if(timeout.aborted)throw fail('等待 Figma 图片写入回执超时，请先核对原稿。',504);
-    throw fail('无法确认图片是否写入 Figma，请先核对原稿再试。',502);
-  }
-
-  const placedNode=receipt.placedOnNodeId??receipt.nodeId??receipt.placement?.nodeId;
-  const placedId=typeof placedNode==='string'?placedNode.replace('-',':'):undefined;
+  const receipt=await uploadFigmaAsset({mcp,fileKey,pageId:target.pageId,nodeId:selected?node.id:undefined,
+    scaleMode,asset,beforeCall,signal,fetcher});
+  if(!IMAGE_HASH.test(receipt.imageHash||''))throw fail('Figma 没有返回有效的图片写入回执。',502);
+  const placedId=placedFigmaAssetId(receipt);
   if((placedId!==undefined&&selected&&placedId!==node.id)||(!selected&&!NODE_ID.test(placedId||''))){
     throw fail('Figma 没有确认图片写入预期的图层，请核对原稿。',502);
   }
@@ -174,7 +188,8 @@ export async function writeFigmaImage({mcp,fileKey,node,asset,beforeCall,signal,
     description:'核对 Figma 图片回执及目标图层',
     beforeCall:oldPaint?beforeCall:undefined,
     code:verificationScript({id,pageId:target.pageId,type:selected?node.type:undefined,
-      width:target.width,height:target.height,previousPaint:oldPaint,imageHash:receipt.imageHash,scaleMode}),
+      width:target.width??imageSize?.width,height:target.height??imageSize?.height,
+      previousPaint:oldPaint,imageHash:receipt.imageHash,scaleMode}),
   });
   if(verification?.applied!==true||verification.id!==id||verification.imageHash!==receipt.imageHash){
     throw fail('Figma 已返回图片回执，但无法核对目标图层及填充设置，请先核对原稿。',502);

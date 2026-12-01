@@ -20,7 +20,7 @@ test('Design chat can stage an original image while checking a draft and send on
     fetch:async(url,options)=>{
       calls.push({url,options});
       return url==='/__local/chat-images?projectId=12'
-        ? Response.json({id:'local_demo-123',url:imageUrl,name:'照片.png',contentType:'image/png',size:3})
+        ? Response.json({id:'local_demo-123',url:imageUrl,name:'附件',contentType:options.headers['content-type'],size:options.body.size})
         : Response.json({});
     },
   };
@@ -40,13 +40,19 @@ test('Design chat can stage an original image while checking a draft and send on
   await assert.rejects(window.__astrixUploadChatImage('照片.png',file,file.type),/请先打开/);
   window.setTestFigmaContext(null,frame,{fileOpen:true,checkingNative:true});
   assert.equal(window.__astrixFigmaChatView().canAttachImage,true);
-  await assert.rejects(window.__astrixUploadChatImage('不支持.webp',file,'image/webp'),/JPG 或 PNG/);
+  await assert.rejects(window.__astrixUploadChatImage('文件.pdf',file,'application/pdf'),/静态 WebP/);
   assert.equal(await window.__astrixUploadChatImage('照片.png',file,file.type),imageUrl);
   const upload=calls.at(-1);
   assert.equal(upload.url,'/__local/chat-images?projectId=12');
   assert.equal(upload.options.body,file);
   assert.equal(upload.options.headers['content-type'],'image/png');
   assert.equal(decodeURIComponent(upload.options.headers['x-astrix-file-name']),'照片.png');
+  for(const [fileName,contentType] of [['矢量.svg','image/svg+xml'],['照片.webp','image/webp']]){
+    const attachment=new Blob(['附件'],{type:contentType});
+    assert.equal(await window.__astrixUploadChatImage(fileName,attachment,contentType),imageUrl);
+    assert.equal(calls.at(-1).options.body,attachment);
+    assert.equal(calls.at(-1).options.headers['content-type'],contentType);
+  }
 
   window.setTestFigmaContext({
     source:'native-link',projectId:12,fileKey:'realFile',url:'https://www.figma.com/design/realFile/Draft?node-id=0-1',

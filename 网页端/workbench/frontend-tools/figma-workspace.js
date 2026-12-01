@@ -167,7 +167,7 @@ function renderSelection(){
     :linkedNode?'已引用链接中的 Figma 图层':linkedPage?'已连接当前 Figma 页面':nativeProbe?.checking?'正在核对 Figma 图层链接':nativeProbe?.error?'当前图层联动未就绪':'当前稿件未连接写入插件';
   $('selection-summary').textContent=state.online?(nodes.map(node=>node.name||node.id||node.nodeId).join(' · ')||'请在真实 Figma 中选择要操作的图层。')
     :linkedNode?[linkedNode.name||linkedNode.id,readOnlyLink&&nativeProbe.context.writeMessage].filter(Boolean).join(' · '):
-      linkedPage?'在右侧上传图片并发送放置请求。':nativeProbe?.checking?'核对后会显示页面或图层名称。':nativeProbe?.error||'在目标文件运行插件并输入一次性配对码。';
+      linkedPage?'在右侧聊天中创建画框、图层和组件，或导入图片与 SVG。':nativeProbe?.checking?'核对后会显示页面或图层名称。':nativeProbe?.error||'在目标文件运行插件并输入一次性配对码。';
   $('edit-selection').disabled=!state.online||!nodes.length||!projectId;
   $('generate-krn').disabled=!state.online||nodes.length!==1||!projectId||state.commandBusy;
   const sessions=state.sessions.filter(session=>session.fileKey===state.fileKey&&session.online);

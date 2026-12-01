@@ -2,9 +2,13 @@ import {randomUUID} from 'node:crypto';
 import {constants} from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {validateFigmaSvg} from './figma-svg-validation.mjs';
+import {staticWebpDimensions} from './figma-webp.mjs';
 
 export const maxChatImageBytes=3*1024*1024;
 export const chatImageIdPattern=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const imageExtensions=new Map([['image/png','png'],['image/jpeg','jpg'],['image/svg+xml','svg'],['image/webp','webp']]);
+export const isChatImageType=value=>imageExtensions.has(value);
 const pngSignature=Buffer.from([137,80,78,71,13,10,26,10]);
 const jpegEnd=Buffer.from([0xff,0xd9]);
 const maxMetadataBytes=1024;
@@ -18,7 +22,7 @@ function projectKey(projectId){
 
 function imageName(name,contentType){
   const basename=typeof name==='string'?name.split(/[/\\]/u).at(-1).replace(/[\x00-\x1f\x7f]/gu,'').trim():'';
-  return Array.from(basename).slice(0,180).join('')||(contentType==='image/png'?'图片.png':'图片.jpg');
+  return Array.from(basename).slice(0,180).join('')||'图片.'+imageExtensions.get(contentType);
 }
 
 function pngDimensions(bytes){
@@ -62,7 +66,15 @@ function jpegDimensions(bytes){
 function validateImage(bytes,contentType){
   if(!Buffer.isBuffer(bytes))throw fail('需要实际的图片数据');
   if(bytes.length>maxChatImageBytes)throw fail('图片不能超过 3 MB',413);
-  if(contentType!=='image/png'&&contentType!=='image/jpeg')throw fail('仅支持 PNG 或 JPG 图片',415);
+  if(!isChatImageType(contentType))throw fail('仅支持 PNG、JPG、SVG 或静态 WebP 图片',415);
+  if(contentType==='image/svg+xml'){
+    validateFigmaSvg(bytes);
+    return;
+  }
+  if(contentType==='image/webp'){
+    if(!staticWebpDimensions(bytes))throw fail('请选择格式有效的静态 WebP 图片',415);
+    return;
+  }
   if(!(contentType==='image/png'?pngDimensions(bytes):jpegDimensions(bytes)))throw fail('图片文件内容无效或与类型不符',415);
 }
 

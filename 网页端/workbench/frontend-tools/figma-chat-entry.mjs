@@ -141,6 +141,30 @@ const patches = [
     'const ne=L.data.contentType==="application/pdf";if(ne)N=new Blob([L.data.file],{type:"application/pdf"});else try{const Ie=await x0(L.data.file);Ie.data.blobData&&(N=Ie.data.blobData)}catch{N=L.data.file}const ge=await e.uploadImage(L.data.fileName,N);',
     'const ne=L.data.contentType==="application/pdf",astrixImage=astrixDesignImageUpload.value&&L.data.contentType?.startsWith("image/");if(ne)N=new Blob([L.data.file],{type:"application/pdf"});else if(!astrixImage)try{const Ie=await x0(L.data.file);Ie.data.blobData&&(N=Ie.data.blobData)}catch{N=L.data.file}const ge=astrixImage?await window.__astrixUploadChatImage(L.data.fileName,N,L.data.contentType):await e.uploadImage(L.data.fileName,N);',
   ],
+  [
+    'const astrixFigmaChatFileKey=()=>window.__M0_LOCAL_RUNTIME__?',
+    'const astrixCanAttachDesignAsset=()=>window.__astrixFigmaChatView?.()?.canAttachImage===true,astrixDesignAssetType=file=>astrixCanAttachDesignAsset()&&(["image/svg+xml","image/webp"].includes(file.type)?file.type:!file.type&&(/\\.svg$/i.test(file.name)?"image/svg+xml":/\\.webp$/i.test(file.name)?"image/webp":null));const astrixFigmaChatFileKey=()=>window.__M0_LOCAL_RUNTIME__?',
+  ],
+  [
+    'l.accept=s.imageDisabled?".md,text/markdown":"image/jpeg,image/png,.md,text/markdown"',
+    'l.accept=s.imageDisabled?".md,text/markdown":"image/jpeg,image/png,.md,text/markdown"+(astrixCanAttachDesignAsset()?",image/svg+xml,.svg,image/webp,.webp":"")',
+  ],
+  [
+    'return!s.imageDisabled&&(k.type==="image/jpeg"||k.type==="image/png")?{type:"image",fileName:k.name,url:URL.createObjectURL(k),subTitle:Nr(k.size),file:k,contentType:k.type}',
+    'return!s.imageDisabled&&(k.type==="image/jpeg"||k.type==="image/png"||astrixDesignAssetType(k))?{type:"image",fileName:k.name,url:URL.createObjectURL(k),subTitle:Nr(k.size),file:k,contentType:astrixDesignAssetType(k)||k.type}',
+  ],
+  [
+    'function Pi(L){return L.type==="image/jpeg"||L.type==="image/png"||/\\.(png|jpe?g)$/i.test(L.name)}',
+    'function Pi(L){return astrixDesignAssetType(L)||L.type==="image/jpeg"||L.type==="image/png"||/\\.(png|jpe?g)$/i.test(L.name)}',
+  ],
+  [
+    'function _d(L){const N=L.type==="image/jpeg"||/\\.jpe?g$/i.test(L.name)?"image/jpeg":"image/png";',
+    'function _d(L){const N=astrixDesignAssetType(L)||(L.type==="image/jpeg"||/\\.jpe?g$/i.test(L.name)?"image/jpeg":"image/png");',
+  ],
+  [
+    'return f(),ae(d,{content:e.tooltip,position:"bottom",mini:""},{default:se(()=>[p("div",{class:he(["tools-action",{"cursor-not-allowed select-none opacity-30":e.disabled}])',
+    'return f(),ae(d,{content:!s.imageDisabled&&astrixCanAttachDesignAsset()?"上传 JPG、PNG、SVG、静态 WebP 或 Markdown，单个不超过 3 MB":e.tooltip,position:"bottom",mini:""},{default:se(()=>[p("div",{class:he(["tools-action",{"cursor-not-allowed select-none opacity-30":e.disabled}])',
+  ],
 ];
 
 function hasPatchedOutput(source, output, remaining) {
