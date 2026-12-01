@@ -82,8 +82,9 @@
   addEventListener('m0-local-figma-written',event=>{
     if(document.hidden)return;
     const frame=visibleFigmaFrame(),context=currentFigmaChatTarget(frame),receipt=event.detail;
+    const targetId=context?.targetKind==='page'?context.pageId:context?.targetNodeIds?.[0];
     if(context?.source!=='native-link'||receipt?.projectId==null||String(receipt.projectId)!==String(context.projectId)||
-      receipt.fileKey!==context.fileKey||receipt.nodeId!==context.targetNodeIds[0])return;
+      receipt.fileKey!==context.fileKey||receipt.nodeId!==targetId)return;
     frame.contentWindow?.postMessage({source:'m0-local-figma-parent',type:'figma-written',
       payload:{projectId:receipt.projectId,fileKey:receipt.fileKey,nodeId:receipt.nodeId}},localOrigin);
   });

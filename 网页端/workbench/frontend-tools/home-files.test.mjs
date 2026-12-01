@@ -10,6 +10,112 @@ const file=(key='realFile',name='真实设计稿')=>({key,name,url:'https://www.
 const catalog=(files=[file()],id='account-a',extra={})=>({account:{id},files,errors:[],partial:false,team:{configured:false},...extra});
 const settle=async()=>{for(let i=0;i<4;i++)await new Promise(resolve=>setImmediate(resolve));};
 
+test('native Figma selection ignores tracking changes and drops results after the real target changes',async()=>{
+  const source=fs.readFileSync(new URL('./figma-workspace.js',import.meta.url),'utf8');
+  const cut=source.indexOf('new ResizeObserver');
+  assert.ok(cut>0);
+  const location=new URL('http://127.0.0.1:4317/figma-workspace.html?projectId=12');
+  const window={},elements=new Map(),requests=[];
+  let saved;
+  const scope={
+    window,parent:window,location,URL,URLSearchParams,AbortController,
+    document:{
+      getElementById(id){
+        if(!elements.has(id))elements.set(id,{dataset:{},replaceChildren(){}});
+        return elements.get(id);
+      },
+      querySelectorAll:()=>[],
+    },
+    addEventListener(){},dispatchEvent(){},CustomEvent:class {},
+    fetch(url,options){
+      if(url.startsWith('/__local/figma/workspace?')){
+        saved=JSON.parse(options.body).url;
+        return Response.json({url:saved});
+      }
+      const id=new URL(url,location).searchParams.get('nodeId');
+      return new Promise(resolve=>requests.push({id,signal:options.signal,url:saved,resolve}));
+    },
+  };
+  runInNewContext(source.slice(0,cut)+`
+state.ready=true;
+state.native=true;
+globalThis.workspaceCheck={
+  receive:status=>updateHostStatus(status),
+  current:()=>nativeProbe?.context,
+  refresh:receipt=>refreshWrittenLink(receipt),
+};`,scope);
+  const open=(suffix,nodeId,fileKey='realFile')=>{
+    const url='https://www.figma.com/design/'+fileKey+'/Draft'+suffix;
+    scope.workspaceCheck.receive({url,fileKey,nodeId,projectId:12,available:true,mode:'remote-figma-web'});
+  };
+  const reply=(request,{fileKey='realFile',page=false}={})=>request.resolve(Response.json({
+    available:true,context:{
+      source:'native-link',fileKey,projectId:12,url:request.url,
+      ...(page?{targetKind:'page',pageId:request.id,targetNodeIds:[],nodes:[]}:
+        {targetKind:'selection',targetNodeIds:[request.id],nodes:[{id:request.id,type:'FRAME',name:request.id}]}),
+    },
+  }));
+
+  open('?node_id=4-2&t=first','4:2');
+  // The tracking URL can change before the binding or verification completes.
+  open('?node_id=4-2&t=next','4:2');
+  await settle();
+  assert.equal(requests.length,1);
+  assert.equal(new URL(requests[0].url).searchParams.get('node-id'),'4-2');
+  open('?node-id=4-2&t=later','4:2');
+  await settle();
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].signal.aborted,false);
+  reply(requests[0]);
+  await settle();
+  assert.equal(scope.workspaceCheck.current().nodes[0].id,'4:2');
+
+  open('#location?node-id=4-3','4:3');
+  await settle();
+  assert.equal(requests.length,2);
+  assert.equal(new URL(requests[1].url).searchParams.get('node-id'),'4-3');
+  assert.equal(scope.workspaceCheck.current(),null);
+  open('?node-id=4-4','4:4');
+  await settle();
+  assert.equal(requests.length,3);
+  assert.equal(requests[1].signal.aborted,true);
+  reply(requests[1]);
+  await settle();
+  assert.equal(scope.workspaceCheck.current(),null);
+  reply(requests[2]);
+  await settle();
+  assert.equal(scope.workspaceCheck.current().nodes[0].id,'4:4');
+
+  open('?page-id=0-1',null);
+  await settle();
+  assert.equal(requests.length,3);
+  assert.equal(scope.workspaceCheck.current(),undefined);
+  open('?node-id=4-4','4:4','anotherFile');
+  await settle();
+  assert.equal(requests.length,4);
+  reply(requests[3]); // A response for the old file cannot restore its selection.
+  await settle();
+  assert.equal(scope.workspaceCheck.current(),null);
+  assert.match(elements.get('selection-summary').textContent,/重新选择或刷新选区/);
+
+  open('?node-id=0-1','0:1');
+  await settle();
+  assert.equal(requests.length,5);
+  reply(requests[4],{page:true});
+  await settle();
+  assert.equal(scope.workspaceCheck.current().pageId,'0:1');
+  scope.workspaceCheck.refresh({projectId:12,fileKey:'realFile',nodeId:'4:4'});
+  scope.workspaceCheck.refresh({projectId:12,fileKey:'anotherFile',nodeId:'0:1'});
+  await settle();
+  assert.equal(requests.length,5);
+  scope.workspaceCheck.refresh({projectId:12,fileKey:'realFile',nodeId:'0:1'});
+  await settle();
+  assert.equal(requests.length,6);
+  assert.equal(scope.workspaceCheck.current().pageId,'0:1');
+  reply(requests[5],{page:true});
+  await settle();
+});
+
 test('Design chat can stage an original image while checking a draft and send only its local reference',async()=>{
   const location=new URL('http://127.0.0.1:4317/aicode-v2?id=12');
   const imageUrl='/__local/chat-images/local_demo-123?projectId=12';

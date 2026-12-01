@@ -17,6 +17,7 @@
   const scope = () => project() || 'unbound:' + new URL(location.href).pathname;
   const sameProject = value => !value?.projectId || String(value.projectId) === project();
   const session = value => typeof value === 'string' && value.length > 0 && value.length <= 200 ? value : '';
+  const isFigmaSelection = question => question.id === 'selection' && /Figma/i.test(question.prompt);
   const requestId = () => window.crypto?.randomUUID?.() || 'answer-' + Date.now() + '-' + Math.random().toString(36).slice(2);
   function remember(snapshot) {
     if (!snapshot?.sessionId || !sameProject(snapshot)) return;
@@ -71,7 +72,17 @@
       const submit = document.createElement('button'); submit.type = 'button'; submit.className = 'astrix-primary'; submit.textContent = '补充并继续'; submit.disabled = busy;
       submit.onclick = () => {
         const answers = {};
-        for (const question of pending.questions || []) { const field = fields.get(question.id); const value = field.value.trim(); if(question.required !== false && !value){statusLine.textContent = '请补充所有必填问题。';statusLine.className = 'astrix-status astrix-error';field.focus?.();return;} if(value)answers[question.id] = value; }
+        for (const question of pending.questions || []) {
+          const field = fields.get(question.id);
+          const value = field.value.trim() || (isFigmaSelection(question) ? '已选中' : '');
+          if (question.required !== false && !value) {
+            statusLine.textContent = '请补充所有必填问题。';
+            statusLine.className = 'astrix-status astrix-error';
+            field.focus?.();
+            return;
+          }
+          if (value) answers[question.id] = value;
+        }
         void answer(current,pending,answers);
       };
       const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = '取消当前任务'; cancel.disabled = busy; cancel.onclick = () => void cancelTask(current);
@@ -181,12 +192,25 @@
   }
   async function answer(snapshot,pending,answers) {
     if (busy || snapshot !== current || !sameProject(snapshot)) return;
+    const liveTarget = window.__astrixFigmaChatContext?.();
+    const figmaContext = liveTarget && String(liveTarget.projectId) === String(snapshot.projectId) ? liveTarget : null;
+    if (pending.questions?.some(isFigmaSelection) &&
+        (figmaContext?.targetKind !== 'selection' || !figmaContext.targetNodeIds?.length)) {
+      statusLine.textContent = '请在 Figma 中选择图层，等图层名称显示在聊天框后再继续。';
+      statusLine.className = 'astrix-status astrix-error';
+      return;
+    }
+    const mode = figmaContext?.writeMode || localStorage.getItem('m0-figma-permission-mode');
+    const figmaWriteMode = ['deny','ask_each_time','allow_all'].includes(mode) ? mode : undefined;
     busy = true;
     const id = requestId(), requestContext = {sessionId:snapshot.sessionId,projectId:snapshot.projectId,direct:true,generation:++generation}; context = requestContext;
     current = {...current,status:'running',output:'',error:'',display:true}; render();
     try {
       const text = (pending.questions || []).map(q => q.prompt + '：' + (answers[q.id] || '')).join('\n');
-      const response = await sourceFetch('/__local/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({sessionId:snapshot.sessionId,projectId:snapshot.projectId,requestId:id,message:text,clarificationAnswer:{id:pending.id,answers}})});
+      const response = await sourceFetch('/__local/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({
+        sessionId:snapshot.sessionId,projectId:snapshot.projectId,requestId:id,message:text,
+        clarificationAnswer:{id:pending.id,answers},...(figmaContext&&{figmaContext}),figmaWriteMode,
+      })});
       if (!response.ok) {const result = await response.json().catch(() => ({}));throw Error(result.error?.message || result.error || '提交补充信息失败');}
       const reader = observe(response,requestContext).body.getReader(); while(!(await reader.read()).done){}
       if(context === requestContext)await restore(snapshot.sessionId,requestContext.projectId);

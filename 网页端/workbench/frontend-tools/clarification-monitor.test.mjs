@@ -62,6 +62,46 @@ test('answer continues original session once and ready never claims execution',a
   assert.equal(h.state().messages[0].content,'把原标题改成新标题');
 });
 
+test('Figma selection clarification waits for the current project to verify a layer',async() => {
+  const pick={...pending(),questions:[{id:'selection',prompt:'请在 Figma 中选中要操作的图层。',required:true}]};
+  const h=harness({responder:()=>sse([{type:'CUSTOM',name:'local-clarification',value:pick},{type:'RUN_FINISHED'}])});
+  await (await h.window.fetch('/__local/chat',{method:'POST',body:JSON.stringify({sessionId:pick.sessionId,projectId:pick.projectId})})).text();
+  let selected=null;
+  h.window.__astrixFigmaChatContext=()=>selected;
+  h.button('补充并继续').onclick();
+  await h.settle();
+  assert.equal(h.calls.length,1);
+  assert.ok(h.elements.some(item=>item.textContent.includes('等图层名称显示在聊天框后再继续')));
+
+  const layer={source:'native-link',projectId:'1',fileKey:'test',pageId:'0:1',targetKind:'selection',targetNodeIds:['2:3'],writeMode:'deny'};
+  selected={...layer,projectId:'2'};
+  h.button('补充并继续').onclick();
+  await h.settle();
+  assert.equal(h.calls.length,1);
+
+  selected=layer;
+  h.setResponder(call=>call.pathname==='/__local/chat' ? sse([{type:'RUN_FINISHED'}]) : Response.json(snapshot('completed')));
+  h.button('补充并继续').onclick();
+  await h.settle();
+  const reply=h.calls.find(call=>call.body?.clarificationAnswer);
+  assert.deepEqual(reply.body.figmaContext,layer);
+  assert.equal(reply.body.figmaWriteMode,'deny');
+  assert.deepEqual(reply.body.clarificationAnswer.answers,{selection:'已选中'});
+  assert.equal(h.state().status,'completed');
+});
+
+test('clarification retains the current write restriction while the Figma target is unavailable',async() => {
+  const h=harness({stored:new Map([['m0-figma-permission-mode','ask_each_time']])});
+  await openPending(h);
+  h.setResponder(call=>call.pathname==='/__local/chat' ? sse([{type:'RUN_FINISHED'}]) : Response.json(snapshot('completed')));
+  h.field().value='秋日活动';
+  h.button('补充并继续').onclick();
+  await h.settle();
+  const response=h.calls.find(call=>call.body?.clarificationAnswer);
+  assert.equal(response.body.figmaWriteMode,'ask_each_time');
+  assert.equal(response.body.figmaContext,undefined);
+});
+
 test('refresh restores pending task and transcript with identifiers only in local storage',async() => {
   const stored = new Map([['astrix-clarification-session:1',JSON.stringify({sessionId:'session-one',projectId:'1'})]]);
   const h = harness({stored,responder:call => {assert.equal(call.pathname,'/__local/conversations/session-one');assert.equal(call.url.searchParams.get('projectId'),'1');return new Response(JSON.stringify(snapshot()));}});

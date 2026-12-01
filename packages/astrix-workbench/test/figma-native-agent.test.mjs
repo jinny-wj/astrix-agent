@@ -147,6 +147,46 @@ test('native page layout checks an explicit confirmation, the live target and th
   await assert.rejects(scope.call('figma_create_layout',args),/链接已变化/);
 });
 
+test('the subtree tool grants a single batch only for descendants from this scope',async()=>{
+  const f=fixture();
+  Object.assign(f.node,{type:'FRAME',parent:{id:'0:1',type:'PAGE'}});
+  const context=await f.agent.inspect(1,'1:2');
+  const originalUse=f.mcp.use;
+  let writes=0;
+  f.mcp.use=async request=>{
+    if(request.description.includes('图层树')){
+      return {pageId:'0:1',root:{id:'1:2',type:'FRAME',name:'Frame',depth:0,parentId:null},layers:[
+        {id:'1:3',type:'TEXT',name:'Title',depth:1,parentId:'1:2'},
+        {id:'1:4',type:'RECTANGLE',name:'Button',depth:1,parentId:'1:2'},
+      ],truncated:false};
+    }
+    if(!request.description.includes('批量修改'))return originalUse(request);
+    await request.beforeCall();
+    writes++;
+    return {rootId:'1:2',results:[
+      {id:'1:3',type:'TEXT',name:'Title',applied:['fontSize']},
+      {id:'1:4',type:'RECTANGLE',name:'Button',applied:['cornerRadius']},
+    ]};
+  };
+  const approvals=[];
+  const scope=await f.agent.createScope({projectId:1,context,allowWrite:true,
+    canWrite:()=>true,confirmWrite:async details=>{
+      approvals.push(details);
+      f.select('0-1');
+    }});
+  const args={updates:[{nodeId:'1:3',fontSize:24},{nodeId:'1:4',cornerRadius:12}]};
+  await assert.rejects(scope.call('figma_edit_subtree',args),/先读取/);
+  await scope.call('figma_read_layers');
+  await assert.rejects(scope.forRole(true).call('figma_edit_subtree',args),/未授权/);
+  await assert.rejects(scope.call('figma_edit_subtree',{updates:[{nodeId:'2:1',fontSize:24}]}),/先读取/);
+  const receipt=await scope.call('figma_edit_subtree',args);
+  assert.deepEqual(receipt.data.updates.map(update=>update.nodeId),['1:3','1:4']);
+  assert.deepEqual(approvals.map(approval=>approval.targets.map(target=>target.name)),[['Title','Button']]);
+  assert.equal(writes,1);
+  f.select('1-4');
+  await assert.rejects(scope.call('figma_edit_subtree',args),/链接已变化/);
+});
+
 test('the linked image can resize without re-uploading and keeps its aspect ratio for one dimension',async()=>{
   const f=fixture();
   const fills=[{type:'IMAGE',imageHash:'source-fixture-hash'}];

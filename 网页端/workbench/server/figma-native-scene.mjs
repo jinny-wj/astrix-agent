@@ -43,20 +43,39 @@ const sizingProperties={
   layoutSizingVertical:['垂直尺寸规则',choice('FIXED','HUG','FILL')],
 };
 const editProperties={...shapeProperties,...textProperties,...layoutProperties,...sizingProperties};
+const basicProperties={
+  text:['文字内容',{type:'string',minLength:0,maxLength:16000}],
+  name:['图层名称',{type:'string',minLength:1,maxLength:200}],
+  visible:['可见性',{type:'boolean'}],
+  opacity:['透明度',number(0,1)],
+  fill:['填充色',color],
+  cornerRadius:['圆角',number(0,10000)],
+  width:['宽度',number(0.01,100000)],
+  height:['高度',number(0.01,100000)],
+};
+const batchProperties={...basicProperties,...editProperties};
+export const figmaSubtreeContainers=new Set(['FRAME','GROUP','SECTION','COMPONENT','COMPONENT_SET']);
 
 function tool(name,description,properties,required=[]){
   return {type:'function',function:{name,description,parameters:{type:'object',properties,required,additionalProperties:false}}};
 }
 
 export const readLayersTool=tool('figma_read_layers',
-  'Inspect the verified Figma page or selected layer and its descendants. Use depth 0 for the target only. Returns native node IDs, names, geometry, text and layout metadata. Returned descendants are for inspection; they do not change the selected edit target.',
+  'Inspect the verified Figma page or selected layer and its descendants. Use depth 0 for the target only. Returns native node IDs, names, geometry, text and layout metadata. To edit named descendants of a selected container, read them first and use figma_edit_subtree in the same turn.',
   {depth:depthType,limit:limitType});
 export const editLayerTool=tool('figma_edit_layer',
   'Edit only the captured Figma layer, with the exact selected nodeId. Supports local x/y, rotation in degrees, single unbound solid stroke, text typography, and auto-layout. Pass fontFamily and fontStyle together when changing font. Omit unrequested properties. For resizing, text contents and fill colors use figma_update_nodes.',
   {nodeId:{type:'string'},...Object.fromEntries(Object.entries(editProperties).map(([key,[,schema]])=>[key,schema]))},
   ['nodeId']);
+export const editSubtreeTool=tool('figma_edit_subtree',
+  'Edit up to eight named layers inside the captured Figma container in one batch. First read the selected container with figma_read_layers. Use only IDs from that read, and send only properties the user asked to change. One width or height keeps the current aspect ratio. Do not edit layers outside the captured container. Ask if results do not identify each target uniquely.',
+  {updates:{type:'array',minItems:1,maxItems:8,items:{
+    type:'object',required:['nodeId'],additionalProperties:false,
+    properties:{nodeId:{type:'string'},...Object.fromEntries(Object.entries(batchProperties).map(([key,[,schema]])=>[key,schema]))},
+  }}},['updates']);
 
 function checkValue(value,schema){
+  if(schema.type==='boolean')return typeof value==='boolean';
   if(schema.type==='number'||schema.type==='integer'){
     return Number.isFinite(value)&&value>=schema.minimum&&value<=schema.maximum&&
       (schema.type!=='integer'||Number.isInteger(value));
@@ -162,13 +181,14 @@ const problems={
   layoutMode:'先为目标开启可用的自动布局方向',
   layoutBaseline:'基线对齐仅支持水平自动布局',
   stroke:'目标含多重、渐变或已绑定的描边，无法单独改色并保留原设置',
+  fill:'目标含多重、渐变或已绑定的填充，无法单独改色并保留原设置',
   font:'Figma 无法加载目标使用的字体',
+  mixedFont:'文字包含混合字体。请确认需要保留的字体样式后再编辑内容',
+  resize:'图层无法按给定尺寸调整，或尺寸超出支持范围',
+  moved:'图层已移出所选容器、被重命名或类型已变化',
 };
 
-async function editScene(input){
-  const bound=await verifiedTarget(input);
-  if(!bound)return {problem:'target'};
-  const {target:node,page}=bound;
+async function prepareSceneProperties(node,page,input){
   for(let ancestor=node;ancestor&&ancestor!==page;ancestor=ancestor.parent){
     if(ancestor.locked)return {problem:'locked'};
   }
@@ -184,19 +204,31 @@ async function editScene(input){
   for(const [key,value] of Object.entries(changes)){
     if(key==='fontFamily'||key==='fontStyle'){
       properties.fontName={family:changes.fontFamily,style:changes.fontStyle};
-    }else if(key==='strokeColor'){
-      const strokes=node.strokes;
-      if(!Array.isArray(strokes)||strokes.length>1||node.strokeStyleId||node.boundVariables?.strokes?.length||
-        strokes.some(stroke=>stroke.type!=='SOLID'||stroke.boundVariables?.color))return {problem:'stroke'};
+    }else if(key==='strokeColor'||key==='fill'){
+      const stroke=key==='strokeColor';
+      const field=stroke?'strokes':'fills';
+      const paints=node[field];
+      if(!Array.isArray(paints)||paints.length>1||node[stroke?'strokeStyleId':'fillStyleId']||
+        node.boundVariables?.[field]?.length||paints.some(paint=>paint.type!=='SOLID'||paint.boundVariables?.color)){
+        return {problem:stroke?'stroke':'fill'};
+      }
       const [r,g,b]=value.slice(1).match(/../g).map(channel=>parseInt(channel,16)/255);
-      properties.strokes=[{...strokes[0],type:'SOLID',color:{r,g,b}}];
+      properties[field]=[{...paints[0],type:'SOLID',color:{r,g,b}}];
     }else{
-      properties[key]=key==='lineHeight'||key==='letterSpacing'?{unit:'PIXELS',value}:value;
+      properties[key==='text'?'characters':key]=key==='lineHeight'||key==='letterSpacing'?{unit:'PIXELS',value}:value;
     }
+  }
+  if('width' in properties||'height' in properties){
+    if(typeof node.resize!=='function'||!(node.width>0&&node.height>0))return {problem:'resize'};
+    const ratio=node.width/node.height;
+    properties.width??=properties.height*ratio;
+    properties.height??=properties.width/ratio;
+    if([properties.width,properties.height].some(size=>!Number.isFinite(size)||size<0.01||size>100000))return {problem:'resize'};
   }
   if(Object.keys(properties).some(key=>!(key in node)))return {problem:'unsupported'};
   if(input.hasTextFields){
     if(node.hasMissingFont)return {problem:'font'};
+    if('characters' in properties&&node.fontName===figma.mixed)return {problem:'mixedFont'};
     const fonts=node.characters.length?[...node.getRangeAllFontNames(0,node.characters.length)]:[node.fontName];
     if(properties.fontName)fonts.push(properties.fontName);
     const unique=new Map(fonts.filter(font=>font&&font!==figma.mixed).map(font=>[JSON.stringify([font.family,font.style]),font]));
@@ -206,48 +238,140 @@ async function editScene(input){
       return {problem:'font'};
     }
   }
-  $fig.get(node.id).set(properties);
-  await $fig.done();
-  const current=await figma.getNodeByIdAsync(node.id);
-  if(!current||current.type!==node.type)return {problem:'target'};
-  const equal=(actual,expected)=>{
-    if(typeof expected==='number')return typeof actual==='number'&&Math.abs(actual-expected)<Math.max(0.0001,Math.abs(expected)*0.000001);
-    if(Array.isArray(expected))return Array.isArray(actual)&&actual.length===expected.length&&expected.every((value,i)=>equal(actual[i],value));
-    if(expected&&typeof expected==='object')return actual&&Object.entries(expected).every(([key,value])=>equal(actual[key]??({opacity:1,visible:true,blendMode:'NORMAL'})[key],value));
-    return actual===expected;
-  };
-  const applied=Object.keys(properties).filter(key=>equal(current[key],properties[key]));
-  return {id:current.id,type:current.type,name:current.name,applied};
+  return {properties};
 }
 
-export function prepareFigmaLayerEdit(args,node){
-  const target=targetInput(node);
+function sceneValueMatches(actual,expected){
+  if(typeof expected==='number')return typeof actual==='number'&&Math.abs(actual-expected)<Math.max(0.0001,Math.abs(expected)*0.000001);
+  if(Array.isArray(expected))return Array.isArray(actual)&&actual.length===expected.length&&expected.every((value,i)=>sceneValueMatches(actual[i],value));
+  if(expected&&typeof expected==='object')return actual&&Object.entries(expected).every(([key,value])=>
+    sceneValueMatches(actual[key]??({opacity:1,visible:true,blendMode:'NORMAL'})[key],value));
+  return actual===expected;
+}
+
+async function readAppliedSceneProperties(node,properties){
+  const current=await figma.getNodeByIdAsync(node.id);
+  if(!current||current.type!==node.type)return {problem:'target'};
+  const applied=Object.keys(properties).filter(key=>sceneValueMatches(current[key],properties[key]));
+  return {id:current.id,type:current.type,name:current.name,applied,
+    ...(('width' in properties||'height' in properties)&&{width:current.width,height:current.height})};
+}
+
+async function editScene(input){
+  const bound=await verifiedTarget(input);
+  if(!bound)return {problem:'target'};
+  const {target:node,page}=bound;
+  const prepared=await prepareSceneProperties(node,page,input);
+  if(prepared.problem)return prepared;
+  $fig.get(node.id).set(prepared.properties);
+  await $fig.done();
+  return readAppliedSceneProperties(node,prepared.properties);
+}
+
+async function editSubtree(input){
+  const bound=await verifiedTarget(input);
+  if(!bound)return {problem:'target'};
+  const {target:root,page}=bound;
+  const stillInScope=node=>{
+    for(let parent=node?.parent;parent&&parent!==page;parent=parent.parent){
+      if(parent.id===root.id)return true;
+    }
+    return false;
+  };
+  const pending=[];
+  for(const update of input.updates){
+    const node=await figma.getNodeByIdAsync(update.id);
+    if(!node||node.type!==update.type||node.name.slice(0,200)!==update.name||!stillInScope(node)){
+      return {problem:'moved',nodeId:update.id};
+    }
+    const prepared=await prepareSceneProperties(node,page,update);
+    if(prepared.problem)return {...prepared,nodeId:update.id};
+    pending.push({node,update,properties:prepared.properties});
+  }
+  // Font loading can yield between targets. Recheck every live parent and
+  // lock before the first operation is queued.
+  for(const {node,update} of pending){
+    if(node.removed||node.name.slice(0,200)!==update.name||!stillInScope(node))return {problem:'moved',nodeId:node.id};
+    for(let parent=node;parent&&parent!==page;parent=parent.parent){
+      if(parent.locked)return {problem:'locked',nodeId:node.id};
+    }
+  }
+  for(const {node,properties} of pending)$fig.get(node.id).set(properties);
+  await $fig.done();
+  const results=[];
+  for(const {node,properties} of pending){
+    results.push(stillInScope(node)?await readAppliedSceneProperties(node,properties):{problem:'moved',id:node.id});
+  }
+  return {rootId:root.id,results};
+}
+
+function validateSceneEdit(args,target,definitions){
   if(target.type==='PAGE'||!object(args)||args.nodeId!==target.id)throw fail('只能编辑消息发出时选中的 Figma 图层');
   const changes={};
   for(const [key,value] of Object.entries(args)){
     if(key==='nodeId')continue;
-    if(!Object.hasOwn(editProperties,key)||!checkValue(value,editProperties[key][1]))throw fail('无效的图层编辑属性：'+key);
+    if(!Object.hasOwn(definitions,key)||!checkValue(value,definitions[key][1]))throw fail('无效的图层编辑属性：'+key);
     changes[key]=value;
   }
   const keys=Object.keys(changes);
   if(!keys.length)throw fail('需要至少一个图层编辑属性');
-  const hasTextFields=keys.some(key=>Object.hasOwn(textProperties,key));
+  const hasTextFields=keys.some(key=>key==='text'||Object.hasOwn(textProperties,key));
   if(hasTextFields&&target.type!=='TEXT')throw fail('请选中具体文字图层后再编辑字体或排版');
   if((changes.fontFamily===undefined)!==(changes.fontStyle===undefined))throw fail('更改字体时请同时指定字体和字体样式');
   const hasLayoutFields=keys.some(key=>key!=='layoutMode'&&Object.hasOwn(layoutProperties,key));
   if(changes.layoutMode==='NONE'&&hasLayoutFields)throw fail('关闭自动布局时不能同时修改自动布局间距或对齐');
   const input={...target,changes,hasTextFields,hasLayoutFields};
-  const receiptKeys=[...new Set(keys.map(key=>key==='fontFamily'||key==='fontStyle'?'fontName':key==='strokeColor'?'strokes':key))];
+  const receiptKeys=new Set(keys.map(key=>({fontFamily:'fontName',fontStyle:'fontName',strokeColor:'strokes',fill:'fills',text:'characters'})[key]||key));
+  if(receiptKeys.has('width')||receiptKeys.has('height')){
+    receiptKeys.add('width');
+    receiptKeys.add('height');
+  }
   return {
-    summary:keys.map(key=>editProperties[key][0]+'改为 '+String(changes[key]).slice(0,120)),
-    code:verifiedTarget.toString()+'\n'+editScene.toString()+'\nreturn await editScene('+JSON.stringify(input)+');',
+    input,
+    summary:keys.map(key=>definitions[key][0]+'改为 '+String(changes[key]).slice(0,120)),
     verify(receipt){
       if(Object.hasOwn(problems,receipt?.problem))throw fail(problems[receipt.problem]);
       if(receipt?.id!==target.id||receipt.type!==target.type||!Array.isArray(receipt.applied)||
-        receipt.applied.length!==receiptKeys.length||!receiptKeys.every(key=>receipt.applied.includes(key))){
+        receipt.applied.length!==receiptKeys.size||![...receiptKeys].every(key=>receipt.applied.includes(key))){
         throw fail('Figma 未确认全部编辑已写回，请核对原稿');
       }
-      return {nodeId:target.id,type:target.type,name:typeof receipt.name==='string'?receipt.name.slice(0,200):node.name,changes};
+      return {nodeId:target.id,type:target.type,name:String(receipt.name||'').slice(0,200),changes,
+        ...(receiptKeys.has('width')&&{width:receipt.width,height:receipt.height})};
+    },
+  };
+}
+
+const sceneProgram=[verifiedTarget,prepareSceneProperties,sceneValueMatches,readAppliedSceneProperties].join('\n');
+
+export function prepareFigmaLayerEdit(args,node){
+  const plan=validateSceneEdit(args,targetInput(node),editProperties);
+  return {...plan,code:sceneProgram+'\n'+editScene.toString()+'\nreturn await editScene('+JSON.stringify(plan.input)+');'};
+}
+
+export function prepareFigmaSubtreeEdit(args,root,children){
+  const target=targetInput(root);
+  if(!figmaSubtreeContainers.has(target.type)||!object(args)||Object.keys(args).some(key=>key!=='updates')||
+    !Array.isArray(args.updates)||args.updates.length<1||args.updates.length>8)throw fail('请选择一个容器，最多批量修改 8 个子图层');
+  const ids=new Set();
+  const plans=args.updates.map(update=>{
+    const node=children.get(update?.nodeId);
+    if(!node||ids.has(node.id))throw fail('请先读取所选容器的图层树，并为每个子图层提供唯一的已核对 ID');
+    ids.add(node.id);
+    return {node,plan:validateSceneEdit(update,{id:node.id,type:node.type,name:node.name},batchProperties)};
+  });
+  const input={...target,updates:plans.map(({plan})=>plan.input)};
+  return {
+    targets:plans.map(({node,plan})=>({name:node.name,changes:plan.summary})),
+    code:sceneProgram+'\n'+editSubtree.toString()+'\nreturn await editSubtree('+JSON.stringify(input)+');',
+    verify(receipt){
+      if(Object.hasOwn(problems,receipt?.problem)){
+        const node=children.get(receipt.nodeId);
+        throw fail((node?.name?node.name+' · ':'')+problems[receipt.problem]);
+      }
+      if(receipt?.rootId!==target.id||!Array.isArray(receipt.results)||receipt.results.length!==plans.length){
+        throw fail('Figma 未确认这批图层修改，请核对原稿');
+      }
+      return {rootNodeId:target.id,updates:plans.map(({plan},index)=>plan.verify(receipt.results[index]))};
     },
   };
 }

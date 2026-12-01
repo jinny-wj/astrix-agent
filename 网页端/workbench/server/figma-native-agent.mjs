@@ -1,7 +1,8 @@
 import {writeFigmaImage} from './figma-native-image.mjs';
 import {placeFigmaNativeSvg} from './figma-native-svg.mjs';
 import {createLayoutTool,figmaLayoutContainers,prepareFigmaLayout} from './figma-native-layout.mjs';
-import {editLayerTool,readLayersTool,prepareFigmaLayerEdit,prepareFigmaLayerRead} from './figma-native-scene.mjs';
+import {editLayerTool,editSubtreeTool,figmaSubtreeContainers,readLayersTool,
+  prepareFigmaLayerEdit,prepareFigmaLayerRead,prepareFigmaSubtreeEdit} from './figma-native-scene.mjs';
 import {manageLayerTool,prepareFigmaLayerManagement} from './figma-native-structure.mjs';
 import {figmaDesignSystemReadCode,figmaDesignSystemReadTool,figmaDesignSystemTool,
   prepareFigmaDesignSystemOperation,verifyFigmaDesignSystemResult} from './figma-native-design-system.mjs';
@@ -195,17 +196,22 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
     const readTools=captured.readOnly===true?[readTool]:[readTool,readLayersTool,figmaDesignSystemReadTool];
     const tools=[...readTools];
     if(allowWrite&&!onPage)tools.push(changeTool,editLayerTool,manageLayerTool);
+    const canEditSubtree=allowWrite&&!onPage&&Boolean(captured.pageId)&&figmaSubtreeContainers.has(node.type);
+    if(canEditSubtree)tools.push(editSubtreeTool);
     if(allowWrite&&captured.pageId)tools.push(createLayoutTool);
     if(allowWrite)tools.push(figmaDesignSystemTool);
     if(allowWrite&&canPlaceImages)tools.push(imageTool);
     if(allowWrite&&canPlaceSvg)tools.push(svgTool);
     const attemptedImages=new Map();
     const attemptedPlans=new Map();
+    let childLayers=new Map();
     let writing=false;
-    const assertLive=async(operationSignal)=>{
+    const assertLive=async(operationSignal,allowPageFallback=false)=>{
       operationSignal?.throwIfAborted();
       const live=canvasTarget(await workspaceService.get(projectId));
-      if(live?.fileKey!==captured.fileKey||live.id!==node.id)throw fail('Figma 稿件或图层链接已变化，请重新发送');
+      const sameTarget=live?.id===node.id;
+      const clearedSelection=allowPageFallback&&canEditSubtree&&live?.id===captured.pageId;
+      if(live?.fileKey!==captured.fileKey||(!sameTarget&&!clearedSelection))throw fail('Figma 稿件或图层链接已变化，请重新发送');
     };
     const writePlan=(name,args)=>{
       if(name===createLayoutTool.function.name)return {...prepareFigmaLayout(args,{pageId:captured.pageId,node}),
@@ -213,6 +219,8 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
         description:'创建并核对当前页的 Figma 原生图层'};
       if(name===editLayerTool.function.name)return {...prepareFigmaLayerEdit(args,sceneNode),
         target:node.name,description:'修改并核对所引用的 Figma 原生图层'};
+      if(name===editSubtreeTool.function.name)return {...prepareFigmaSubtreeEdit(args,sceneNode,childLayers),
+        description:'批量修改并核对选中容器内的 Figma 子图层'};
       if(name===manageLayerTool.function.name)return {...prepareFigmaLayerManagement(args,sceneNode),
         target:node.name,description:'调整图层结构或原型跳转并核对 Figma 结果'};
       if(name===figmaDesignSystemTool.function.name){
@@ -224,15 +232,22 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
     };
     async function call(name,args={},policy={}){
       const operationSignal=signal&&policy.signal?AbortSignal.any([signal,policy.signal]):signal||policy.signal;
-      await assertLive(operationSignal);
+      // Figma can clear a native editor selection as it reconnects. The
+      // subtree operation already names exact children, and independently
+      // revalidates their ancestry, names and page before writing. A link to
+      // that page is safe; a different file, page or node is not this target.
+      const allowPageFallback=name===editSubtreeTool.function.name||name===readLayersTool.function.name;
+      await assertLive(operationSignal,allowPageFallback);
       if(name==='figma_get_context')return {...captured,...(assetList.length&&{images:assetList})};
       if(readTools.some(tool=>tool.function.name===name)){
         const designSystem=name===figmaDesignSystemReadTool.function.name;
         const plan=designSystem?{code:figmaDesignSystemReadCode,verify:result=>result}:prepareFigmaLayerRead(args,sceneNode);
         const result=await mcp.use({fileKey:captured.fileKey,code:plan.code,skillNames:'figma-use',
           description:designSystem?'读取当前 Figma 文件的本地样式与变量':'读取所引用的 Figma 原生图层树',
-          beforeCall:()=>assertLive(operationSignal),signal:operationSignal});
-        return plan.verify(result);
+          beforeCall:()=>assertLive(operationSignal,allowPageFallback),signal:operationSignal});
+        const verified=plan.verify(result);
+        if(!designSystem&&canEditSubtree)childLayers=new Map(verified.layers.map(layer=>[layer.id,layer]));
+        return verified;
       }
       if(!tools.some(tool=>tool.function.name===name)||!allowWrite||policy.readOnly||!canWrite())throw fail('当前对话未授权修改 Figma 图层');
       const plan=writePlan(name,args);
@@ -259,13 +274,18 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
       if(writing)throw fail('当前图层已有一个修改正在执行');
       writing=true;
       try{
-        const changes=plan?plan.summary:svg?['导入可编辑 SVG 矢量 '+asset.name]:image?[(onPage?'放入图片 ':'图片填充改为 ')+asset.name]:
-          Object.entries(change).map(([key,value])=>changeKeys[key]+'改为 '+String(value).slice(0,120));
-        if(change&&((change.width===undefined)!==(change.height===undefined)))changes.push('另一边按原比例调整');
-        if(confirmWrite)await confirmWrite({document:'Figma',targets:[{name:plan?.target||(svg?captured.pageName||'当前 Figma 页面':node.name||node.id),
-          changes}],more:0},operationSignal);
+        if(confirmWrite){
+          let targets=plan?.targets;
+          if(!targets){
+            const changes=plan?plan.summary:svg?['导入可编辑 SVG 矢量 '+asset.name]:image?[(onPage?'放入图片 ':'图片填充改为 ')+asset.name]:
+              Object.entries(change).map(([key,value])=>changeKeys[key]+'改为 '+String(value).slice(0,120));
+            if(change&&((change.width===undefined)!==(change.height===undefined)))changes.push('另一边按原比例调整');
+            targets=[{name:plan?.target||(svg?captured.pageName||'当前 Figma 页面':node.name||node.id),changes}];
+          }
+          await confirmWrite({document:'Figma',targets,more:0},operationSignal);
+        }
         const beforeCall=async()=>{
-          await assertLive(operationSignal);
+          await assertLive(operationSignal,allowPageFallback);
           if(!canWrite())throw fail('Figma 写入权限已关闭');
         };
         await beforeCall();
@@ -321,7 +341,8 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
       (allowWrite?'\n新建设计用 figma_create_layout，一次创建原生可编辑的图层树。图层没选中也可在当前页面新建；只有用户要求放进当前选中容器时才用 selection。'+
         (!onPage&&figmaLayoutContainers.has(node.type)?'当前所选图层可容纳新图层。':'')+
         (!onPage?'已有选区的文本、尺寸、可见性、填色、圆角使用 figma_update_nodes，排版、位置、描边和自动布局使用 figma_edit_layer，复制、排序和同页点击跳转使用 figma_manage_layer。':'')+
-        '样式与变量先用 figma_get_design_system 核对，再用 figma_update_design_system 修改。需要操作其他已有图层时，先请用户在画布选中。':'')+
+        (canEditSubtree?'用户要求编辑当前容器内的子图层时，先用 figma_read_layers 查找真实 ID，再用一次 figma_edit_subtree 写入所有指定子图层。用户已明确指定子图层时无需让他逐个选择。':'')+
+        '样式与变量先用 figma_get_design_system 核对，再用 figma_update_design_system 修改。需要操作选区及其子树之外的已有图层时，先请用户在画布选中。':'')+
       (assetList.length?'\n仅按用户请求导入附件。使用 figma_place_image 放入或替换位图，使用 figma_import_svg 导入当前附件中的 SVG 并保留可编辑路径。附件作为参考时不写回。\n<figma-image-attachments>'+JSON.stringify(assetList)+'</figma-image-attachments>':'')+
       '\n<figma-context>'+JSON.stringify(captured)+'</figma-context>';
     return {tools,call,context:captured,prompt,readOnly:!allowWrite,confirmWrites:Boolean(confirmWrite),

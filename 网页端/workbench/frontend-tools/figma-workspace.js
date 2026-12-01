@@ -71,14 +71,28 @@ function parseURL(value){const url=new URL(value||'https://www.figma.com/files')
 function linkNodeId(value){
   return typeof value==='string'&&value.length<=200&&/^\d+[:-]\d+$/.test(value)?value.replace('-',':'):'';
 }
+function nativeLocation(value,fileKey){
+  if(!value||!fileKey)return null;
+  const url=new URL(value);
+  if(!/^\/(?:design|file)\//.test(url.pathname))return null;
+  let raw=url.searchParams.get('node-id')||url.searchParams.get('node_id');
+  if(!raw&&url.hash){
+    const hash=url.hash.slice(1);
+    const params=new URLSearchParams(hash.includes('?')?hash.slice(hash.indexOf('?')+1):hash);
+    raw=params.get('node-id')||params.get('node_id');
+  }
+  const nodeId=linkNodeId(raw);
+  return nodeId?{fileKey,nodeId}:null;
+}
+function sameNativeLocation(left,right){
+  return Boolean(left&&right&&left.fileKey===right.fileKey&&left.nodeId===right.nodeId);
+}
 function nativeLinkTarget(){
   const host=state.host;
   if(disposed||!state.native||state.online||!host?.available||host.mode!=='remote-figma-web'||host.loading||host.error||
      String(host.projectId)!==String(projectId)||!state.fileKey||host.fileKey!==state.fileKey||host.url!==state.url)return null;
-  const url=new URL(host.url);
-  if(!/^\/(?:design|file)\//.test(url.pathname))return null;
-  const nodeId=linkNodeId(url.searchParams.get('node-id'));
-  return nodeId&&nodeId===linkNodeId(host.nodeId)?{url:host.url,fileKey:host.fileKey,nodeId}:null;
+  const target=nativeLocation(host.url,host.fileKey);
+  return target&&target.nodeId===linkNodeId(host.nodeId)?{...target,url:host.url}:null;
 }
 function clearNativeLink(){
   const previous=nativeProbe;
@@ -90,7 +104,7 @@ function verifiedNativeContext(value,target){
   if(value?.source!=='native-link'||String(value.projectId)!==String(projectId)||value.fileKey!==target.fileKey||
      !Array.isArray(value.targetNodeIds)||!Array.isArray(value.nodes))return null;
   const parsed=parseURL(value.url);
-  if(parsed.fileKey!==target.fileKey||linkNodeId(new URL(parsed.url).searchParams.get('node-id'))!==target.nodeId)return null;
+  if(!sameNativeLocation(nativeLocation(parsed.url,parsed.fileKey),target))return null;
   const readOnly=value.readOnly===true?{readOnly:true,writeMessage:typeof value.writeMessage==='string'?value.writeMessage:''}:{};
   const bound={source:'native-link',projectId,fileKey:target.fileKey,url:parsed.url};
   if(value.targetKind==='page'){
@@ -111,19 +125,21 @@ function verifiedNativeContext(value,target){
 async function syncNativeLink(force=false,{keepCurrent=false}={}){
   const target=nativeLinkTarget();
   if(!target){if(clearNativeLink())renderSelection();return;}
-  if(!force&&nativeProbe?.url===target.url)return;
-  const context=keepCurrent&&nativeProbe?.url===target.url?nativeProbe.context:null;
+  const sameTarget=sameNativeLocation(nativeProbe,target);
+  if(!force&&sameTarget)return;
+  const context=keepCurrent&&sameTarget?nativeProbe.context:null;
   clearNativeLink();
   const probe={...target,controller:new AbortController(),context,checking:true,error:''};
   nativeProbe=probe;
   renderSelection();
-  const isCurrent=()=>nativeProbe===probe&&nativeLinkTarget()?.url===probe.url;
+  const isCurrent=()=>nativeProbe===probe&&sameNativeLocation(nativeLinkTarget(),probe);
   try{
     await persistURL(probe.url);
     if(!isCurrent())return;
     const result=await api('/__local/figma/native-agent?'+query({nodeId:probe.nodeId}),{signal:probe.controller.signal});
     if(!isCurrent())return;
     probe.context=result.available===true?verifiedNativeContext(result.context,probe):null;
+    if(!probe.context)probe.error='无法核对当前 Figma 页面或图层，请重新选择或刷新选区。';
   }catch(error){
     if(isCurrent()&&error.name!=='AbortError'){probe.context=null;probe.error=error.message;}
   }
@@ -201,12 +217,24 @@ async function poll(){
   try{return await pollFlight;}finally{pollFlight=null;}
 }
 async function persistURL(url){
-  if(!projectId||!parseURL(url).fileKey)return;
-  persistTail=persistTail.catch(()=>{}).then(async()=>{if(state.url!==url||savedURL===url)return;const saved=await api('/__local/figma/workspace?'+query(),{method:'PUT',body:JSON.stringify({url})});savedURL=saved.url||url;});return persistTail;
+  const target=parseURL(url);
+  if(!projectId||!target.fileKey)return;
+  const selection=nativeLocation(target.url,target.fileKey);
+  persistTail=persistTail.catch(()=>{}).then(async()=>{
+    const current=nativeLocation(state.url,state.fileKey);
+    if(state.url!==url&&!sameNativeLocation(selection,current))return;
+    const binding=new URL(state.url);
+    if(current&&!linkNodeId(binding.searchParams.get('node-id'))){
+      binding.searchParams.set('node-id',current.nodeId.replace(':','-'));
+    }
+    if(savedURL===binding.href)return;
+    const saved=await api('/__local/figma/workspace?'+query(),{method:'PUT',body:JSON.stringify({url:binding.href})});
+    savedURL=saved.url||binding.href;
+  });return persistTail;
 }
 function setTargetURL(value,{persist=false}={}){
   const parsed=parseURL(value),changed=state.fileKey!==parsed.fileKey;
-  const cleared=state.url!==parsed.url&&clearNativeLink();
+  const cleared=!sameNativeLocation(nativeProbe,nativeLocation(parsed.url,parsed.fileKey))&&clearNativeLink();
   state.url=parsed.url;
   state.fileKey=parsed.fileKey;
   if(document.activeElement!==$('file-url'))$('file-url').value=parsed.url;

@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   editLayerTool,
+  editSubtreeTool,
   prepareFigmaLayerEdit,
   prepareFigmaLayerRead,
+  prepareFigmaSubtreeEdit,
   readLayersTool,
 } from '../../../网页端/workbench/server/figma-native-scene.mjs';
 
@@ -17,8 +19,9 @@ function fixture(){
   const text={id:'1:4',name:'Heading',type:'TEXT',parent:frame,characters:'Example',fontSize:14,
     fontName:fonts[0],getRangeAllFontNames:()=>[...fonts],lineHeight:{unit:'AUTO'},letterSpacing:{unit:'PIXELS',value:0},
     textAlignHorizontal:'LEFT',textAlignVertical:'TOP',textAutoResize:'WIDTH_AND_HEIGHT',textDecoration:'NONE'};
-  frame.children.push(text);
-  const byId=new Map([page,...page.children,text].map(item=>[item.id,item]));
+  const button={id:'1:5',name:'Button',type:'RECTANGLE',parent:frame,cornerRadius:8,width:80,height:40};
+  frame.children.push(text,button);
+  const byId=new Map([page,...page.children,text,button].map(item=>[item.id,item]));
   const loaded=[],written=[];
   const figma={
     mixed:Symbol('mixed'),
@@ -32,7 +35,7 @@ function fixture(){
     async done(){for(const {id,properties} of written)Object.assign(byId.get(id),properties);},
   };
   const run=plan=>new (Object.getPrototypeOf(async function(){}).constructor)('figma','$fig',plan.code)(figma,fig);
-  return {page,frame,text,fonts,figma,loaded,written,run};
+  return {page,frame,text,button,fonts,figma,loaded,written,run};
 }
 
 test('read scope returns a bounded subtree and preserves real node identity',async()=>{
@@ -40,7 +43,7 @@ test('read scope returns a bounded subtree and preserves real node identity',asy
   assert.equal(readLayersTool.function.name,'figma_read_layers');
   const plan=prepareFigmaLayerRead({depth:1,limit:2},f.frame);
   const receipt=plan.verify(await f.run(plan));
-  assert.deepEqual(receipt.layers.map(({id,parentId})=>[id,parentId]),[['1:4','1:2']]);
+  assert.deepEqual(receipt.layers.map(({id,parentId})=>[id,parentId]),[['1:4','1:2'],['1:5','1:2']]);
   assert.equal(receipt.root.width,120);
   assert.equal(receipt.layers[0].characters,'Example');
   assert.equal(receipt.truncated,false);
@@ -101,4 +104,37 @@ test('layout-controlled positions, bound strokes, and locked parents reject befo
   const resizeText=prepareFigmaLayerEdit({nodeId:f.text.id,fontSize:16},f.text);
   assert.deepEqual(await f.run(resizeText),{problem:'locked'});
   assert.deepEqual(f.written,[]);
+});
+
+test('a single subtree batch confirms and writes two native children with different properties',async()=>{
+  const f=fixture();
+  const plan=prepareFigmaSubtreeEdit({updates:[
+    {nodeId:f.text.id,fontSize:24},{nodeId:f.button.id,cornerRadius:12},
+  ]},f.frame,new Map([[f.text.id,f.text],[f.button.id,f.button]]));
+  assert.equal(editSubtreeTool.function.name,'figma_edit_subtree');
+  assert.deepEqual(plan.targets,[{name:'Heading',changes:['字号改为 24']},{name:'Button',changes:['圆角改为 12']}]);
+  const receipt=plan.verify(await f.run(plan));
+  assert.equal(receipt.rootNodeId,f.frame.id);
+  assert.deepEqual(receipt.updates.map(update=>[update.nodeId,update.changes]),[
+    [f.text.id,{fontSize:24}],[f.button.id,{cornerRadius:12}],
+  ]);
+  assert.deepEqual(f.written.map(entry=>entry.id),[f.text.id,f.button.id]);
+  assert.equal(f.text.fontSize,24);
+  assert.equal(f.button.cornerRadius,12);
+});
+
+test('a child moved or locked before dispatch rejects the entire subtree batch before changes',async()=>{
+  const f=fixture();
+  const children=new Map([[f.text.id,f.text],[f.button.id,f.button]]);
+  const plan=prepareFigmaSubtreeEdit({updates:[
+    {nodeId:f.text.id,fontSize:24},{nodeId:f.button.id,cornerRadius:12},
+  ]},f.frame,children);
+  f.button.parent=f.page;
+  assert.throws(()=>plan.verify({problem:'moved',nodeId:f.button.id}),/Button.*移出/);
+  assert.deepEqual(await f.run(plan),{problem:'moved',nodeId:f.button.id});
+  f.button.parent=f.frame;
+  f.button.locked=true;
+  assert.deepEqual(await f.run(plan),{problem:'locked',nodeId:f.button.id});
+  assert.deepEqual(f.written,[]);
+  assert.throws(()=>prepareFigmaSubtreeEdit({updates:[{nodeId:'1:3',rotation:15}]},f.frame,children),/唯一的已核对 ID/);
 });
