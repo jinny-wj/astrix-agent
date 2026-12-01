@@ -1,4 +1,4 @@
-import {figmaWorkspaceRoute,normalizeFigmaWorkspaceURL} from './figma-workspace.mjs';
+import {figmaWorkspaceRoute,nativeFigmaDraftBinding,normalizeFigmaWorkspaceURL} from './figma-workspace.mjs';
 
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
 const accountId=value=>typeof value==='string'&&value.length>0&&value.length<=256&&!/[\u0000-\u001f\u007f]/.test(value)?value:null;
@@ -23,6 +23,7 @@ export function createFigmaCatalogOpen({api,workspace,resolveFile}) {
   }
   function candidates({accountId:currentAccount}={}) {
     return api.state.projects.flatMap(project=>{
+      if(nativeFigmaDraftBinding(project))return [];
       const target=binding(project);
       const owner=accountId(project.figmaAccountId);
       return target?[{url:target.url,projectId:project.id,...(owner?{accountId:owner}:{}),...(owner&&owner===currentAccount?{localName:project.projectName}:{})}]:[];

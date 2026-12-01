@@ -173,6 +173,13 @@ async function handle(req,res) {
       if(surface!=='desktop')return json(res,{error:'请在 Astrix 客户端中打开新建的 Figma 设计稿'},403);
       return json(res,figmaWorkspace.openDraft(body));
     }
+    if(url.pathname==='/__local/figma/workspace/drafts'){
+      if(!['GET','POST'].includes(req.method))return json(res,{error:'Method not allowed'},405);
+      if(surface!=='desktop')return json(res,{error:'请在 Astrix 客户端中打开本地 Figma 草稿'},403);
+      const fetchSite=req.headers['sec-fetch-site'];
+      if(fetchSite&&!['same-origin','none'].includes(fetchSite))return json(res,{error:'Cross-origin requests are disabled'},403);
+      return json(res,req.method==='GET'?figmaWorkspace.listNativeDrafts():figmaWorkspace.resumeNativeDraft(body));
+    }
     if(url.pathname==='/__local/figma/native-agent'){
       if(req.method!=='GET')return json(res,{error:'Method not allowed'},405);
       if(!nativeFigmaAgent)return json(res,{available:false});

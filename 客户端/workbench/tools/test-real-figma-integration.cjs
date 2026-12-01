@@ -125,6 +125,35 @@ async function checkDraftCreationHandoff(){
   report.assertions.draftReusesSignedInPartition=usesPartition(remote)&&requests.some(request=>request.route==='files'&&request.signedIn)&&
     requests.some(request=>request.route==='draft'&&request.signedIn)&&
     navigations.every(navigation=>navigation.url===shortcutURL||navigation.url===draftURL);
+  const {sessionId}=await request('/api/session/v2/create',{projectId,title:'Astrix 本机草稿回归'});
+  const historyMarker='Astrix Local Draft Resume Marker';
+  await request('/api/message/create',{sessionId,messageRole:'user',messageContent:historyMarker});
+  const initialProjects=await request('/api/project/v2/list');
+  await main(`void window.open(${JSON.stringify(origin+'/home')}, '_blank')`);
+  await until(()=>win.webContents.getURL()===origin+'/home'&&!win.webContents.isLoadingMainFrame(),'Return to Astrix Home');
+  try{
+    await until(()=>main(`(()=>{
+      const card=[...document.querySelectorAll('.catalog-native-draft')]
+        .find(item=>item.dataset.draftProjectId===${JSON.stringify(projectId)});
+      return card?.offsetWidth>0&&!card.disabled&&card.textContent.includes('本机草稿');
+    })()`),'The original local draft is listed independently of OAuth',15000);
+    await main(`[...document.querySelectorAll('.catalog-native-draft')]
+      .find(item=>item.dataset.draftProjectId===${JSON.stringify(projectId)}).click()`);
+    await until(()=>win.webContents.getURL()!==origin+'/home','The local draft card opens a Design project',12000);
+  }catch(error){
+    const notice=await main("document.querySelector('.figma-local-draft-notice')?.textContent||''");
+    throw Error(error.message+(notice?' '+notice:''));
+  }
+  await until(()=>main(`document.body.innerText.includes(${JSON.stringify(historyMarker)})`),'The existing chat message reappears in Design',15000);
+  const opened=new URL(win.webContents.getURL());
+  await until(()=>host.status().projectId===projectId&&host.status().visible&&host.view?.webContents.getURL()===draftURL,
+    'The same native Figma file is visible after resuming the local draft',15000);
+  const finalProjects=await request('/api/project/v2/list');
+  report.assertions.localDraftReopensOriginalChat=opened.pathname==='/aicode-v2'&&opened.searchParams.get('id')===projectId&&
+    opened.searchParams.get('autoOpenFigma')==='true'&&opened.searchParams.get('sessionId')===sessionId;
+  report.assertions.localDraftDoesNotCreateAnotherProject=finalProjects.length===initialProjects.length&&
+    finalProjects.some(project=>String(project.id)===projectId&&project.latestSessionId===sessionId)&&
+    requests.filter(request=>request.route==='shortcut').length===1;
   if(!Object.values(report.assertions).every(Boolean))throw Error('A Figma draft handoff assertion failed');
 }
 

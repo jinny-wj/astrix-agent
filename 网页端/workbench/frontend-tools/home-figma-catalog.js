@@ -1,4 +1,4 @@
-import {createFigmaCatalog,figmaCatalogInput,figmaCatalogError,figmaCatalogDesignRoute,requestFigmaCatalogOpen,desktopFigmaDraftURL,bindDesktopFigmaDraft} from './figma-catalog-model.mjs';
+import {createFigmaCatalog,createLocalFigmaDrafts,figmaCatalogInput,figmaCatalogError,figmaCatalogDesignRoute,requestFigmaCatalogOpen,desktopFigmaDraftURL,bindDesktopFigmaDraft} from './figma-catalog-model.mjs';
 
 export function createHomeFigmaDraft({native,request,origin,navigate,isHome,onChange}) {
   let draftURL=null,operation=null,phase='idle',message='',failed=false;
@@ -62,8 +62,13 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
   const desktop=window.m0LocalDesktop?.isDesktop===true;
   const native=desktop&&window.m0LocalFigma;
   const draft=typeof native?.createDraft==='function'?createHomeFigmaDraft({native,request,navigate,origin:location.origin,isHome:()=>active&&isHome(),onChange:renderDraft}):null;
+  const localDrafts=desktop?createLocalFigmaDrafts({request,navigate,origin:location.origin,
+    isHome:()=>active&&isHome(),onChange:renderLocalDrafts}):null;
   const store=createFigmaCatalog({request,now,onChange:state=>{latest=state;if(opening&&(state.authenticated===false||state.accountId&&opening.accountId&&state.accountId!==opening.accountId)){opening.controller.abort();opening=null;}render();}});
   latest=store.snapshot();
+  const dateFormat=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric'});
+  const matchingFiles=(files,query)=>files.filter(file=>file.name.toLocaleLowerCase().includes(query));
+  const searchQuery=()=>controls.search.value.trim().toLocaleLowerCase();
   function catalogError(code){
     if(desktop&&code===401)return '点击“授权读取文件”，即可验证并读取可访问的 Figma 设计稿。';
     if(desktop&&code===503)return '文件列表授权尚未配置。点击“授权读取文件”查看说明。';
@@ -75,47 +80,77 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
     const pending=state.phase!=='idle';
     controls.create.disabled=pending;
     controls.grid.inert=pending;
+    if(controls.localGrid)controls.localGrid.inert=pending;
     controls.notice.hidden=pending;
     controls.create.textContent={restoring:'检查中…',creating:'正在新建…',opening:'正在打开…'}[state.phase]||
       (state.canResume?'继续打开':'新建设计稿');
     controls.draftNotice.textContent=state.message;controls.draftNotice.dataset.kind=state.failed?'error':'info';
   }
   async function openFile(file,button){
-    if(opening||(draft&&draft.snapshot().phase!=='idle'))return;
+    if(opening||localDrafts?.snapshot().opening||(draft&&draft.snapshot().phase!=='idle'))return;
     const operation={controller:new AbortController(),accountId:latest.accountId,message:'正在打开“'+file.name+'”…'};opening=operation;
     button.disabled=true;feedback(operation.message);
     try{
       const response=await requestFigmaCatalogOpen(file.url,{request,open:window.open.bind(window),desktop,signal:AbortSignal.any([operation.controller.signal,AbortSignal.timeout(25000)])});
       if(!response.ok){if(response.status===401)store.unauthorized();throw Error(catalogError(response.status));}
       const result=await response.json();
-      if(!active||opening!==operation||operation.controller.signal.aborted)return;
+      if(!active||!isHome()||opening!==operation||operation.controller.signal.aborted)return;
       navigate(figmaCatalogDesignRoute(result.route,location.origin));
     }catch(error){if(!operation.controller.signal.aborted)feedback(error.message||'暂时无法打开设计稿，请重试。');}
     finally{if(opening===operation)opening=null;button.disabled=false;}
   }
-  function card(file){
-    const button=document.createElement('button');button.type='button';button.className='figma-file-card';button.setAttribute('aria-label','打开设计稿：'+file.name);
+  function card(file,local=false){
+    const button=document.createElement('button');button.type='button';button.className='figma-file-card';
+    button.setAttribute('aria-label',(local?'打开本机草稿：':'打开设计稿：')+file.name);
+    if(local){button.classList.add('catalog-native-draft');button.dataset.draftProjectId=file.projectId;}
     const cover=document.createElement('span');cover.className='figma-file-cover';
     const fallback=()=>{cover.replaceChildren();const icon=document.createElement('span');icon.className='figma-file-no-preview';icon.innerHTML='<svg viewBox="0 0 32 40" aria-hidden="true"><path d="M7 2h12l8 8v27H7z"/><path d="M19 2v9h8M12 20h10M12 26h10"/></svg>';const label=document.createElement('span');label.textContent=file.name;icon.appendChild(label);cover.appendChild(icon);};
     if(file.thumbnailUrl){const image=document.createElement('img');image.src=file.thumbnailUrl;image.alt='';image.loading='lazy';image.decoding='async';image.referrerPolicy='no-referrer';image.onerror=fallback;cover.appendChild(image);}else fallback();
     const copy=document.createElement('span');copy.className='figma-file-copy';
     const name=document.createElement('strong');name.textContent=file.name;name.title=file.name;
     const meta=document.createElement('span');meta.className='figma-file-meta';
-    const source=file.localOnly?'本地绑定 · 待验证':{saved:'已添加',workspace:'工作区',team:'团队'}[file.source];
-    meta.textContent=[source,file.lastModified?'更新于 '+new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric'}).format(new Date(file.lastModified)):null].filter(Boolean).join(' · ')||'Figma 设计稿';
-    copy.append(name,meta);button.append(cover,copy);button.onclick=()=>void openFile(file,button);return button;
+    const source=local?'本机草稿':file.localOnly?'本地绑定 · 待验证':{saved:'已添加',workspace:'工作区',team:'团队'}[file.source];
+    const updated=local?file.updatedAt:file.lastModified;
+    meta.textContent=[source,updated?'更新于 '+dateFormat.format(new Date(updated)):null].filter(Boolean).join(' · ')||'Figma 设计稿';
+    copy.append(name,meta);button.append(cover,copy);
+    button.onclick=()=>{
+      if(!local)return void openFile(file,button);
+      if(!opening&&(!draft||draft.snapshot().phase==='idle'))return void localDrafts.open(file);
+    };
+    return button;
+  }
+  function renderRefresh(){
+    const cloudBusy=['loading','adding'].includes(latest.phase);
+    const busy=cloudBusy&&(!localDrafts||localDrafts.snapshot().phase==='loading');
+    controls.refresh.disabled=busy;
+    controls.refresh.textContent=busy?'刷新中…':'刷新';
+  }
+  function renderLocalDrafts(state=localDrafts?.snapshot()){
+    if(!state||!controls?.localGrid||!host?.isConnected)return;
+    const query=searchQuery(),files=matchingFiles(state.drafts,query);
+    const cards=files.map(file=>{const button=card(file,true);button.disabled=Boolean(state.opening);return button;});
+    controls.localGrid.replaceChildren(...cards);
+    controls.localGrid.setAttribute('aria-busy',String(state.phase==='loading'));
+    const {opening:projectId,openError,phase}=state;
+    controls.localNotice.textContent=projectId?'正在打开本机草稿…':openError||
+      (phase==='error'?'本机草稿列表暂不可用，请刷新后重试。':'');
+    controls.localNotice.dataset.kind=openError||phase==='error'?'error':'info';
+    controls.localEmpty.hidden=files.length>0||phase==='error';
+    controls.localEmpty.textContent=phase==='loading'?'正在读取本机草稿…':
+      query?'没有找到匹配的本机草稿。':'暂无本机草稿。';
+    renderRefresh();
   }
   function render(){
     if(!controls||!host?.isConnected)return;
-    const state=latest,busy=['loading','adding'].includes(state.phase),query=controls.search.value.trim().toLocaleLowerCase();
-    host.setAttribute('aria-busy',String(busy));controls.refresh.disabled=busy;controls.team.disabled=busy;controls.team.hidden=!state.teamConfigured;controls.add.disabled=state.phase==='adding';
-    controls.refresh.textContent=state.phase==='loading'?'刷新中…':'刷新';
+    const state=latest,busy=['loading','adding'].includes(state.phase),query=searchQuery();
+    controls.grid.setAttribute('aria-busy',String(busy));controls.team.disabled=busy;controls.team.hidden=!state.teamConfigured;controls.add.disabled=state.phase==='adding';
+    renderRefresh();
     controls.count.textContent=state.files.length?'· '+state.files.length:'';
     const catalogAuth=state.phase==='unauthorized'?401:state.phase==='unconfigured'?503:null;
     controls.notice.textContent=opening?.message||(desktop&&catalogAuth?catalogError(catalogAuth):state.message);
     controls.notice.dataset.kind=state.phase==='error'||state.phase==='unconfigured'?'error':'info';
-    const files=state.files.filter(file=>file.name.toLocaleLowerCase().includes(query));
-    controls.grid.replaceChildren(...files.map(card));
+    const files=matchingFiles(state.files,query);
+    controls.grid.replaceChildren(...files.map(file=>card(file)));
     controls.empty.hidden=files.length>0;
     controls.empty.textContent=desktop&&catalogAuth?'授权后可查看有权限访问的设计稿。':busy&&!state.files.length?'正在读取设计稿…':state.phase==='unauthorized'?'连接 Figma 后，添加你有权限访问的设计稿。':state.phase==='unconfigured'?'请先通过顶部“连接 Figma”配置授权。':query?'没有找到匹配的设计稿。':state.phase==='error'?'列表暂不可用，可点击刷新重试。':'添加 Figma 链接，即可在这里打开真实设计稿。';
   }
@@ -138,8 +173,16 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
   }
   function mount(next){
     host=next;host.classList.add('astrix-figma-catalog');
-    host.innerHTML='<div class="figma-catalog-head"><div class="figma-catalog-heading"><h2>Figma 设计稿 <span class="figma-catalog-count"></span></h2><p>当前账号可访问的已连接文件</p></div><div class="figma-catalog-actions"><input type="search" aria-label="搜索设计稿" placeholder="搜索设计稿"><button type="button" class="catalog-team" hidden>同步来源</button><button type="button" class="catalog-refresh">刷新</button><button type="button" class="catalog-add catalog-primary">添加设计稿</button></div></div><p class="figma-catalog-notice" role="status" aria-live="polite"></p><div class="figma-catalog-grid"></div><p class="figma-catalog-empty"></p>';
-    controls={search:host.querySelector('input'),team:host.querySelector('.catalog-team'),refresh:host.querySelector('.catalog-refresh'),add:host.querySelector('.catalog-add'),count:host.querySelector('.figma-catalog-count'),notice:host.querySelector('.figma-catalog-notice'),grid:host.querySelector('.figma-catalog-grid'),empty:host.querySelector('.figma-catalog-empty')};
+    const localSection=localDrafts?'<section class="figma-local-drafts" data-astrix-local-figma-drafts aria-label="本机草稿"><h3 class="figma-catalog-section-title">本机草稿</h3><p class="figma-catalog-notice figma-local-draft-notice" role="status" aria-live="polite"></p><div class="figma-catalog-grid figma-local-draft-grid"></div><p class="figma-catalog-empty figma-local-draft-empty"></p></section>':'';
+    const count='<span class="figma-catalog-count"></span>';
+    const heading=localDrafts?'<h2>Figma 设计稿</h2>':`<h2>Figma 设计稿 ${count}</h2><p>当前账号可访问的已连接文件</p>`;
+    const cloudHeading=localDrafts?`<h3 class="figma-catalog-section-title">账号设计稿 ${count}</h3>`:'';
+    host.innerHTML=`<div class="figma-catalog-head"><div class="figma-catalog-heading">${heading}</div><div class="figma-catalog-actions"><input type="search" aria-label="搜索设计稿" placeholder="搜索设计稿"><button type="button" class="catalog-team" hidden>同步来源</button><button type="button" class="catalog-refresh">刷新</button><button type="button" class="catalog-add catalog-primary">添加设计稿</button></div></div>${localSection}<section aria-label="账号设计稿">${cloudHeading}<p class="figma-catalog-notice figma-cloud-catalog-notice" role="status" aria-live="polite"></p><div class="figma-catalog-grid figma-cloud-catalog-grid"></div><p class="figma-catalog-empty figma-cloud-catalog-empty"></p></section>`;
+    controls={search:host.querySelector('input'),team:host.querySelector('.catalog-team'),refresh:host.querySelector('.catalog-refresh'),
+      add:host.querySelector('.catalog-add'),count:host.querySelector('.figma-catalog-count'),notice:host.querySelector('.figma-cloud-catalog-notice'),
+      grid:host.querySelector('.figma-cloud-catalog-grid'),empty:host.querySelector('.figma-cloud-catalog-empty'),
+      localNotice:host.querySelector('.figma-local-draft-notice'),localGrid:host.querySelector('.figma-local-draft-grid'),
+      localEmpty:host.querySelector('.figma-local-draft-empty')};
     if(desktop){
       const oauthMount=document.createElement('span');
       oauthMount.dataset.astrixFigmaOauthMount='';
@@ -149,17 +192,20 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
       const create=document.createElement('button'),draftNotice=document.createElement('p');
       create.type='button';create.className='catalog-create catalog-primary';
       draftNotice.className='figma-catalog-notice';draftNotice.setAttribute('role','status');draftNotice.setAttribute('aria-live','polite');
-      controls.add.classList.remove('catalog-primary');controls.add.before(create);controls.notice.before(draftNotice);
+      controls.add.classList.remove('catalog-primary');controls.add.before(create);host.querySelector('.figma-catalog-head').after(draftNotice);
       controls.create=create;controls.draftNotice=draftNotice;
       create.onclick=async()=>{
-        if(opening)return;
+        if(opening||localDrafts?.snapshot().opening)return;
         const opened=await draft.start();
         if(!opened&&active&&home())window.dispatchEvent(new Event('astrix-figma-web-refresh'));
       };
       renderDraft();
     }
-    controls.search.oninput=render;controls.refresh.onclick=()=>void store.refresh({force:true});controls.team.onclick=()=>void store.refresh({force:true,team:true});
+    controls.search.oninput=()=>{renderLocalDrafts();render();};
+    controls.refresh.onclick=()=>{void localDrafts?.refresh();void store.refresh({force:true});};
+    controls.team.onclick=()=>void store.refresh({force:true,team:true});
     controls.add.onclick=()=>{ensureDialog();returnFocus=controls.add;dialog.showModal();dialog.querySelector('input').focus();};
+    renderLocalDrafts();void localDrafts?.refresh();
     render();void store.resume();
   }
   function syncDraftRoute(){
@@ -168,13 +214,15 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
     wasHome=atHome;
     if(atHome){
       void draft?.restore();
-      if(host?.isConnected)void store.resume();
+      if(host?.isConnected){void localDrafts?.refresh();void store.resume();}
     }else{
+      opening?.controller.abort();opening=null;
       draft?.cancel();
+      localDrafts?.suspend();
       if(active)store.suspend();
     }
   }
-  function reconcile(){queued=false;syncDraftRoute();const next=document.querySelector('[data-astrix-figma-catalog]');if(next&&next!==host)mount(next);}
+  function reconcile(){queued=false;syncDraftRoute();if(!active||!isHome())return;const next=document.querySelector('[data-astrix-figma-catalog]');if(next&&next!==host)mount(next);}
   function schedule(){if(!queued){queued=true;requestAnimationFrame(reconcile);}}
   new MutationObserver(schedule).observe(document.body,{childList:true,subtree:true});
   const canRefresh=()=>active&&home()&&host?.isConnected&&!opening&&(!draft||draft.snapshot().phase==='idle');
@@ -186,5 +234,6 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
   addEventListener('pagehide',()=>{active=false;syncDraftRoute();opening?.controller.abort();opening=null;dialog?.close();store.suspend();});
   addEventListener('pageshow',()=>{active=true;syncDraftRoute();schedule();if(home()&&host?.isConnected)void store.resume();});
   reconcile();
-  return {store,refresh:()=>store.refresh({force:true}),dispose(){active=false;clearInterval(poll);store.dispose();opening?.controller.abort();draft?.cancel();dialog?.remove();}};
+  return {store,refresh:()=>Promise.all([store.refresh({force:true}),localDrafts?.refresh()]),
+    dispose(){active=false;clearInterval(poll);store.dispose();opening?.controller.abort();draft?.cancel();localDrafts?.suspend();dialog?.remove();}};
 }

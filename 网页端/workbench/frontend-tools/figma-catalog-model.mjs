@@ -143,6 +143,70 @@ export function desktopFigmaDraftURL(value) {
   return input.url;
 }
 
+const localDraftsPath='/__local/figma/workspace/drafts';
+
+function normalizeLocalFigmaDrafts(value) {
+  if(!Array.isArray(value?.drafts))throw Error('本机草稿列表暂不可用。');
+  const drafts=[],projects=new Set();
+  for(const entry of value.drafts){
+    if(typeof entry?.projectId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(entry.projectId)||projects.has(entry.projectId)||
+       typeof entry.name!=='string'||!entry.name.trim())continue;
+    let url;
+    try{url=desktopFigmaDraftURL(entry);}catch{continue;}
+    const updatedAt=Number.isFinite(entry.updatedAt)&&entry.updatedAt>0&&entry.updatedAt<=8.64e15?entry.updatedAt:null;
+    projects.add(entry.projectId);
+    drafts.push({projectId:entry.projectId,fileKey:entry.fileKey,name:entry.name.trim().slice(0,128),url,updatedAt});
+  }
+  return drafts;
+}
+
+export function createLocalFigmaDrafts({request,origin,navigate,isHome,onChange}) {
+  const initial={drafts:[],phase:'idle',opening:null,openError:''};
+  let state=initial,reading=null,opening=null;
+  const snapshot=()=>({...state,drafts:[...state.drafts]});
+  const publish=next=>{state={...state,...next};onChange(snapshot());};
+  const signal=(controller,ms)=>AbortSignal.any([controller.signal,AbortSignal.timeout(ms)]);
+  async function refresh(){
+    if(reading||!isHome())return;
+    const read=new AbortController();reading=read;
+    publish({phase:'loading',openError:''});
+    try{
+      const response=await request(localDraftsPath,{credentials:'same-origin',cache:'no-store',signal:signal(read,15000)});
+      if(!response.ok)throw Error('本机草稿列表暂不可用。');
+      const drafts=normalizeLocalFigmaDrafts(await response.json());
+      if(reading===read&&isHome())publish({drafts,phase:'ready'});
+    }catch{
+      if(reading===read&&isHome())publish({phase:'error'});
+    }finally{if(reading===read)reading=null;}
+  }
+  async function open({projectId,fileKey}){
+    if(opening||!isHome()||!state.drafts.some(draft=>draft.projectId===projectId&&draft.fileKey===fileKey))return;
+    const controller=new AbortController();opening=controller;
+    const owns=()=>opening===controller&&isHome();
+    publish({opening:projectId,openError:''});
+    try{
+      const response=await request(localDraftsPath,{method:'POST',headers:{'content-type':'application/json'},credentials:'same-origin',
+        cache:'no-store',body:JSON.stringify({projectId,fileKey}),signal:signal(controller,15000)});
+      if(response.status===404||response.status===409)throw Error('本机草稿已移除或绑定有变动，请刷新列表后重试。');
+      if(!response.ok)throw Error('暂时无法打开本机草稿，请重试。');
+      const result=await response.json(),route=figmaCatalogDesignRoute(result?.route,origin),params=new URL(route,origin).searchParams;
+      if(result.projectId!==projectId||params.getAll('id').length!==1||params.get('id')!==projectId||params.get('autoOpenFigma')!=='true')
+        throw Error('本机草稿的项目不匹配，请刷新列表后重试。');
+      if(owns())navigate(route);
+    }catch(error){
+      if(owns())publish({openError:error?.message||'暂时无法打开本机草稿，请重试。'});
+    }finally{
+      if(opening===controller){opening=null;if(isHome())publish({opening:null});}
+    }
+  }
+  function suspend(){
+    reading?.abort();reading=null;
+    opening?.abort();opening=null;
+    publish(initial);
+  }
+  return {snapshot,refresh,open,suspend};
+}
+
 export async function bindDesktopFigmaDraft(url,{request,origin,signal}) {
   const response=await request('/__local/figma/workspace/open-draft',{
     method:'POST',headers:{'content-type':'application/json'},credentials:'same-origin',cache:'no-store',body:JSON.stringify({url}),signal,

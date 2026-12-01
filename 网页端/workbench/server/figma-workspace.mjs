@@ -70,6 +70,23 @@ export function normalizeFigmaWorkspaceURL(value){
   return {url:url.href,fileKey:file?.fileKey||null};
 }
 
+function normalizeNativeDraftURL(value){
+  const binding=normalizeFigmaWorkspaceURL(value);
+  const file=parseFigmaFilePath(new URL(binding.url).pathname);
+  if(!file||file.isBranch||!['design','file'].includes(file.kind)||/^(?:new|drafts|login|signup|files)$/i.test(file.fileKey))
+    throw fail('尚未收到 Figma 新设计稿的文件链接');
+  return binding;
+}
+
+export function nativeFigmaDraftBinding(project){
+  if(!project?.figmaDraftFileKey||project.figmaDraftFileKey!==project.figmaKey||
+    project.figmaAccountId!=null&&project.figmaAccountId!=='')return null;
+  try{
+    const binding=normalizeNativeDraftURL(project.figmaUrl);
+    return binding.fileKey===project.figmaDraftFileKey?binding:null;
+  }catch{return null;}
+}
+
 export function figmaWorkspaceRoute(api,project){
   const params=new URLSearchParams({id:String(project.id),mode:'spark',autoOpenFigma:'true'});
   const session=project.latestSessionId&&api.findSession(project.latestSessionId);
@@ -98,22 +115,44 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     }
     return {projectId:project.id,...binding};
   }
+  const projectIdPattern=/^[A-Za-z0-9_-]{1,128}$/;
+  function listNativeDrafts(){
+    const drafts=[];
+    for(const project of api.state.projects){
+      const binding=nativeFigmaDraftBinding(project),projectId=String(project.id??'');
+      if(!binding||!projectIdPattern.test(projectId))continue;
+      const name=typeof project.projectName==='string'&&project.projectName.trim().slice(0,128)||'未命名设计稿';
+      const updatedAt=Number.isFinite(project.updatedAt)?project.updatedAt:0;
+      drafts.push({projectId,fileKey:binding.fileKey,name,url:binding.url,updatedAt});
+    }
+    return {drafts:drafts.sort((first,second)=>second.updatedAt-first.updatedAt)};
+  }
+  function selectDraft(project){
+    if(typeof project.projectPath!=='string'||!path.isAbsolute(project.projectPath))
+      throw fail('本地项目目录不可用，请检查后重新打开设计稿',409);
+    const selected=api.selectWorkspace(project.projectPath,{projectId:project.id});
+    if(!selected.success)throw fail('本地项目目录不可用，请检查后重新打开设计稿',409);
+    return figmaWorkspaceRoute(api,project);
+  }
+  function resumeNativeDraft(body){
+    if(!body||typeof body!=='object'||Array.isArray(body)||
+      Object.keys(body).length!==2||!Object.hasOwn(body,'projectId')||!Object.hasOwn(body,'fileKey')||
+      typeof body.projectId!=='string'||!projectIdPattern.test(body.projectId)||
+      typeof body.fileKey!=='string'||!projectIdPattern.test(body.fileKey))
+      throw fail('请重新选择有效的本地 Figma 草稿');
+    const project=api.findProject(body.projectId);
+    if(!project)throw fail('草稿的本地项目已不存在，请刷新草稿列表',404);
+    if(nativeFigmaDraftBinding(project)?.fileKey!==body.fileKey)
+      throw fail('草稿的本地绑定已变化，请刷新草稿列表',409);
+    return {projectId:body.projectId,route:selectDraft(project)};
+  }
   function openDraft(body){
     if(!body||typeof body!=='object'||Object.keys(body).length!==1||!Object.hasOwn(body,'url')||typeof body.url!=='string')throw fail('请选择 Figma 新建的设计稿');
-    const draft=normalizeFigmaWorkspaceURL(body.url);
-    const pathname=new URL(draft.url).pathname;
-    if(!/^\/(?:design|file)\/[A-Za-z0-9_-]+(?:\/|$)/.test(pathname)||/^(?:new|drafts|login|signup|files)$/i.test(draft.fileKey||''))throw fail('尚未收到 Figma 新设计稿的文件链接');
+    const draft=normalizeNativeDraftURL(body.url);
 
     // This route binds a local project. File access is checked by Figma in the editor.
-    const project=api.state.projects.find(item=>{
-      if(item.figmaAccountId||item.figmaDraftFileKey!==draft.fileKey||item.figmaKey!==draft.fileKey)return false;
-      try{return normalizeFigmaWorkspaceURL(item.figmaUrl).fileKey===draft.fileKey;}catch{return false;}
-    });
-    if(project){
-      const selected=api.selectWorkspace(project.projectPath,{projectId:project.id});
-      if(!selected.success)throw fail('本地项目目录不可用，请检查后重新打开设计稿',409);
-      return {projectId:project.id,route:figmaWorkspaceRoute(api,project)};
-    }
+    const project=api.state.projects.find(item=>nativeFigmaDraftBinding(item)?.fileKey===draft.fileKey);
+    if(project)return {projectId:project.id,route:selectDraft(project)};
     const created=api.createProject({mode:'spark',projectName:'未命名设计稿'},{figmaDraft:draft});
     return {projectId:created.id,route:figmaWorkspaceRoute(api,created)};
   }
@@ -243,5 +282,5 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     const imported=await context.files.importProject([...files,...assets.map(asset=>({...asset,path:directory+'/'+asset.path}))],{allowBinary:true});
     return {...output,files,assets:assets.map(asset=>({path:directory+'/'+asset.path,size:asset.content.length,sha256:createHash('sha256').update(asset.content).digest('hex')})),directory,imported,fileKey:captured.fileKey,projectId:context.projectId};
   }
-  return {get,set,openDraft,capture,metadata,generate,resolve,exportHTML,exportAsset};
+  return {get,set,openDraft,listNativeDrafts,resumeNativeDraft,capture,metadata,generate,resolve,exportHTML,exportAsset};
 }

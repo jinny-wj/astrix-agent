@@ -168,7 +168,7 @@ test('native Figma draft opens once without OAuth and persists its binding with 
 
   assert.equal((await fetch(endpoint)).status,405);
   assert.equal((await open({url:URL},'https://www.figma.com')).status,403);
-  for(const url of ['https://figma.new/','https://www.figma.com/login','https://www.figma.com/design/new','https://www.figma.com/design//'+KEY,'https://www.figma.com/board/'+KEY,'https://www.figma.com.evil.example/design/'+KEY])assert.equal((await open({url})).status,400,url);
+  for(const url of ['https://figma.new/','https://www.figma.com/login','https://www.figma.com/design/new','https://www.figma.com/design//'+KEY,'https://www.figma.com/board/'+KEY,'https://www.figma.com.evil.example/design/'+KEY,'https://www.figma.com/design/'+KEY+'/branch/BranchFile_456'])assert.equal((await open({url})).status,400,url);
   assert.equal((await open({url:URL,title:'untrusted title'})).status,400);
   assert.equal(app.api.state.projects.length,0);
 
@@ -192,6 +192,110 @@ test('native Figma draft opens once without OAuth and persists its binding with 
   assert.equal(saved.figmaDraftFileKey,KEY);
   assert.equal(saved.figmaAccountId,undefined);
   assert.equal(reads,0);
+});
+
+test('desktop native draft cards resume the exact local workspace and chat independently of OAuth catalog',async t=>{
+  const directory=await fs.mkdtemp(path.join(tmpdir(),'astrix-figma-native-resume-'));
+  let oauthReads=0;
+  const app=createWorkbenchApplication({surface:'desktop',dataDir:path.join(directory,'data'),workspaceRoot:path.join(directory,'workspace'),port:4317,
+    resolveFigmaCatalogFile:()=>{
+      oauthReads++;
+      return {accountId:'account-one',file:{key:KEY,name:'OAuth design',url:URL}};
+    }});
+  const server=http.createServer(app.handle);
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const origin='http://127.0.0.1:'+server.address().port,endpoint='/__local/figma/workspace/drafts';
+  t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await app.close();await fs.rm(directory,{recursive:true,force:true});});
+  const request=(route,{method='GET',body,headers={}}={})=>fetch(origin+route,{method,headers:{origin,'content-type':'application/json',...headers},...(body&&{body:JSON.stringify(body)})});
+  const post=(route,body)=>request(route,{method:'POST',body});
+  const create=async url=>{
+    const response=await post('/__local/figma/workspace/open-draft',{url});
+    assert.equal(response.status,200);
+    const {projectId}=await response.json();
+    return app.api.findProject(projectId);
+  };
+  const original=await create(URL),secondKey='DifferentDraft456',secondURL='https://www.figma.com/design/'+secondKey;
+  const second=await create(secondURL);
+  const session=app.api.createSession({projectId:original.id,title:'Original draft chat'});
+  const otherSession=app.api.createSession({projectId:second.id,title:'Different draft chat'});
+  original.updatedAt=100;second.updatedAt=200;
+  const legacy=app.api.createProject({mode:'spark',projectName:'Legacy design'});
+  Object.assign(app.api.findProject(legacy.id),{figmaUrl:URL,figmaKey:KEY});
+  const cloud=app.api.createProject({mode:'spark',projectName:'OAuth design'});
+  Object.assign(app.api.findProject(cloud.id),{figmaUrl:URL,figmaKey:KEY,figmaAccountId:'account-one',figmaDraftFileKey:KEY});
+  const fallbackUrl=URL.replace(KEY,'UnavailableDraft123');
+  const unavailable=await create(fallbackUrl),unavailableId=String(unavailable.id);
+  await fs.rename(unavailable.projectPath,unavailable.projectPath+'-moved');
+  unavailable.updatedAt=0;
+
+  const files=await request(endpoint);
+  assert.equal(files.status,200);
+  assert.equal(files.headers.get('cache-control'),'no-store');
+  assert.deepEqual((await files.json()).drafts,[
+    {projectId:String(second.id),fileKey:secondKey,name:'未命名设计稿',url:secondURL,updatedAt:200},
+    {projectId:String(original.id),fileKey:KEY,name:'未命名设计稿',url:URL,updatedAt:100},
+    {projectId:unavailableId,fileKey:'UnavailableDraft123',name:'未命名设计稿',url:fallbackUrl,updatedAt:0},
+  ]);
+  const candidates=app.getFigmaCatalogCandidates({accountId:'account-one'});
+  assert.deepEqual(candidates.map(record=>record.projectId),[cloud.id,legacy.id]);
+  const before=app.api.state.projects.length;
+  const input={projectId:String(original.id),fileKey:KEY};
+  const reopened=await post(endpoint,input);
+  assert.equal(reopened.status,200);
+  const value=await reopened.json(),route=new globalThis.URL(value.route,origin);
+  assert.equal(value.projectId,input.projectId);
+  assert.equal(route.searchParams.get('id'),input.projectId);
+  assert.equal(route.searchParams.get('sessionId'),session.id);
+  assert.notEqual(route.searchParams.get('sessionId'),otherSession.id);
+  assert.equal(app.api.state.activeProjectId,original.id);
+  assert.equal(original.figmaAccountId,undefined);
+  assert.equal(oauthReads,0);
+
+  assert.equal((await post(endpoint,{projectId:String(second.id),fileKey:KEY})).status,409);
+  assert.equal((await post(endpoint,{projectId:String(cloud.id),fileKey:KEY})).status,409);
+  assert.equal((await post(endpoint,{projectId:String(legacy.id),fileKey:KEY})).status,409);
+  assert.equal((await post(endpoint,{projectId:unavailableId,fileKey:'UnavailableDraft123'})).status,409);
+  assert.equal((await post(endpoint,{projectId:'UnknownProject',fileKey:KEY})).status,404);
+  assert.equal((await post(endpoint,{...input,sessionId:otherSession.id})).status,400);
+  assert.equal((await post(endpoint,{...input,url:URL})).status,400);
+  assert.equal((await request(endpoint,{method:'PATCH'})).status,405);
+  assert.equal((await request(endpoint,{headers:{origin:'https://hostile.example'}})).status,403);
+  assert.equal((await request(endpoint,{method:'POST',body:input,headers:{'sec-fetch-site':'cross-site'}})).status,403);
+  assert.equal(app.api.state.projects.length,before);
+  assert.equal(app.api.state.activeProjectId,original.id);
+
+  const cloudOpened=await post('/__local/figma/catalog/open',{url:URL});
+  assert.equal(cloudOpened.status,200);
+  assert.equal((await cloudOpened.json()).projectId,cloud.id);
+  assert.equal(oauthReads,1);
+  assert.equal(original.latestSessionId,session.id);
+  assert.equal(original.figmaAccountId,undefined);
+  assert.equal(app.api.state.projects.length,before);
+  assert.equal((await request('/__local/figma/workspace?projectId='+original.id,{method:'PUT',body:{url:secondURL}})).status,200);
+  assert.equal((await post(endpoint,input)).status,409);
+  assert.equal((await post(endpoint,{projectId:input.projectId,fileKey:secondKey})).status,409);
+  assert.ok(!(await (await request(endpoint)).json()).drafts.some(record=>record.projectId===input.projectId));
+  assert.equal(app.api.state.activeProjectId,cloud.id);
+  assert.equal(app.api.state.projects.length,before);
+
+  const removed=await request('/api/project/v2/delete',{method:'DELETE',body:{projectId:second.id}});
+  assert.equal(removed.status,200);
+  assert.equal((await post(endpoint,{projectId:String(second.id),fileKey:secondKey})).status,404);
+  assert.equal(app.api.state.projects.length,before-1);
+  assert.equal(app.api.state.activeProjectId,cloud.id);
+});
+
+test('browser Workbench cannot list or resume desktop native draft records',async t=>{
+  const directory=await fs.mkdtemp(path.join(tmpdir(),'astrix-private-figma-drafts-'));
+  const app=createWorkbenchApplication({surface:'web',dataDir:path.join(directory,'data'),workspaceRoot:path.join(directory,'workspace'),port:4317});
+  const server=http.createServer(app.handle);
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const endpoint='http://127.0.0.1:'+server.address().port+'/__local/figma/workspace/drafts';
+  t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await app.close();await fs.rm(directory,{recursive:true,force:true});});
+  const draft=app.api.createProject({mode:'spark',projectName:'Local draft'},{figmaDraft:{url:URL,fileKey:KEY}});
+  assert.equal((await fetch(endpoint)).status,403);
+  assert.equal((await fetch(endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({projectId:String(draft.id),fileKey:KEY})})).status,403);
+  assert.equal(app.api.state.projects.length,1);
 });
 
 test('an explicit real Figma entry wins over both persisted and application Code modes while normal Code entries are unchanged',()=>{

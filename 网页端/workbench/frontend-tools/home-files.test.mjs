@@ -5,10 +5,12 @@ import { runInNewContext } from 'node:vm';
 import {parseFigmaFilePath} from './figma-file-path.mjs';
 import {figmaCatalogInput,figmaThumbnailUrl,normalizeFigmaCatalog,figmaCatalogError,figmaCatalogWarnings,createFigmaCatalog,figmaCatalogDesignRoute,requestFigmaCatalogOpen,desktopFigmaDraftURL} from './figma-catalog-model.mjs';
 import {createHomeFigmaDraft} from './home-figma-catalog.js';
+import * as catalogModel from './figma-catalog-model.mjs';
 import {patchHomeFigmaCatalog} from './home-catalog-patch.mjs';
 
 const file=(key='realFile',name='真实设计稿')=>({key,name,url:'https://www.figma.com/design/'+key+'/Design?node-id=10-20&page-id=1-2&t=tracking',thumbnailUrl:'https://images.example.test/actual-thumbnail.png',lastModified:'2026-11-08T09:12:00Z',source:'saved'});
 const catalog=(files=[file()],id='account-a',extra={})=>({account:{id},files,errors:[],partial:false,team:{configured:false},...extra});
+const localDraft=(projectId='12',fileKey='realFile',name='本机示例')=>({projectId,fileKey,name,url:file(fileKey).url,updatedAt:1794134067000});
 const settle=async()=>{for(let i=0;i<4;i++)await new Promise(resolve=>setImmediate(resolve));};
 
 test('opening a Figma URL waits for its own host response and ignores the previous canvas',async()=>{
@@ -640,6 +642,113 @@ test('returning to the same Home renderer ignores the previous restore after lea
   reads[0]({url:file().url,fileKey:'realFile'});
   await previous;
   assert.equal(draft.snapshot().canResume,false);
+});
+
+test('the desktop Home keeps native drafts and their pending opens independent of OAuth',async()=>{
+  const source=fs.readFileSync(new URL('./home-figma-catalog.js',import.meta.url),'utf8')
+    .replace(/^import .*;\n/m,'').replaceAll('export function ','function ');
+  const place='http://127.0.0.1:4317',draftsPath='/__local/figma/workspace/drafts',callbacks=new Map(),nodes=new Map();
+  function element(){
+    const classes=new Set();
+    return {children:[],dataset:{},value:'',textContent:'',isConnected:true,
+      classList:{add:name=>classes.add(name),remove:name=>classes.delete(name),contains:name=>classes.has(name)},
+      setAttribute(name,value){this[name]=value;},replaceChildren(...children){this.children=children;},
+      append(...children){this.children.push(...children);},appendChild(child){this.children.push(child);},
+      before(child){this.previousSibling=child;},after(){}};
+  }
+  const get=selector=>{if(!nodes.has(selector))nodes.set(selector,element());return nodes.get(selector);};
+  const host={...element(),querySelector:get},reads=[],writes=[],cloudOpens=[],routes=[];
+  const local=localDraft('12','realFile','Local Draft'),secondCloud=file('secondFile','Second Cloud');
+  let nativeCreates=0;
+  const scope={...catalogModel,URL,URLSearchParams,location:new URL(place+'/home'),
+    window:{m0LocalDesktop:{isDesktop:true},m0LocalFigma:{async getPendingDraft(){return null;},createDraft(){nativeCreates++;}},open(){assert.fail('Desktop opens in Design');}},
+    document:{body:{},querySelector:()=>host,createElement:element,addEventListener(){}},
+    addEventListener:(name,callback)=>callbacks.set(name,callback),requestAnimationFrame:fn=>fn(),setInterval:()=>1,clearInterval(){},
+    MutationObserver:class{observe(){}},AbortController,AbortSignal,navigate:route=>routes.push(route),
+    request(path,options){
+      const mocked=path===draftsPath?(options.method==='POST'?writes:reads):path==='/__local/figma/catalog/open'?cloudOpens:null;
+      if(mocked)return new Promise(resolve=>mocked.push({options,reply:(value,status=200)=>resolve(Response.json(value,{status}))}));
+      assert.match(path,/^\/api\/auth\/figma\/catalog/);
+      return Response.json(catalog([file(),secondCloud],'account-a',{refreshAfterMs:60000}));
+    },
+  };
+  runInNewContext(source+'\ninstallHomeFigmaCatalog({request,navigate});',scope);
+  const oauth=(authenticated)=>callbacks.get('astrix-figma-session')({detail:{authenticated,accountId:'account-a'}});
+  const localGrid=get('.figma-local-draft-grid'),cloudGrid=get('.figma-cloud-catalog-grid'),search=get('input');
+  const nativeCreate=get('.catalog-add').previousSibling;
+  assert.ok(host.innerHTML.indexOf('data-astrix-local-figma-drafts')<host.innerHTML.indexOf('figma-cloud-catalog-grid'));
+  assert.equal(reads[0].options.credentials,'same-origin');
+  oauth(false);
+  assert.equal(reads[0].options.signal.aborted,false);
+  reads[0].reply({drafts:[local]});await settle();
+  assert.equal(localGrid.children[0].dataset.draftProjectId,local.projectId);
+  assert.match(localGrid.children[0].children[1].children[1].textContent,/本机草稿/);
+
+  oauth(true);await settle();
+  assert.equal(cloudGrid.children.length,2);
+  assert.ok(cloudGrid.children.every(card=>!card.classList.contains('catalog-native-draft')&&!card.dataset.draftProjectId));
+  search.value='  sEcOnD  ';search.oninput();
+  assert.equal(localGrid.children.length,0);
+  assert.equal(cloudGrid.children.length,1);
+  cloudGrid.children[0].onclick();
+  assert.equal(JSON.parse(cloudOpens[0].options.body).url.includes('/secondFile/'),true);
+  search.value=' local ';search.oninput();
+  localGrid.children[0].onclick();
+  await nativeCreate.onclick();
+  assert.equal(writes.length,0,'local open waits for a pending OAuth card');
+  oauth(false);
+  assert.equal(cloudOpens[0].options.signal.aborted,true);
+  localGrid.children[0].onclick();
+  assert.deepEqual(JSON.parse(writes[0].options.body),{projectId:local.projectId,fileKey:local.fileKey});
+  oauth(true);await settle();
+  search.value='';search.oninput();
+  cloudGrid.children[0].onclick();localGrid.children[0].onclick();
+  await nativeCreate.onclick();
+  assert.equal(cloudOpens.length,1,'OAuth card waits for a pending local open');
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].options.signal.aborted,false);
+  assert.equal(nativeCreates,0);
+  cloudOpens[0].reply({route:'/aicode-v2?id=99'});
+  writes[0].reply({error:'private diagnostic'},409);
+  await settle();
+  assert.deepEqual(routes,[]);
+  assert.match(get('.figma-local-draft-notice').textContent,/本机草稿.*刷新/);
+  const route='/aicode-v2?id=12&mode=spark&autoOpenFigma=true&sessionId=ses_latest';
+  localGrid.children[0].onclick();
+  writes[1].reply({projectId:'12',route});
+  await settle();
+  assert.deepEqual(routes,[route]);
+});
+
+test('native drafts ignore late list and open responses after Home exit and reject any different project route',async()=>{
+  const reads=[],writes=[],routes=[];
+  let home=true;
+  const {suspend,refresh,open,snapshot}=catalogModel.createLocalFigmaDrafts({
+    origin:'http://127.0.0.1:4317',navigate:route=>routes.push(route),isHome:()=>home,onChange(){},
+    request(_path,options){return new Promise(resolve=>(options.method==='POST'?writes:reads)
+      .push({signal:options.signal,reply:value=>resolve(Response.json(value))}));},
+  });
+  const oldRead=refresh();
+  home=false;suspend();
+  assert.equal(reads[0].signal.aborted,true);
+  home=true;
+  const read=refresh(),draft=localDraft('15');
+  reads[1].reply({drafts:[draft,{...localDraft('16'),url:'https://figma.com/design/wrongFile'}]});
+  await read;
+  reads[0].reply({drafts:[localDraft('13')]});await oldRead;
+  assert.deepEqual(snapshot().drafts.map(item=>item.projectId),['15']);
+  const wrong=open(draft);
+  writes[0].reply({projectId:'15',route:'/aicode-v2?id=16&autoOpenFigma=true'});
+  await wrong;
+  assert.match(snapshot().openError,/项目不匹配/);
+  const stale=open(draft);
+  home=false;suspend();
+  assert.equal(writes[1].signal.aborted,true);
+  assert.deepEqual(snapshot().drafts,[]);
+  home=true;
+  writes[1].reply({projectId:'15',route:'/aicode-v2?id=15&autoOpenFigma=true'});
+  await stale;
+  assert.deepEqual(routes,[]);
 });
 
 test('the reliable local Vue mount bypasses recovered recent files and is idempotent',()=>{
