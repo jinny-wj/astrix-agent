@@ -152,7 +152,29 @@
     contextType:'design_figma',label:node.name,value:node.id,icon:'/branding/astrix-dock.png',
     data:{astrixReference:true,fileKey:target.fileKey,nodeId:node.id,name:node.name,...(target.source==='native-link'?{source:target.source}:{})}
   }))});
+  Object.defineProperty(window,'__astrixFigmaResultReferences',{value:events=>{
+    const projectId=new URLSearchParams(location.search).get('id');
+    const references=new Map();
+    if(!projectId||!Array.isArray(events))return [];
+    for(const event of events){
+      if(event?.name!=='local-figma-result')continue;
+      const result=event.value;
+      if(!result||String(result.projectId)!==projectId||typeof result.fileKey!=='string'||
+         !/^[-A-Za-z0-9_]{1,128}$/.test(result.fileKey)||
+         !['native-link','bridge'].includes(result.source)||!Array.isArray(result.nodes))continue;
+      for(const node of result.nodes.slice(0,80)){
+        if(typeof node?.id!=='string'||!/^[-A-Za-z0-9_:]{1,200}$/.test(node.id))continue;
+        const key=result.fileKey+':'+node.id;
+        if(!references.has(key)&&references.size>=80)continue;
+        references.set(key,{projectId,fileKey:result.fileKey,nodeId:node.id,
+          name:(typeof node.name==='string'&&node.name.trim().slice(0,160))||node.id,source:result.source});
+      }
+    }
+    return [...references.values()];
+  }});
   Object.defineProperty(window,'__astrixFocusFigmaReference',{value:reference=>{
+    const projectId=new URLSearchParams(location.search).get('id');
+    if(reference?.projectId!==undefined&&String(reference.projectId)!==projectId)return;
     const frame=visibleFigmaFrame();
     if(frame)frame.contentWindow?.postMessage({source:'m0-local-figma-parent',type:'focus-reference',payload:reference},localOrigin);
   }});

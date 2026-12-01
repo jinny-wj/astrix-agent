@@ -329,7 +329,16 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
               if(current?.fileKey===captured.fileKey&&current.id===captured.pageId)refreshNodeId=current.id;
             }catch{} // A later workspace lookup cannot invalidate the write receipt.
           }
-          onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:refreshNodeId,...(status&&{status,message})});
+          let nodes;
+          if(batch){
+            nodes=[...data.updates,...(data.unconfirmed||[]).filter(row=>row.confirmedProperties.length>0)]
+              .map(({nodeId:id,name})=>({id,name}));
+          }else if(name===createLayoutTool.function.name)nodes=data.nodes;
+          else if(name===editLayerTool.function.name||name===manageLayerTool.function.name){
+            nodes=data.newNodeId?[{id:data.newNodeId,name:data.newName}]:[{id:data.nodeId,name:data.name}];
+          }
+          onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:refreshNodeId,...(status&&{status,message}),
+            ...(nodes?.length&&{nodes})});
           return result;
         }
         if(svg){
@@ -338,7 +347,7 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
           const result={acknowledged:true,fileKey:captured.fileKey,data:{nodeId:receipt.id,name:receipt.name,
             type:receipt.type,width:receipt.width,height:receipt.height,vectorCount:receipt.vectorCount}};
           attemptedImages.set(asset.id,result);
-          onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:node.id});
+          onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:node.id,nodes:[{id:receipt.id,name:receipt.name}]});
           return result;
         }
         if(image){
@@ -347,7 +356,7 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
           const result={acknowledged:true,fileKey:captured.fileKey,data:{nodeId:receipt.id,name:receipt.name,
             imageHash:receipt.imageHash,width:receipt.width,height:receipt.height}};
           attemptedImages.set(asset.id,result);
-          onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:node.id});
+          onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:node.id,nodes:[{id:receipt.id,name:receipt.name}]});
           return result;
         }
         const receipt=await mcp.use({fileKey:captured.fileKey,code:changeScript(node,change),
@@ -360,7 +369,7 @@ return node ? {id:node.id,name:node.name,type:node.type,pageId:page?.id,width:no
             ...(typeof receipt.characters==='string'&&{characters:receipt.characters.slice(0,4000)}),
           }]}});
         }
-        onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:node.id});
+        onWrite?.({projectId:captured.projectId,fileKey:captured.fileKey,nodeId:node.id,nodes:[{id:node.id,name:receipt.name||node.name}]});
         return {acknowledged:true,fileKey:captured.fileKey,data:{nodeId:node.id,changes:change,
           ...((change.width!==undefined||change.height!==undefined)&&{width:receipt.width,height:receipt.height})}};
       }finally{

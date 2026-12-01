@@ -49,7 +49,7 @@ test('a verified Figma canvas link locks one node and verifies the change from t
   assert.equal(f.node.characters,value);
   assert.equal(result.acknowledged,true);
   assert.equal(f.requests.at(-1).fileKey,'FixtureFigmaKey');
-  assert.deepEqual(writes,[{projectId:1,fileKey:'FixtureFigmaKey',nodeId:'1:2'}]);
+  assert.deepEqual(writes,[{projectId:1,fileKey:'FixtureFigmaKey',nodeId:'1:2',nodes:[{id:'1:2',name:'验收文字'}]}]);
   assert.equal((await f.agent.inspect(1,'1:2')).nodes[0].characters,value);
   assert.equal(f.requests.length,2);
   await assert.rejects(scope.call('figma_update_nodes',{updates:[{nodeId:'1:3',name:'other'}]}),/不一致/);
@@ -153,14 +153,16 @@ test('native page layout checks an explicit confirmation, the live target and th
     writes++;
     return {rootParentId:'1:2',nodes:[{id:'4:1',parentId:'1:2',type:'FRAME',name:'Native card'}]};
   };
-  const approvals=[];
+  const approvals=[],resultLinks=[];
   const scope=await f.agent.createScope({projectId:1,context,allowWrite:true,
-    canWrite:()=>true,confirmWrite:async details=>approvals.push(details)});
+    canWrite:()=>true,confirmWrite:async details=>approvals.push(details),
+    onWrite:details=>resultLinks.push(details.nodes.map(({id,name})=>({id,name})))});
   const args={destination:'page',nodes:[{type:'FRAME',name:'Native card',width:120,height:80}]};
   await assert.rejects(scope.forRole(true).call('figma_create_layout',args),/未授权/);
   assert.deepEqual((await scope.call('figma_create_layout',args)).data.nodes.map(node=>node.id),['4:1']);
   await scope.call('figma_create_layout',args);
   assert.equal(writes,1);
+  assert.deepEqual(resultLinks,[[{id:'4:1',name:'Native card'}]]);
   assert.match(approvals[0].targets[0].changes.join(' '),/Native card/);
   f.select('1-3');
   await assert.rejects(scope.call('figma_create_layout',args),/链接已变化/);
@@ -228,7 +230,8 @@ test('a partly confirmed subtree refreshes the active page and blocks any furthe
   assert.deepEqual(result.data.unconfirmed,[{nodeId:'1:4',name:'Button',confirmedProperties:[],unconfirmedProperties:['圆角']}]);
   assert.match(result.message,/已确认全部指定改动的图层有 「Title」（1:3）/);
   assert.match(result.message,/「Button」（1:4） 待核对 圆角/);
-  assert.deepEqual(feedback,[{projectId:1,fileKey:'FixtureFigmaKey',nodeId:'0:1',status:'partial',message:result.message}]);
+  assert.deepEqual(feedback,[{projectId:1,fileKey:'FixtureFigmaKey',nodeId:'0:1',status:'partial',
+    message:result.message,nodes:[{id:'1:3',name:'Title'}]}]);
   assert.deepEqual(await scope.call('figma_edit_subtree',args),result);
   assert.deepEqual((await scope.call('figma_read_layers')).layers.map(layer=>layer.id),['1:3','1:4']);
   await assert.rejects(scope.call('figma_edit_subtree',{updates:[args.updates[0]]}),/待确认/);

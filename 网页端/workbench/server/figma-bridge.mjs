@@ -14,9 +14,53 @@ const string=(value,field,max=500)=>{if(typeof value!=='string'||!value.trim()||
 const number=(value,name,min,max)=>{if(typeof value!=='number'||!Number.isFinite(value)||value<min||value>max)throw fail(name+' 数值超出范围');return value;};
 const isObject=value=>value&&typeof value==='object'&&!Array.isArray(value);
 const sourceDir=path.join(layoutConfig.getLayout().webRoot,'figma-plugin-bridge');
-const writeTypes=new Set(['create-frame','create-text','create-layout','patch-nodes']);
-const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema']);
+const writeTypes=new Set(['create-frame','create-text','create-layout','patch-nodes','set-prototype-link']);
+const readTypes=new Set(['read-context','get-node','select-node','export-node','export-schema','get-prototype-links']);
 const safeEqual=(left,right)=>typeof left==='string'&&left.length===right.length&&timingSafeEqual(Buffer.from(left),Buffer.from(right));
+
+function normalizePrototypeCommand(input,selection,command){
+  const [source]=selection.nodes;
+  if(selection.selectionTruncated||selection.nodes.length!==1||source?.id!==input.nodeId||
+    selection.pageId!==input.pageId||selection.revision!==input.selectionRevision)
+    throw fail('Figma 原型选区或页面已变化，请只选中一个触发图层后重试',409);
+  if(source.supports?.prototype!==true)throw fail('当前图层未提供原型能力，请检查并重新打开 Figma 写入插件',409);
+  command.nodeId=binding(input.nodeId,'触发图层');
+  command.pageId=binding(input.pageId,'页面');
+  command.selectionRevision=selection.revision;
+  if(command.type==='get-prototype-links'){
+    if(input.destinationName!==undefined)command.destinationName=string(input.destinationName,'画框名称',200);
+    return;
+  }
+  command.destinationId=binding(input.destinationId,'目标画框');
+  if(command.nodeId===command.destinationId)throw fail('触发图层和目标画框不能相同');
+  if(Object.hasOwn(input,'expectedClickDestinationId')){
+    command.expectedClickDestinationId=input.expectedClickDestinationId===null
+      ?null:binding(input.expectedClickDestinationId,'当前跳转目标');
+  }
+}
+
+function assertPrototypeReceipt(command,result){
+  const data=result.data,content=data?.content;
+  if(data?.format!=='PROTOTYPE_LINKS'||content?.source?.id!==command.nodeId||
+    result.nodeId!==command.nodeId||content.pageId!==command.pageId)throw fail('Figma 原型回执与目标图层或页面不符',409);
+  if(command.type==='get-prototype-links'){
+    if(result.changedNodeIds.length||!Array.isArray(content.frames)||content.frames.length>100||
+      !Array.isArray(content.reactions)||content.reactions.length>40||
+      !['none','simple','complex'].includes(content.click?.kind)||
+      content.click.kind==='simple'&&typeof content.click.destinationId!=='string'||
+      content.frames.some(frame=>frame?.type!=='FRAME'||typeof frame.id!=='string'||typeof frame.name!=='string'))
+      throw fail('Figma 原型读取回执无效',409);
+    return;
+  }
+  const previous=content.previousDestinationId;
+  const askedPrevious=Object.hasOwn(command,'expectedClickDestinationId')
+    ? previous===command.expectedClickDestinationId:previous===null||previous===command.destinationId;
+  if(content.destination?.id!==command.destinationId||content.destination.type!=='FRAME'||
+    content.trigger!=='ON_CLICK'||content.navigation!=='NAVIGATE'||!askedPrevious||
+    content.changed!==(previous!==command.destinationId)||
+    result.changedNodeIds.length!==(content.changed?1:0)||
+    content.changed&&result.changedNodeIds[0]!==command.nodeId)throw fail('Figma 原型写入回执缺少已核对的跳转',409);
+}
 
 function color(value){if(!isObject(value))throw fail('颜色无效');return {r:number(value.r,'r',0,1),g:number(value.g,'g',0,1),b:number(value.b,'b',0,1),a:value.a===undefined?1:number(value.a,'a',0,1)};}
 function axis(value){if(value===undefined)return undefined;if(!isObject(value)||!['absolute','delta'].includes(value.mode))throw fail('尺寸/位置需 absolute 或 delta');return {mode:value.mode,value:number(value.value,'尺寸/位置',-1e7,1e7)};}
@@ -170,6 +214,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     }
     if(['get-node','select-node','export-node','export-schema'].includes(type)){command.nodeId=binding(input.nodeId,'nodeId');if(input.expectedType)command.expectedType=binding(input.expectedType,'expectedType');}
     if(type==='export-node'){if(!['PNG','SVG','JSON_REST_V1'].includes(input.format))throw fail('导出格式无效');command.format=input.format;}
+    if(type==='get-prototype-links'||type==='set-prototype-link')normalizePrototypeCommand(input,session.selection,command);
     if(type==='patch-nodes'){
       if(!Array.isArray(input.targets)||!input.targets.length||input.targets.length>100)throw fail('必须明确提供 1–100 个目标图层');
       command.lock=input.lock==='nodes'?'nodes':'selection';command.executionMode=input.executionMode==='best-effort'?'best-effort':'atomic';
@@ -249,6 +294,8 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     for(const result of body.results){const record=commands.get(result?.id);if(!record||record.pairingId!==pairing.id||record.command.fileKey!==body.fileKey||record.command.sessionId!==body.sessionId)throw fail('回执不属于该配对/文件/会话',403);if(result.fileKey!==body.fileKey||result.sessionId!==body.sessionId||typeof result.ok!=='boolean')throw fail('回执文件/会话不匹配',403);if(!Array.isArray(result.changedNodeIds)||result.changedNodeIds.length>100)throw fail('回执变更列表无效');if(record.command.type==='patch-nodes'){const ids=new Set(record.command.targets.map(target=>target.nodeId));if(result.changedNodeIds.some(id=>!ids.has(id))||result.nodeResults?.some(value=>!ids.has(value.nodeId)))throw fail('回执包含目标之外的图层',403);}}
     for(const result of body.results){
       const record=commands.get(result.id);
+      if(result.ok&&['get-prototype-links','set-prototype-link'].includes(record.command.type))
+        assertPrototypeReceipt(record.command,result);
       if(record.command.type!=='create-layout'||!result.ok)continue;
       const nodes=result.data?.content?.nodes;
       if(!Array.isArray(nodes)||nodes.length!==record.command.nodes.length||result.changedNodeIds.length!==nodes.length||

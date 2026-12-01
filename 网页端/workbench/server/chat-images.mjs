@@ -4,12 +4,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {validateFigmaSvg} from './figma-svg-validation.mjs';
 import {staticWebpDimensions} from './figma-webp.mjs';
+import {pngDimensions} from './figma-png.mjs';
 
 export const maxChatImageBytes=3*1024*1024;
 export const chatImageIdPattern=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const imageExtensions=new Map([['image/png','png'],['image/jpeg','jpg'],['image/svg+xml','svg'],['image/webp','webp']]);
 export const isChatImageType=value=>imageExtensions.has(value);
-const pngSignature=Buffer.from([137,80,78,71,13,10,26,10]);
 const jpegEnd=Buffer.from([0xff,0xd9]);
 const maxMetadataBytes=1024;
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
@@ -23,23 +23,6 @@ function projectKey(projectId){
 function imageName(name,contentType){
   const basename=typeof name==='string'?name.split(/[/\\]/u).at(-1).replace(/[\x00-\x1f\x7f]/gu,'').trim():'';
   return Array.from(basename).slice(0,180).join('')||'图片.'+imageExtensions.get(contentType);
-}
-
-function pngDimensions(bytes){
-  if(bytes.length<45||!bytes.subarray(0,8).equals(pngSignature)||bytes.readUInt32BE(8)!==13||
-    bytes.toString('ascii',12,16)!=='IHDR')return null;
-  const width=bytes.readUInt32BE(16),height=bytes.readUInt32BE(20);
-  if(!width||!height||width>0x7fffffff||height>0x7fffffff)return null;
-  let data=false;
-  for(let offset=33;offset+12<=bytes.length;){
-    const length=bytes.readUInt32BE(offset),end=offset+12+length;
-    if(end>bytes.length)return null;
-    const type=bytes.toString('ascii',offset+4,offset+8);
-    if(type==='IDAT'&&length)data=true;
-    if(type==='IEND')return length===0&&end===bytes.length&&data?{width,height}:null;
-    offset=end;
-  }
-  return null;
 }
 
 function jpegDimensions(bytes){

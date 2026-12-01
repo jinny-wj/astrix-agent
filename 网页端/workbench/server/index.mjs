@@ -8,6 +8,7 @@ const layout=layoutConfig.getLayout();
 const figmaOAuth=createWorkbenchFigmaOAuth({applicationRoot:application.identity.surface==='desktop'?layout.desktopRoot+'/..':layout.webRoot+'/..',port:application.port,dataDir:application.paths.dataDir,surface:application.identity.surface,getCatalogCandidates:application.getFigmaCatalogCandidates});
 application.setFigmaCatalogResolver((...args)=>figmaOAuth.resolveCatalogFile(...args));
 application.setFigmaNodeResolver(figmaOAuth.resolveFileNode);
+application.setFigmaAssetResolver(figmaOAuth.resolveFileAsset);
 const app=http.createServer((request,response)=>figmaOAuth(request,response,()=>void application.handle(request,response)));
 app.on('upgrade',(req,socket)=>{if(!application.handleUpgrade(req,socket))socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');});
 app.on('error',error=>{console.error(error.message);process.exitCode=1;void application.close();});

@@ -14,6 +14,7 @@ const BRIDGE_SESSION_ID = [
 
 const processedResults = new Map()
 const processingCommands = new Map()
+const prototypeWrites = new Set()
 let selectionRevision = 0
 
 function finiteNumber(value, fallback) {
@@ -170,6 +171,7 @@ function serializeSelectedNode(node) {
       move: supportsFreePosition(node),
       visibility: 'visible' in node,
       rename: 'name' in node,
+      prototype: supportsPrototypeLinks(node),
     },
   }
 
@@ -1092,6 +1094,158 @@ function assertWriteRevision(command) {
   if (!Number.isInteger(command.selectionRevision) || command.selectionRevision !== selectionRevision) throw new Error('选区已改变，请刷新后重试')
 }
 
+function supportsPrototypeLinks(node) {
+  return typeof node.setReactionsAsync === 'function' && Array.isArray(node.reactions)
+}
+
+function prototypeSelection(command) {
+  assertWriteRevision(command)
+  const page = figma.currentPage
+  const [source] = page.selection
+  if (page.id !== command.pageId || page.selection.length !== 1 || source?.id !== command.nodeId ||
+      source.removed || containingPage(source) !== page) {
+    throw new Error('请重新选择当前页面唯一的原型触发图层')
+  }
+  if (!supportsPrototypeLinks(source)) throw new Error('当前图层不支持编辑原型交互')
+  return {page, source}
+}
+
+function prototypeNode(node) {
+  return {id: node.id, name: String(node.name || node.type).slice(0, 200), type: node.type}
+}
+
+function reactionActions(reaction) {
+  return Array.isArray(reaction.actions) ? reaction.actions : reaction.action ? [reaction.action] : []
+}
+
+function clickReaction(reactions) {
+  const clicks = reactions.map((reaction, index) => ({reaction, index}))
+    .filter(item => item.reaction.trigger?.type === 'ON_CLICK')
+  if (clicks.length === 0) return {kind: 'none'}
+  if (clicks.length === 1) {
+    const {reaction, index} = clicks[0]
+    const actions = reactionActions(reaction)
+    const [action] = actions
+    if (actions.length === 1 && action?.type === 'NODE' && action.navigation === 'NAVIGATE' &&
+        typeof action.destinationId === 'string' && action.destinationId) {
+      return {kind: 'simple', index, action}
+    }
+  }
+  return {kind: 'complex'}
+}
+
+function isPrototypeFrame(node, page) {
+  if (node?.type !== 'FRAME' || node.removed) return false
+  let parent = node.parent
+  while (parent?.type === 'SECTION') parent = parent.parent
+  return parent === page
+}
+
+function prototypeReceipt(command, source, content, changed = false) {
+  return resultFor(command, {
+    ok: true,
+    nodeId: source.id,
+    changedNodeIds: changed ? [source.id] : [],
+    data: {format: 'PROTOTYPE_LINKS', mimeType: 'application/json', encoding: 'json', content},
+  })
+}
+
+function readPrototypeLinks(command) {
+  const {page, source} = prototypeSelection(command)
+  const click = clickReaction(source.reactions)
+  const frames = []
+  const limit = 100
+  const queue = [page]
+  let framesTruncated = false
+  while (queue.length && !framesTruncated) {
+    for (const child of queue.pop().children) {
+      if (child.type === 'SECTION') {
+        queue.push(child)
+      } else if (child.id !== source.id && isPrototypeFrame(child, page) &&
+          (!command.destinationName || child.name === command.destinationName)) {
+        if (frames.length === limit) {
+          framesTruncated = true
+          break
+        }
+        frames.push(prototypeNode(child))
+      }
+    }
+  }
+  const reactions = source.reactions.slice(0, 40).map(reaction => ({
+    trigger: reaction.trigger?.type || null,
+    actions: reactionActions(reaction).slice(0, 8).map(action => ({
+      type: action.type,
+      ...(action.type === 'NODE' ? {destinationId: action.destinationId, navigation: action.navigation} : {}),
+    })),
+  }))
+  return prototypeReceipt(command, source, {
+    source: prototypeNode(source),
+    pageId: page.id,
+    click: {kind: click.kind, ...(click.kind === 'simple' ? {destinationId: click.action.destinationId} : {})},
+    reactions,
+    frames,
+    framesTruncated,
+  })
+}
+
+async function writePrototypeLink(command) {
+  const {source} = prototypeSelection(command)
+  if (prototypeWrites.has(source.id)) throw new Error('当前图层有正在处理的原型连线，请稍后查看')
+  prototypeWrites.add(source.id)
+  try {
+    if (typeof command.destinationId !== 'string' || command.destinationId === source.id) {
+      throw new Error('请选择不同于触发图层的目标画框')
+    }
+    const destination = await figma.getNodeByIdAsync(command.destinationId)
+    const {page} = prototypeSelection(command)
+    if (source.locked || !isPrototypeFrame(destination, page)) {
+      throw new Error('触发图层需可编辑，目标必须是当前页面的顶层画框')
+    }
+
+    const reactions = source.reactions
+    const click = clickReaction(reactions)
+    const previousDestinationId = click.kind === 'simple' ? click.action.destinationId : null
+    if (click.kind === 'complex') throw new Error('已有复杂或多条点击交互，请先在 Figma 中处理')
+    if (command.expectedClickDestinationId !== undefined && command.expectedClickDestinationId !== previousDestinationId) {
+      throw new Error('现有点击跳转已变化，请重新读取后确认')
+    }
+    if (previousDestinationId && previousDestinationId !== destination.id && command.expectedClickDestinationId === undefined) {
+      throw new Error('已有点击跳转，请确认替换后提交')
+    }
+    const changed = previousDestinationId !== destination.id
+    const content = {
+      source: prototypeNode(source), destination: prototypeNode(destination), pageId: page.id, previousDestinationId,
+      changed, trigger: 'ON_CLICK', navigation: 'NAVIGATE',
+    }
+    if (!changed) return prototypeReceipt(command, source, content)
+
+    // Preserve the full Figma reaction objects, including hover, variables,
+    // transitions and advanced actions. Only the explicit click link changes.
+    const next = JSON.parse(JSON.stringify(reactions))
+    if (click.kind === 'simple') {
+      const reaction = next[click.index]
+      reaction.actions = [{...reactionActions(reaction)[0], destinationId: destination.id}]
+      delete reaction.action
+    } else {
+      next.push({
+        trigger: {type: 'ON_CLICK'},
+        actions: [{type: 'NODE', destinationId: destination.id, navigation: 'NAVIGATE', transition: null, preserveScrollPosition: false}],
+      })
+    }
+    await source.setReactionsAsync(next)
+    const verified = clickReaction(source.reactions)
+    if (verified.kind !== 'simple' || verified.action.destinationId !== destination.id) {
+      throw new Error('Figma 未确认原型连线，请在原型面板核对后再提交')
+    }
+    if (typeof figma.commitUndo === 'function') figma.commitUndo()
+    if (figma.currentPage === page && page.selection.length === 1 && page.selection[0].id === source.id &&
+        selectionRevision === command.selectionRevision) publishSelection()
+    return prototypeReceipt(command, source, content, true)
+  } finally {
+    prototypeWrites.delete(source.id)
+  }
+}
+
 const LAYOUT_NODE_TYPES = ['FRAME', 'RECTANGLE', 'TEXT']
 const LAYOUT_FONT_STYLES = {
   regular: ['Regular'],
@@ -1355,12 +1509,21 @@ async function applyCommand(command) {
   }
   if(['get-node','export-node','export-schema','select-node'].includes(command.type)) {
     const node=await explicitNode(command)
-    if(command.type==='select-node') {await revealNodesOnCurrentPage([node]);publishSelection();return resultFor(command,{ok:true,nodeId:node.id,data:{format:'CONTEXT',mimeType:'application/json',encoding:'json',content:{selectedNodeId:node.id}}})}
+    if(command.type==='select-node') {
+      await revealNodesOnCurrentPage([node])
+      if(figma.currentPage.selection.length!==1||figma.currentPage.selection[0]?.id!==node.id)
+        throw new Error('Figma 未能选择此图层')
+      figma.viewport.scrollAndZoomIntoView([node])
+      publishSelection()
+      return resultFor(command,{ok:true,nodeId:node.id,data:{format:'CONTEXT',mimeType:'application/json',encoding:'json',content:{selectedNodeId:node.id}}})
+    }
     const data=command.type==='export-schema'?await exportM0Schema(node):await exportNodeData(node,command.type==='get-node'?'JSON_REST_V1':command.format)
     return resultFor(command,{ok:true,nodeId:node.id,data})
   }
   if(command.type==='patch-nodes')return applyPatchCommand(command)
   if(command.type==='create-layout')return applyCreateLayout(command)
+  if(command.type==='get-prototype-links')return readPrototypeLinks(command)
+  if(command.type==='set-prototype-link')return writePrototypeLink(command)
   if(!['create-frame','create-text'].includes(command.type))throw new Error('不支持的桥接命令')
   assertWriteRevision(command)
   const parent=command.parentId?await figma.getNodeByIdAsync(command.parentId):figma.currentPage

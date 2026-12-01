@@ -14,7 +14,7 @@
 <header><form id="open-form"><span class="brand">Figma</span><input id="file-url" type="url" aria-label="Figma 文件链接" placeholder="粘贴 Figma 文件链接，或打开 Figma 最近文件" autocomplete="off"><button class="primary" id="open-file">打开</button></form><button id="open-external">在 Figma 打开 ↗</button><button id="login-figma-web" hidden>连接 Figma</button><button id="connect-oauth" disabled>连接 Figma 账号</button><button id="verify-oauth" hidden>验证设计稿</button><button id="connect-bridge" title="在当前设计稿中运行 Astrix Bridge 插件并配对">连接写入插件</button></header>
 <div class="statusbar"><span id="host-status" role="status">正在检测桌面宿主…</span><span id="oauth-status" role="status" title="文件读取授权用于列出和验证 Figma 文件。画布登录和聊天写入有各自的连接状态。">正在检查文件读取授权…</span><span id="bridge-status" title="写入插件连接到当前稿件后，Astrix 才能读取选区并写入图层。">正在检查写入插件…</span><span id="ai-status" title="允许右侧聊天修改图层。使用时还需为当前稿件连接写入插件。">正在检查聊天写入权限…</span><button id="plugin-folder">插件目录</button></div>
 <main id="figma-native-host" data-m0-figma-host><div id="browser-placeholder"><div class="figma-symbol">F</div><h1 id="workspace-title">在真实 Figma 中设计</h1><p id="host-description">桌面版会在这里显示原生 Figma 页面、图层树和属性面板。</p><p id="workspace-help">网页端请在 Figma 中打开文件，运行 Bridge 后连接本工作区。</p><a id="choose-project" class="primary" href="/home" target="_top" hidden style="padding:9px 15px;border-radius:6px;text-decoration:none">创建或选择项目</a><button id="placeholder-open" class="primary">在 Figma 打开 ↗</button><p class="subtle">使用你自己的 Figma 账户正常登录。设计修改由目标文件内的插件执行并返回真实回执。</p></div></main>
-<footer><div><strong id="selection-title">正在读取当前稿件的选区</strong><span id="selection-summary">选区上下文会显示在这里，并传入当前项目的聊天。</span><span id="figma-html-status" role="status" hidden></span></div><select id="session-select" aria-label="当前文件 Bridge 会话" hidden></select><button id="refresh-selection">刷新选区</button><button id="edit-selection" disabled>操作选区</button><button id="copy-figma-html" title="将当前选中的一个 Figma 图层导出为静态 HTML" disabled>复制 HTML</button><button id="generate-krn" class="primary" disabled>生成原 KRN 代码</button></footer>
+<footer><div><strong id="selection-title">正在读取当前稿件的选区</strong><span id="selection-summary">选区上下文会显示在这里，并传入当前项目的聊天。</span><span id="figma-export-status" role="status" hidden></span></div><select id="session-select" aria-label="当前文件 Bridge 会话" hidden></select><button id="refresh-selection">刷新选区</button><button id="edit-selection" disabled>操作选区</button><button id="copy-figma-html" title="将当前选中的一个 Figma 图层导出为静态 HTML" disabled>复制 HTML</button><button id="export-figma-assets" title="下载所选 Figma 图层的 PNG 或 SVG" disabled>导出素材</button><button id="generate-krn" class="primary" disabled>生成原 KRN 代码</button></footer>
   </section>
   <section id="design-skills-panel" class="design-pane" aria-label="技能库" hidden>
     <iframe id="design-skills-frame" title="Astrix 技能库"></iframe>
@@ -22,11 +22,32 @@
 </div>
 <div id="notice" role="status" hidden></div>
 <dialog id="pair-dialog"><div class="dialog-head"><h2>连接目标文件</h2><button data-close="pair-dialog" aria-label="关闭连接面板">×</button></div><ol><li>点击“生成配对码”。</li><li>在 Figma 官方桌面版中，从下方目录导入开发插件 manifest.json，打开目标文件并运行 Bridge。</li><li>在插件中输入本机服务地址与一次性配对码，等待此处显示已连接。</li></ol><div class="pair-row"><button id="create-pair" class="primary">生成配对码</button><code id="pair-code">尚未生成</code></div><p id="pair-expiry" class="subtle">配对码只用于本次连接，不是 Figma 登录凭据。</p><label>本机服务地址<input id="bridge-base" readonly></label><label>插件目录<input id="plugin-directory" readonly></label><button id="reveal-plugin">在 Finder 显示插件</button><p class="subtle">浏览器与内嵌文件的开发插件运行条件由 Figma 决定；打开页面、登录和 Bridge 接通是独立状态。</p></dialog>
-<dialog id="edit-dialog"><div class="dialog-head"><h2>操作真实选区</h2><button data-close="edit-dialog" aria-label="关闭操作面板">×</button></div><p id="command-targets"></p><div class="operation-row"><label>文字<input id="text-value" placeholder="仅修改选中的文字节点"></label><button id="apply-text" data-command>修改文字</button></div><div class="operation-row"><label>填充颜色<input id="fill-value" type="color" value="#4469ed"></label><button id="apply-fill" data-command>修改填充</button></div><div class="operation-row"><label>宽<input id="width-value" type="number" min="1" max="100000" value="200"></label><label>高<input id="height-value" type="number" min="1" max="100000" value="100"></label><button id="apply-size" data-command>修改尺寸</button></div><div class="export-row"><button id="export-json" data-command>导出真实 JSON</button><button id="export-svg" data-command>导出真实 SVG</button></div><p class="subtle">手动操作只针对打开面板时的文件、会话和选区版本；切换后需重新打开面板。AI 写入开关不影响这些明确的手动操作。</p><pre id="command-result" aria-label="插件执行结果">尚未执行操作</pre><button id="download-result" hidden>下载真实导出结果</button></dialog>
+<dialog id="edit-dialog"><div class="dialog-head"><h2>操作真实选区</h2><button data-close="edit-dialog" aria-label="关闭操作面板">×</button></div><p id="command-targets"></p><div class="operation-row"><label>文字<input id="text-value" placeholder="仅修改选中的文字节点"></label><button id="apply-text" data-command>修改文字</button></div><div class="operation-row"><label>填充颜色<input id="fill-value" type="color" value="#4469ed"></label><button id="apply-fill" data-command>修改填充</button></div><div class="operation-row"><label>宽<input id="width-value" type="number" min="1" max="100000" value="200"></label><label>高<input id="height-value" type="number" min="1" max="100000" value="100"></label><button id="apply-size" data-command>修改尺寸</button></div>
+  <details id="prototype-actions" hidden>
+    <summary>原型连线</summary>
+    <p id="prototype-current" class="subtle"></p>
+    <label for="prototype-destination">同页目标画板</label>
+    <div class="prototype-row">
+      <select id="prototype-destination" disabled></select>
+      <button id="prototype-apply" class="primary" type="button" disabled>新增点击跳转</button>
+      <button id="prototype-refresh" type="button">刷新</button>
+    </div>
+    <p id="prototype-feedback" role="status"></p>
+  </details>
+  <div class="export-row"><button id="export-json" data-command>导出真实 JSON</button><button id="export-svg" data-command>导出真实 SVG</button></div><p class="subtle">手动操作只针对打开面板时的文件、会话和选区版本；切换后需重新打开面板。AI 写入开关不影响这些明确的手动操作。</p><pre id="command-result" aria-label="插件执行结果">尚未执行操作</pre><button id="download-result" hidden>下载真实导出结果</button></dialog>
 <dialog id="figma-html-dialog" aria-labelledby="figma-html-title">
   <div class="dialog-head"><h2 id="figma-html-title">复制 HTML</h2><button data-close="figma-html-dialog" aria-label="关闭 HTML 面板">×</button></div>
   <p id="figma-html-feedback" role="status"></p>
   <textarea id="figma-html-source" aria-label="Figma 图层的 HTML" readonly spellcheck="false"></textarea>
   <button id="copy-figma-html-manually" class="primary">复制到剪贴板</button>
+</dialog>
+<dialog id="figma-assets-dialog" aria-labelledby="figma-assets-title">
+  <div class="dialog-head"><h2 id="figma-assets-title">导出 Figma 素材</h2><button data-close="figma-assets-dialog" aria-label="关闭导出面板">×</button></div>
+  <p id="figma-assets-selection"></p>
+  <div class="export-row">
+    <button id="export-figma-png" class="primary" type="button">下载 PNG</button>
+    <button id="export-figma-svg" type="button">下载 SVG</button>
+  </div>
+  <p id="figma-assets-feedback" role="status"></p>
 </dialog>
 <script type="module" src="/figma-workspace.js"></script></body></html>

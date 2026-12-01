@@ -67,6 +67,11 @@ const figmaNodeReader=(req,res,{fullNode=false}={})=>typeof resolveFigmaNode==='
   expectedAccountId:api.findProject(binding.projectId)?.figmaAccountId,
   ...(fullNode&&{fullNode:true,signal}),
 }):undefined;
+let resolveFigmaAsset=options.resolveFigmaAsset;
+const setFigmaAssetResolver=resolver=>{if(typeof resolver!=='function')throw new TypeError('Figma asset resolver must be a function');resolveFigmaAsset=resolver;};
+const figmaAssetReader=(req,res)=>typeof resolveFigmaAsset==='function'?(binding,nodeId,format,signal)=>resolveFigmaAsset(req,res,binding.fileKey,nodeId,format,{
+  expectedAccountId:api.findProject(binding.projectId)?.figmaAccountId,signal,
+}):undefined;
 const collaboration=createCanvasCollaboration({dataDir,resolveWorkspace:canvas.target,readCanvas:canvas.read,transactCanvas:canvas.transact,subscribeCanvas:canvas.subscribe,staticDir:path.join(publicRoot,'local-canvas')});
 const designCloud=createDesignCloud({dataDir,resolveWorkspace:canvas.target,readCanvas:canvas.read,saveCanvas:canvas.save});
 const diagnostics={startedAt:new Date().toISOString(),clientErrors:[],unhandled:[],requests:[]};
@@ -172,19 +177,21 @@ async function handle(req,res) {
       if(req.method!=='GET')return json(res,{error:'Method not allowed'},405);
       return json(res,await figmaWorkspace.metadata(url.searchParams.get('projectId')));
     }
-    if(url.pathname==='/__local/figma/export-html'){
+    if(['/__local/figma/export-html','/__local/figma/export-assets'].includes(url.pathname)){
       if(req.method!=='POST')return json(res,{error:'Method not allowed'},405);
       const projectId=url.searchParams.get('projectId');
-      if(!projectId||url.searchParams.getAll('projectId').length!==1)return json(res,{error:'请明确选择要导出 HTML 的项目'},400);
+      if(!projectId||url.searchParams.getAll('projectId').length!==1)return json(res,{error:'请明确选择要导出的项目'},400);
+      const wantAsset=url.pathname==='/__local/figma/export-assets';
       const abort=new AbortController(),onClose=()=>{if(!res.writableEnded)abort.abort();};
-      const timer=setTimeout(()=>abort.abort(Object.assign(new Error('读取 Figma 图层超时，请稍后重试'),{status:504})),20000);
+      const timer=setTimeout(()=>abort.abort(Object.assign(new Error('读取 Figma 图层超时，请稍后重试'),{status:504})),wantAsset?30000:20000);
       let rejectAborted;
       const onAbort=()=>rejectAborted(abort.signal.reason);
       const interrupted=new Promise((_,reject)=>{rejectAborted=reject;abort.signal.addEventListener('abort',onAbort,{once:true});});
       res.once('close',onClose);
       try{
         const result=await Promise.race([
-          figmaWorkspace.exportHTML(projectId,body,abort.signal,{resolveNode:figmaNodeReader(req,res,{fullNode:true})}),
+          wantAsset?figmaWorkspace.exportAsset(projectId,body,abort.signal,{resolveAsset:figmaAssetReader(req,res)}):
+            figmaWorkspace.exportHTML(projectId,body,abort.signal,{resolveNode:figmaNodeReader(req,res,{fullNode:true})}),
           interrupted,
         ]);
         if(!res.destroyed)return json(res,result);
@@ -355,5 +362,5 @@ function handleUpgrade(req,socket) {
 }
 let closed=false;
 async function close(){if(closed)return;closed=true;for(const response of events)response.end();for(const socket of cliSockets)socket.destroy();figmaBridge.close();await chat.close?.();await collaboration.close();}
-return {handle,handleUpgrade,close,api,model,chat,identity,paths:{dataDir,workspaceRoot,publicRoot},port,setFigmaCatalogResolver,setFigmaNodeResolver,getFigmaCatalogCandidates:figmaCatalogOpen.candidates};
+return {handle,handleUpgrade,close,api,model,chat,identity,paths:{dataDir,workspaceRoot,publicRoot},port,setFigmaCatalogResolver,setFigmaNodeResolver,setFigmaAssetResolver,getFigmaCatalogCandidates:figmaCatalogOpen.candidates};
 }

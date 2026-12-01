@@ -1,3 +1,5 @@
+import {pngDimensions} from './figma-png.mjs';
+
 const svgNamespace='http://www.w3.org/2000/svg';
 const xlinkNamespace='http://www.w3.org/1999/xlink';
 const maxSvgBytes=3*1024*1024;
@@ -10,7 +12,7 @@ const svgElements=new Set(('svg g defs title desc symbol use path rect circle el
   'feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence').split(' '));
 const presentationAttrs=new Set(('fill fill-rule fill-opacity opacity stroke stroke-width stroke-opacity '+
   'stroke-linecap stroke-linejoin stroke-miterlimit stroke-dasharray stroke-dashoffset clip-rule clip-path '+
-  'mask filter color stop-color stop-opacity flood-color flood-opacity lighting-color mix-blend-mode isolation '+
+  'mask mask-type filter color stop-color stop-opacity flood-color flood-opacity lighting-color mix-blend-mode isolation '+
   'display visibility overflow font-family font-size font-weight font-style font-variant letter-spacing '+
   'word-spacing text-anchor dominant-baseline alignment-baseline baseline-shift text-decoration '+
   'vector-effect paint-order shape-rendering image-rendering text-rendering color-interpolation '+
@@ -55,6 +57,17 @@ function cssValue(value){
   return !value.includes('(')||/^(?:rgb|rgba|hsl|hsla)\([\d\s.,%+/-]+\)$/.test(value);
 }
 
+function embeddedRaster(value){
+  const match=/^data:image\/(png|jpeg|gif|webp);base64,([a-zA-Z0-9+/]+={0,2})$/.exec(value);
+  if(!match)return false;
+  const [,type,base64]=match,bytes=Buffer.from(base64,'base64');
+  if(bytes.toString('base64')!==base64)return false;
+  if(type==='png')return !!pngDimensions(bytes,{verifyContents:true});
+  if(type==='jpeg')return bytes.subarray(0,3).toString('hex')==='ffd8ff';
+  if(type==='gif')return /^GIF8[79]a$/.test(bytes.subarray(0,6).toString('ascii'));
+  return bytes.subarray(0,4).toString('ascii')==='RIFF'&&bytes.subarray(8,12).toString('ascii')==='WEBP';
+}
+
 function checkAttributes(raw,tag){
   const attributes=new Map();
   const attribute=/\s+([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"<]*)"|'([^'<]*)')/gy;
@@ -70,7 +83,9 @@ function checkAttributes(raw,tag){
     if(namespaceAttrs.has(name)){
       if(decoded!==namespaceAttrs.get(name))throw invalidSvg();
     }else if(name==='href'||name==='xlink:href'){
-      if(!['use','textPath','linearGradient','radialGradient','pattern'].includes(tag)||!localReference.test(value))throw invalidSvg('SVG 只能引用文件内的元素。');
+      if(tag==='image'){
+        if(!embeddedRaster(value))throw invalidSvg('SVG 图像必须是内嵌的位图。');
+      }else if(!['use','textPath','linearGradient','radialGradient','pattern'].includes(tag)||!localReference.test(value))throw invalidSvg('SVG 只能引用文件内的元素。');
     }else if(name==='style'){
       for(const declaration of value.split(';').filter(row=>row.trim())){
         const separator=declaration.indexOf(':');
@@ -87,7 +102,7 @@ function checkAttributes(raw,tag){
   return attributes;
 }
 
-export function validateFigmaSvg(bytes){
+export function validateFigmaSvg(bytes,{allowEmbeddedRaster=false}={}){
   if(!(bytes instanceof Uint8Array)||!bytes.length||bytes.length>maxSvgBytes)throw invalidSvg('请使用不超过 3 MB 的 SVG。');
   let source;
   try{source=new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch{throw invalidSvg('SVG 必须使用 UTF-8 编码。');}
@@ -106,7 +121,7 @@ export function validateFigmaSvg(bytes){
     if(closing){
       if(stack.pop()?.tag!==closing)throw invalidSvg();
     }else if(tag){
-      if(!svgElements.has(tag))throw invalidSvg('SVG 包含不支持的元素，请先转为静态矢量。');
+      if(!svgElements.has(tag)&&!(allowEmbeddedRaster&&tag==='image'))throw invalidSvg('SVG 包含不支持的元素，请先转为静态矢量。');
       if(!stack.length&&(elementCount||tag!=='svg'))throw invalidSvg();
       const selfClosing=attr.endsWith('/');
       const attributes=checkAttributes(selfClosing?attr.slice(0,-1):attr,tag);

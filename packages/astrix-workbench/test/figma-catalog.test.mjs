@@ -8,8 +8,18 @@ import {createFigmaOAuthMiddleware,figmaOAuthPlugin,getFigmaOAuthMiddlewareForSe
 
 async function fixture(t) {
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'astrix-catalog-'));
-  const original=globalThis.fetch,calls=[],statuses=new Map();let middleware,candidates=[],folderStatus=403;
+  const original=globalThis.fetch,calls=[],statuses=new Map(),renderURLs=new Map(),downloads=new Map();let middleware,candidates=[],folderStatus=403;
   const server=http.createServer((req,res)=>{
+    if(req.url.startsWith('/resolve-asset?')){
+      const query=new URL(req.url,'http://local').searchParams;
+      middleware.resolveFileAsset(req,res,query.get('file'),query.get('node'),query.get('format'),{
+        expectedAccountId:query.get('account')||undefined,signal:AbortSignal.timeout(1500),
+      }).then(value=>res.end(JSON.stringify(value&&{...value,bytes:value.bytes.toString('base64')}))).catch(error=>{
+        res.statusCode=error.status||500;
+        res.end(JSON.stringify({message:error.message}));
+      });
+      return;
+    }
     if(req.url.startsWith('/resolve-node?')){
       const query=new URL(req.url,'http://local').searchParams;
       middleware.resolveFileNode(req,res,query.get('file'),query.get('node'),{
@@ -31,9 +41,14 @@ async function fixture(t) {
   const options={clientId:'fixture-client',clientSecret:'fixture-secret',redirectUri:origin+'/api/auth/figma/callback',allowedOrigin:origin,cookieNamespace:'catalog',dataDirectory:directory,getCatalogCandidates:()=>candidates};
   middleware=createFigmaOAuthMiddleware(options);
   globalThis.fetch=async(input,init={})=>{
-    const url=new URL(String(input));if(url.hostname!=='api.figma.com')return original(input,init);
+    const url=new URL(String(input));
+    if(downloads.has(url.href)){
+      calls.push({download:url.pathname,credentials:init.credentials,redirect:init.redirect,authorization:init.headers?.Authorization,accept:init.headers?.Accept});
+      return downloads.get(url.href)();
+    }
+    if(url.hostname!=='api.figma.com')return original(input,init);
     const authorization=init.headers?.Authorization||'',account=authorization.replace('Bearer fixture-token-','');
-    calls.push({path:url.pathname,account,...(url.pathname.endsWith('/nodes')&&{query:Object.fromEntries(url.searchParams)})});
+    calls.push({path:url.pathname,account,...((url.pathname.endsWith('/nodes')||url.pathname.startsWith('/v1/images/'))&&{query:Object.fromEntries(url.searchParams)})});
     if(url.pathname==='/v1/oauth/token')return Response.json({access_token:'fixture-token-'+new URLSearchParams(init.body).get('code'),refresh_token:'fixture-refresh',expires_in:3600});
     if(url.pathname==='/v1/oauth/refresh')return Response.json({err:'invalid fixture'},{status:400});
     if(url.pathname==='/v1/me')return Response.json({id:account,handle:'Account '+account,email:'private@example.test'});
@@ -41,6 +56,7 @@ async function fixture(t) {
     if(url.pathname==='/v1/files/BranchFileKey456/nodes')return Response.json({nodes:{'1:2':{document:{
       id:'1:2',type:'FRAME',name:'Fixture',children:[{id:'1:3',type:'TEXT',name:'Child',characters:'真实内容'}],
     }}}});
+    if(url.pathname==='/v1/images/BranchFileKey456')return Response.json({images:{'1:2':renderURLs.get(url.searchParams.get('format'))??null}});
     const key=/^\/v1\/files\/([^/]+)\/meta$/.exec(url.pathname)?.[1];
     if(key) {
       const status=statuses.get(key)||200;
@@ -66,7 +82,7 @@ async function fixture(t) {
     const granted=await original(origin+'/api/auth/figma/callback?code='+account+'&state='+state,{redirect:'manual'});
     return granted.headers.getSetCookie().find(value=>value.startsWith('design_studio_figma_session_catalog='))?.split(';')[0];
   };
-  return {origin,directory,calls,statuses,request,login,setCandidates:value=>{candidates=value;},setFolderStatus:value=>{folderStatus=value;},recreate:()=>{middleware=createFigmaOAuthMiddleware(options);}};
+  return {origin,directory,calls,statuses,renderURLs,downloads,request,login,setCandidates:value=>{candidates=value;},setFolderStatus:value=>{folderStatus=value;},recreate:()=>{middleware=createFigmaOAuthMiddleware(options);}};
 }
 
 test('catalog requires the actual OAuth cookie and never accepts cross-origin reads or writes',async t=>{
@@ -94,6 +110,47 @@ test('HTML export OAuth opt-in reads full branch geometry only for the authorize
   const large=await f.request('/resolve-node?file=LargeFile123&node=1%3A2&full=1',{cookie});
   assert.equal(large.response.status,413);
   assert.match(large.body.message,/数据过大/);
+});
+
+test('native asset export uses the authorized branch and downloads Figma bytes without forwarding credentials',async t=>{
+  const f=await fixture(t),cookie=await f.login('A');
+  const route='/resolve-asset?file=BranchFileKey456&node=1%3A2&format=PNG';
+  const cdn='https://figma-alpha-api.s3.us-west-2.amazonaws.com/images/asset-fixture?signature=fixture';
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC','base64');
+  const svg='<svg xmlns="http://www.w3.org/2000/svg"><rect width="100" height="80"/></svg>';
+  f.renderURLs.set('png',cdn);
+  f.downloads.set(cdn,()=>new Response(png,{headers:{'content-type':'image/png'}}));
+  assert.equal((await f.request(route)).response.status,401);
+  assert.equal((await f.request(route+'&account=B',{cookie})).response.status,403);
+  assert.equal(f.calls.filter(call=>call.path?.endsWith('/nodes')).length,0);
+  const exported=await f.request(route+'&account=A',{cookie});
+  assert.equal(exported.response.status,200);
+  assert.deepEqual(exported.body,{nodeId:'1:2',format:'PNG',name:'Fixture',bytes:png.toString('base64')});
+  assert.deepEqual(f.calls.slice(-2),[
+    {path:'/v1/images/BranchFileKey456',account:'A',query:{ids:'1:2',format:'png'}},
+    {download:'/images/asset-fixture',credentials:'omit',redirect:'error',authorization:undefined,accept:'image/png'},
+  ]);
+  assert.doesNotMatch(JSON.stringify(exported.body),/signature|fixture-token/);
+
+  f.renderURLs.set('svg',cdn);
+  f.downloads.set(cdn,()=>new Response(svg,{headers:{'content-type':'image/svg+xml; charset=utf-8'}}));
+  const vector=await f.request(route.replace('format=PNG','format=SVG'),{cookie});
+  assert.equal(vector.response.status,200);
+  assert.equal(Buffer.from(vector.body.bytes,'base64').toString(),svg);
+
+  const badURL='https://s3.us-west-2.amazonaws.com/unrelated-bucket/images/stolen';
+  f.renderURLs.set('png',badURL);
+  f.downloads.set(badURL,()=>{throw Error('Unrelated S3 bucket must never be fetched');});
+  assert.equal((await f.request(route,{cookie})).response.status,502);
+  assert.ok(!f.calls.some(call=>call.download==='/unrelated-bucket/images/stolen'));
+  f.renderURLs.set('png',cdn);
+  f.downloads.set(cdn,()=>new Response(null,{status:302,headers:{location:badURL}}));
+  assert.equal((await f.request(route,{cookie})).response.status,502);
+  assert.ok(!f.calls.some(call=>call.download==='/unrelated-bucket/images/stolen'));
+  f.downloads.set(cdn,()=>new Response('X'.repeat(5*1024*1024+1)));
+  assert.equal((await f.request(route,{cookie})).response.status,502);
+  f.downloads.set(cdn,()=>new Response(Buffer.alloc(5*1024*1024+1),{headers:{'content-type':'image/png'}}));
+  assert.equal((await f.request(route,{cookie})).response.status,413);
 });
 
 test('workspace candidates are reverified for this account, foreign accounts and cached names stay hidden',async t=>{

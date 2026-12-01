@@ -3,6 +3,7 @@ import {randomUUID,createHash} from 'node:crypto';
 import {generateKrn} from '../plugins/local-generators.mjs';
 import {parseFigmaFilePath} from '../frontend-tools/figma-file-path.mjs';
 import {documentToSVG,importDesignJSON,pageNodes,walkDocument} from '../canvas/model.mjs';
+import {encodeFigmaBridgeAsset,encodeFigmaExport,figmaExportContentType} from './figma-export-assets.mjs';
 
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
 const maxHTMLBytes=3*1024*1024;
@@ -16,6 +17,11 @@ function linkedSelection(binding){
   const url=new URL(binding.url);
   if(!/^\/(design|file)\//.test(url.pathname))return '';
   return url.searchParams.get('node-id')?.replace('-',':')||'';
+}
+
+function requireLinkedSelection(binding,nodeId){
+  if(!/^\d+:\d+$/.test(nodeId)||linkedSelection(binding)!==nodeId)
+    throw fail('Figma 选区已变化，请重新选择图层',409);
 }
 
 function figmaHTMLDesign(root){
@@ -122,49 +128,90 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     const targetKind=raw.targetKind??'selection';
     if(!['page','selection'].includes(targetKind))throw fail('Figma 目标类型无效');
     if(requireSingleSelection&&(targetKind!=='selection'||ids.length!==1||live.nodes.length!==1||live.selection?.truncated===true))
-      throw fail('请先选中一个需要导出 HTML 的 Figma 图层',409);
+      throw fail('请先选中一个需要导出的 Figma 图层',409);
     if(raw.pageId!==undefined&&raw.pageId!==live.pageId)throw fail('Figma 页面已变化，请重新发送',409);
     if(targetKind==='page'&&(ids.length||live.nodes.length||!raw.pageId||raw.pageId!==live.pageId))throw fail('请先取消选区，再对当前页面发起新建',409);
     return {projectId:binding.projectId,fileKey:binding.fileKey,sessionId:live.sessionId,selectionRevision:revision,
       pageId:live.pageId,pageName:live.pageName,targetKind,targetNodeIds:[...new Set(ids)],
-      nodes:live.nodes.filter(node=>ids.includes(node.id)).map(node=>({id:node.id,name:String(node.name||'').slice(0,200),type:node.type})),url:binding.url};
+      nodes:live.nodes.filter(node=>ids.includes(node.id)).map(node=>({
+        id:node.id,name:String(node.name||'').slice(0,200),type:node.type,
+        ...(live.nodes.length===1&&!live.selection?.selectionTruncated&&node.supports?.prototype===true&&{supportsPrototype:true}),
+      })),url:binding.url};
   }
-  async function exportHTML(projectId,body,signal,{resolveNode}={}){
-    const {fileKey,nodeId,source}=body||{};
+  async function requireExportBinding(projectId,{fileKey,nodeId,projectId:bodyProjectId}={}){
     if(typeof nodeId!=='string'||!nodeId||nodeId.length>200)throw fail('请先选中一个 Figma 图层');
     const binding=await get(projectId);
-    if(!binding.fileKey||binding.fileKey!==fileKey||body.projectId!=null&&String(body.projectId)!==String(binding.projectId))
+    if(!binding.fileKey||binding.fileKey!==fileKey||bodyProjectId!=null&&String(bodyProjectId)!==String(binding.projectId))
       throw fail('Figma 稿件已切换，请重新选择图层',409);
+    return binding;
+  }
+  async function captureExport(binding,body){
+    const captured=await capture(binding.projectId,{...body,projectId:binding.projectId},{requireSingleSelection:true});
+    if(captured.targetNodeIds[0]!==body.nodeId)throw fail('请先选中一个需要导出的 Figma 图层',409);
+    return captured;
+  }
+  async function verifyLinkedExport(binding,nodeId,accountId){
+    const current=await get(binding.projectId);
+    if(current.fileKey!==binding.fileKey||linkedSelection(current)!==nodeId||accountId!==api.findProject(binding.projectId)?.figmaAccountId)
+      throw fail('Figma 稿件或选区已变化，请重新选择图层',409);
+  }
+  async function exportHTML(projectId,body,signal,{resolveNode}={}){
+    const binding=await requireExportBinding(projectId,body||{});
+    const {fileKey,nodeId,source}=body;
     let design,name,notes=[];
     if(source==='bridge'){
-      const request={...body,projectId:binding.projectId};
-      const captured=await capture(binding.projectId,request,{requireSingleSelection:true});
-      if(captured.targetNodeIds[0]!==nodeId)
-        throw fail('请先选中一个需要导出 HTML 的 Figma 图层',409);
+      const captured=await captureExport(binding,body);
       const ack=await bridge.execute({...captured,type:'export-schema',nodeId,signal});
       if(!ack.ok)throw fail(ack.error?.message||ack.error||'Figma 插件未能导出所选节点',409);
       design=ack.result?.data;
       if(ack.result?.nodeId!==nodeId||design?.nodeTree?.id!==nodeId||design.metadata?.fileKey!==fileKey)
         throw fail('Figma 插件未返回所选图层的导出结果',409);
-      await capture(binding.projectId,request,{requireSingleSelection:true});
+      await captureExport(binding,body);
       name=captured.nodes[0]?.name;
       notes=Array.isArray(design.metadata.notes)?design.metadata.notes.slice(0,8):[];
     }else if(source==='native-link'){
-      if(!/^\d+:\d+$/.test(nodeId)||linkedSelection(binding)!==nodeId)throw fail('Figma 选区已变化，请重新选择图层',409);
+      requireLinkedSelection(binding,nodeId);
       if(typeof resolveNode!=='function')throw fail('文件读取授权尚未就绪，请连接 Figma 后重试',503);
       const accountId=api.findProject(binding.projectId)?.figmaAccountId;
       const node=await resolveNode(binding,nodeId,signal);
       if(!node||node.id!==nodeId||typeof node.type!=='string'||['DOCUMENT','PAGE','CANVAS'].includes(node.type))
         throw fail('当前授权未能读取所选 Figma 图层',404);
-      const current=await get(binding.projectId);
-      if(current.fileKey!==fileKey||linkedSelection(current)!==nodeId||accountId!==api.findProject(binding.projectId)?.figmaAccountId)
-        throw fail('Figma 稿件或选区已变化，请重新选择图层',409);
+      await verifyLinkedExport(binding,nodeId,accountId);
       name=node.name;
       ({design,notes}=figmaHTMLDesign(node));
     }else throw fail('Figma 选区来源无效');
     signal?.throwIfAborted();
     const rendered=renderSelectionHTML(design,name,notes);
     return {...rendered,fileKey,nodeId};
+  }
+  async function exportAsset(projectId,body,signal,{resolveAsset}={}){
+    const {fileKey,nodeId,source,format}=body||{};
+    figmaExportContentType(format);
+    const binding=await requireExportBinding(projectId,body||{});
+    let asset,name;
+    if(source==='bridge'){
+      const captured=await captureExport(binding,body),node=captured.nodes[0];
+      const ack=await bridge.execute({...captured,type:'export-node',nodeId,format,expectedType:node.type,signal});
+      if(!ack.ok)throw fail(ack.result?.message||'Figma 插件未能导出所选素材',409);
+      if(ack.result?.nodeId!==nodeId||ack.result?.fileKey!==fileKey||ack.result?.sessionId!==captured.sessionId)
+        throw fail('Figma 插件回执与当前选区不符',409);
+      await captureExport(binding,body);
+      asset=encodeFigmaBridgeAsset(ack.result.data,format,nodeId);
+      name=node.name;
+    }else if(source==='native-link'){
+      requireLinkedSelection(binding,nodeId);
+      if(typeof resolveAsset!=='function')throw fail('Figma 文件读取授权尚未就绪，请连接账号后重试',503);
+      const accountId=api.findProject(binding.projectId)?.figmaAccountId;
+      const rendered=await resolveAsset(binding,nodeId,format,signal);
+      if(!rendered||rendered.nodeId!==nodeId||rendered.format!==format)
+        throw fail('Figma 未能导出所选素材，图层可能不可见或无法渲染',404);
+      await verifyLinkedExport(binding,nodeId,accountId);
+      asset=encodeFigmaExport(rendered.bytes,format);
+      name=rendered.name;
+    }else throw fail('Figma 选区来源无效');
+    signal?.throwIfAborted();
+    const safeName=typeof name==='string'?name.replace(/[\x00-\x1f\x7f]/g,'').trim().slice(0,200):'';
+    return {...asset,fileKey,nodeId,name:safeName||'Figma 图层 '+nodeId};
   }
   async function metadata(projectId){const binding=await get(projectId);await bridge.preparePlugin();return {...binding,pluginDirectory:bridge.pluginDirectory,manifestPath:path.join(bridge.pluginDirectory,'manifest.json'),port,baseURL:'http://127.0.0.1:'+port};}
   async function generate(projectId,body,signal){
@@ -188,5 +235,5 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     const imported=await context.files.importProject([...files,...assets.map(asset=>({...asset,path:directory+'/'+asset.path}))],{allowBinary:true});
     return {...output,files,assets:assets.map(asset=>({path:directory+'/'+asset.path,size:asset.content.length,sha256:createHash('sha256').update(asset.content).digest('hex')})),directory,imported,fileKey:captured.fileKey,projectId:context.projectId};
   }
-  return {get,set,openDraft,capture,metadata,generate,resolve,exportHTML};
+  return {get,set,openDraft,capture,metadata,generate,resolve,exportHTML,exportAsset};
 }

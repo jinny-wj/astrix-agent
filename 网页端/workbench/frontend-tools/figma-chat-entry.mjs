@@ -165,6 +165,18 @@ const patches = [
     'return f(),ae(d,{content:e.tooltip,position:"bottom",mini:""},{default:se(()=>[p("div",{class:he(["tools-action",{"cursor-not-allowed select-none opacity-30":e.disabled}])',
     'return f(),ae(d,{content:!s.imageDisabled&&astrixCanAttachDesignAsset()?"上传 JPG、PNG、SVG、静态 WebP 或 Markdown，单个不超过 3 MB":e.tooltip,position:"bottom",mini:""},{default:se(()=>[p("div",{class:he(["tools-action",{"cursor-not-allowed select-none opacity-30":e.disabled}])',
   ],
+  [
+    '(m,h)=>(f(),x("div",Oy,[p("div",Uy,[',
+    '(m,h)=>{const astrixLayers=window.__astrixFigmaResultReferences?.(e.message.customEvents)||[];return(f(),x("div",Oy,[p("div",Uy,[',
+  ],
+  [
+    'zt(m.$slots,"toolBarEnd",{},void 0,!0)],512),[[mn,n.value]])])]))}}),Gy=',
+    'zt(m.$slots,"toolBarEnd",{},void 0,!0)],512),[[mn,n.value]]),'+
+      'astrixLayers.length?(f(),x("details",{key:"astrix-figma-results",class:"astrix-figma-results",open:astrixLayers.length<=6},['+
+      'p("summary",null,"Figma 结果图层 · "+astrixLayers.length,1),'+
+      'p("div",{class:"astrix-figma-result-list"},[(f(!0),x(be,null,Ue(astrixLayers,node=>(f(),x("button",{key:node.fileKey+":"+node.nodeId,type:"button",class:"astrix-figma-chip",title:node.name,"aria-label":"定位图层 "+node.name,onClick:()=>window.__astrixFocusFigmaReference?.(node)},W(node.name),9,["aria-label","title"]))),128))])'+
+    '])):G("",!0)])]))}}}),Gy=',
+  ],
 ];
 
 function hasPatchedOutput(source, output, remaining) {

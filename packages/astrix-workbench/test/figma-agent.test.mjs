@@ -15,12 +15,12 @@ import {existsSync} from 'node:fs';
 
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn){for(let i=0;i<150;i++){const v=await fn();if(v)return v;await pause(5);}throw Error('Figma fixture timed out');}
-async function fixture(t,{initialSelection,...options}={}){
+async function fixture(t,{initialSelection,prototype=false,...options}={}){
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'m0-figma-agent-')),project={id:1,projectPath:directory};
   const bridge=createFigmaBridge({dataDir:path.join(directory,'data'),port:4317,resolveProject:id=>String(id)==='1'?project:null,commandTimeoutMs:3000,...options});
   const server=http.createServer(async(req,res)=>{try{if(!await bridge.handle(req,res,new URL(req.url,'http://127.0.0.1'))){res.statusCode=404;res.end();}}catch(e){res.statusCode=e.status||500;res.end(JSON.stringify({error:e.message}));}});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const origin='http://127.0.0.1:'+server.address().port;
-  const plugin=createPluginHarness();
+  const plugin=createPluginHarness(undefined,{prototype});
   if(initialSelection==='page')plugin.page.selection=[];
   if(initialSelection==='frame')plugin.page.selection=[plugin.frame];
   const ui=await createPluginUiHarness({plugin,baseUrl:origin});
@@ -48,6 +48,26 @@ test('Agent writes use native receipts, continue after their own revision and re
   await f.workspaceService.set(1,{url:'https://www.figma.com/design/OtherFile_456'});await assert.rejects(scope.call('figma_get_context',{}),/切换 Figma/);
 });
 
+test('creation locators come from the Bridge receipt and navigation selects the exact generated layer',async t=>{
+  const f=await fixture(t,{initialSelection:'page'}),writes=[];
+  const scope=await createFigmaAgentScope({
+    bridge:f.bridge,workspaceService:f.workspaceService,projectId:1,context:f.context,allowWrite:true,
+    onWrite:receipt=>writes.push(receipt),
+  });
+  const result=await scope.call('figma_create_layout',{nodes:[
+    {type:'FRAME',name:'新画框',width:160,height:120},
+    {type:'TEXT',name:'结果标题',text:'测试',parentIndex:0},
+  ]});
+  const nodes=result.data.content.nodes.map(({id,name})=>({id,name}));
+  assert.deepEqual(writes,[{projectId:1,fileKey:f.context.fileKey,nodes}]);
+  assert.notEqual(nodes[1].id,'1:1');
+
+  const locating=await f.bridge.execute({...f.context,type:'select-node',nodeId:nodes[1].id});
+  assert.equal(locating.ok,true);
+  assert.equal(locating.result.data.content.selectedNodeId,nodes[1].id);
+  assert.equal(f.plugin.page.selection[0].id,nodes[1].id);
+});
+
 test('a write approval cannot retarget a layer after the live selection changes',async t=>{
   const f=await fixture(t);
   let shown,approve;
@@ -68,6 +88,50 @@ test('a write approval cannot retarget a layer after the live selection changes'
   await rejected;
   assert.equal(f.plugin.text.characters,'Initial');
   assert.equal(f.plugin.undos,0);
+});
+
+test('Agent uses real prototype receipts and requires explicit approval to replace a link',async t=>{
+  const f=await fixture(t,{prototype:true});
+  const first=f.plugin.frame,second=f.plugin.figma.createFrame();
+  first.name='Details';
+  second.name='Settings';
+  const prompts=[];
+  const scope=await createFigmaAgentScope({
+    bridge:f.bridge,workspaceService:f.workspaceService,projectId:1,context:f.context,allowWrite:true,
+    confirmWrite:async change=>prompts.push(change),
+  });
+  assert.equal(scope.tools.some(({function:{name}})=>name==='figma_set_prototype_link'),true);
+  await assert.rejects(scope.call('figma_set_prototype_link',{destinationId:first.id}),/先查看/);
+  const inspected=await scope.call('figma_get_prototype_links');
+  assert.deepEqual(inspected.data.content.frames.map(frame=>frame.id),[first.id,second.id]);
+  await assert.rejects(scope.forRole(true).call('figma_set_prototype_link',{destinationId:first.id}),/只允许读取/);
+  const added=await scope.call('figma_set_prototype_link',{destinationId:first.id});
+  assert.equal(added.acknowledged,true);
+  assert.equal(f.plugin.text.reactions[0].actions[0].destinationId,first.id);
+  assert.match(prompts[0].targets[0].changes[0],/点击后跳转至Details/);
+
+  await assert.rejects(scope.call('figma_set_prototype_link',{destinationId:second.id}),/替换已有/);
+  const replaced=await scope.call('figma_set_prototype_link',{destinationId:second.id,expectedClickDestinationId:first.id});
+  assert.equal(replaced.data.content.destination.id,second.id);
+  assert.equal(f.plugin.text.reactions[0].actions[0].destinationId,second.id);
+  assert.match(prompts[1].targets[0].changes[0],/替换现有点击跳转.*Settings/);
+  assert.equal(f.plugin.undos,2);
+});
+
+test('automatic prototyping requires a unique destination and cannot replace existing links',async t=>{
+  const f=await fixture(t,{prototype:true}),a=f.plugin.frame,b=f.plugin.figma.createFrame();
+  a.name=b.name='Settings';
+  const scope=await f.scope(true);
+  await scope.call('figma_get_prototype_links',{destinationName:'Settings'});
+  await assert.rejects(scope.call('figma_set_prototype_link',{destinationId:a.id}),/同名画框/);
+  assert.deepEqual(f.plugin.text.reactions,[]);
+
+  b.name='Details';
+  await scope.call('figma_get_prototype_links');
+  await scope.call('figma_set_prototype_link',{destinationId:a.id});
+  await assert.rejects(scope.call('figma_set_prototype_link',{destinationId:b.id,expectedClickDestinationId:a.id}),/每次确认/);
+  assert.equal(f.plugin.text.reactions[0].actions[0].destinationId,a.id);
+  assert.equal(f.plugin.undos,1);
 });
 
 test('revoking Figma write permission while waiting for approval prevents plugin execution',async t=>{

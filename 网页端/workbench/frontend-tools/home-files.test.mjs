@@ -37,7 +37,7 @@ test('opening a Figma URL waits for its own host response and ignores the previo
     state.native=true;
     setTargetURL('https://www.figma.com/design/previous/Fixture');
     savedURL=state.url;
-    globalThis.workspaceCheck={receive:updateHostStatus,current:()=>state.url};
+    globalThis.workspaceCheck={receive:updateHostStatus,current:()=>state.url,focus:focusReference};
   `,scope);
   const previous='https://www.figma.com/design/previous/Fixture';
   const target='https://www.figma.com/design/current/Fixture';
@@ -62,6 +62,55 @@ test('opening a Figma URL waits for its own host response and ignores the previo
   assert.equal(scope.workspaceCheck.current(),target);
   assert.equal(saves.length,1);
   assert.equal(messages.filter(message=>message.type==='context').at(-1).payload.chat.checkingNative,false);
+
+  const result={fileKey:'current',projectId:12,nodeId:'22:3',source:'bridge'};
+  await scope.workspaceCheck.focus({...result,projectId:13});
+  await scope.workspaceCheck.focus({...result,fileKey:'anotherFile'});
+  assert.equal(saves.length,1);
+  assert.equal(scope.workspaceCheck.current(),target);
+
+  const focus=scope.workspaceCheck.focus(result);
+  await settle();
+  const selected=target+'?node-id=22-3';
+  assert.equal(saves[1].url,selected);
+  scope.workspaceCheck.receive({...oldStatus,fileKey:'current',url:target});
+  assert.equal(scope.workspaceCheck.current(),selected);
+  saves[1].resolve(Response.json({url:selected}));
+  await focus;
+  const focusedRequest=messages.filter(message=>message.payload.action==='show').at(-1);
+  assert.equal(focusedRequest.payload.url,selected);
+  assert.notEqual(focusedRequest.payload.workspaceOpenId,message.payload.workspaceOpenId);
+});
+
+test('chat result locators replay validated events, update names and stay inside the active project',()=>{
+  const location=new URL('http://127.0.0.1:4317/aicode-v2?id=12');
+  const sent=[];
+  const frame={getBoundingClientRect:()=>({width:50,height:50}),contentWindow:{postMessage:(message,origin)=>sent.push({message,origin})}};
+  const window={open(){},XMLHttpRequest:class{},fetch:async()=>Response.json({})};
+  runInNewContext(fs.readFileSync(new URL('./local-runtime.js',import.meta.url),'utf8'),{
+    window,location,URL,URLSearchParams,Blob,Request,Headers,structuredClone,navigator:{},
+    addEventListener(){},dispatchEvent(){},CustomEvent:class{},
+    document:{addEventListener(){},querySelectorAll:()=>[frame]},
+    getComputedStyle:()=>({visibility:'visible'}),
+    localStorage:{getItem:()=>null,setItem(){}},
+  });
+  const result=(nodes,more={})=>({type:'CUSTOM',name:'local-figma-result',value:{projectId:12,fileKey:'ResultBranch1',source:'native-link',nodes,...more}});
+  const events=[
+    result([{id:'2:4',name:'旧名称'},{id:'2:9',name:'次要结果'}]),
+    result([{id:'2:4',name:'最新名称'}]),
+    result([{id:'3:9',name:'跨项目'}],{projectId:14}),
+    result([{id:'3:9',name:'错误来源'}],{source:'unverified'}),
+    result([{id:'https://example.invalid',name:'错误节点'}]),
+    result([{id:'3:9',name:'错误文件'}],{fileKey:'figma.com/other'}),
+  ];
+  const links=JSON.parse(JSON.stringify(window.__astrixFigmaResultReferences(events)));
+  assert.deepEqual(links.map(link=>[link.nodeId,link.name]),[['2:4','最新名称'],['2:9','次要结果']]);
+  window.__astrixFocusFigmaReference(links[0]);
+  window.__astrixFocusFigmaReference({...links[0],projectId:'14'});
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].origin,location.origin);
+  assert.equal(sent[0].message.type,'focus-reference');
+  assert.deepEqual(sent[0].message.payload,links[0]);
 });
 
 test('embedded Figma host keeps explicit opens ahead of old status and retries the same URL',async()=>{

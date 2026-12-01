@@ -11,6 +11,8 @@ const tools = [
   {type:'function',function:{name:'read_file',description:'Read a UTF-8 workspace file',parameters:{type:'object',properties:{path:{type:'string'}},required:['path']}}},
   {type:'function',function:{name:'write_file',description:'Write a UTF-8 workspace file only when file changes are enabled',parameters:{type:'object',properties:{path:{type:'string'},content:{type:'string'}},required:['path','content']}}}
 ];
+const figmaResultNodeId=/^[-A-Za-z0-9_:]{1,200}$/;
+const maxFigmaResultNodes=80;
 
 export function extractPrompt(body) {
   if(typeof body.humanMessage==='string') return body.humanMessage;
@@ -213,6 +215,11 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
     const messageEvents=[];
     const send=data=>{messageEvents.push(data);if(!res.destroyed)res.write(`data: ${JSON.stringify(data)}\n\n`);};
     const chunk={chunkDetailId:'local-'+messageId,chunkDetailSessionId:sessionId,chunkDetailMessageId:messageId};
+    const resultLayers=new Map();
+    const persistAssistant=(text,events)=>{
+      if(!api?.appendMessage)return;
+      api.appendMessage(sessionId,{id:messageId,parentId:user.id,messageRole:'assistant',messageContent:text,messageEvents:events,messageContext:{}});
+    };
     let streamedText='';
     let figmaBatchReport='';
     const onText=delta=>{streamedText+=delta;send({type:'TEXT_MESSAGE_CONTENT',messageId,delta,...chunk});};
@@ -246,9 +253,26 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
           sessionId,workspace,projectId:record.projectId,figmaContext:record.task.context.figmaContext,figmaReadPreview,
           figmaImageIds:record.task.context.figmaImageIds,confirmFigmaWrite,onText,
           onFigmaWrite:value=>{
+            if(!capturedFigma?.fileKey||value.fileKey!==capturedFigma.fileKey||
+               String(value.projectId)!==String(record.projectId))return;
             if(value.status==='partial'||value.status==='unconfirmed')figmaBatchReport=value.message;
-            if(value.status!=='unconfirmed')send({type:'CUSTOM',name:'local-figma-written',value:{
+            if(value.status!=='unconfirmed'&&value.nodeId)send({type:'CUSTOM',name:'local-figma-written',value:{
               projectId:value.projectId,fileKey:value.fileKey,nodeId:value.nodeId,
+            }});
+            if(value.status==='unconfirmed'||!Array.isArray(value.nodes))return;
+            const nodes=[];
+            for(const node of value.nodes.slice(0,maxFigmaResultNodes)){
+              const id=node?.id;
+              if(typeof id!=='string'||!figmaResultNodeId.test(id)||
+                 !resultLayers.has(id)&&resultLayers.size>=maxFigmaResultNodes)continue;
+              const name=(typeof node.name==='string'&&node.name.trim().slice(0,160))||id;
+              if(resultLayers.get(id)===name)continue;
+              resultLayers.set(id,name);
+              nodes.push({id,name});
+            }
+            if(nodes.length)send({type:'CUSTOM',name:'local-figma-result',value:{
+              projectId:record.projectId,fileKey:value.fileKey,
+              source:capturedFigma.source==='native-link'?'native-link':'bridge',nodes,
             }});
           },
           workflow:record.task.context.workflow,onStep:step=>send({type:'CUSTOM',name:'local-workflow',value:step}),
@@ -264,10 +288,7 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
       conversations.write(record);
       send({type:'CUSTOM',name:'local-conversation',value:conversationSnapshot(record)});
       const finished={type:'RUN_FINISHED',threadId:sessionId,runId};
-      if(api?.appendMessage) {
-        api.appendMessage(sessionId,{id:messageId,parentId:user.id,messageRole:'assistant',messageContent:text,messageEvents:[...messageEvents,finished],messageContext:{}});
-        api.save?.();
-      }
+      persistAssistant(text,[...messageEvents,finished]);
       send(finished);
       if(turn.requestId){Object.assign(record.requests.find(item=>item.id===turn.requestId),{state:'finished',events:messageEvents});conversations.write(record);}
     } catch(error) {
@@ -278,6 +299,7 @@ export function createChatService({getModelConfig,files,getWorkspace,dataDir,get
       conversations.write(record);
       send({type:'CUSTOM',name:'local-conversation',value:conversationSnapshot(record)});
       send({type:'RUN_ERROR',message:record.error,code:'LOCAL_MODEL_ERROR'});
+      if(resultLayers.size)persistAssistant(streamedText||record.error,[...messageEvents]);
       if(turn.requestId){Object.assign(record.requests.find(item=>item.id===turn.requestId),{state:'error',events:messageEvents});conversations.write(record);}
     }
     finally {active.delete(sessionId);}

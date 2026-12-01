@@ -24,6 +24,7 @@
 - https://developers.figma.com/docs/plugins/manifest/
 - https://developers.figma.com/docs/plugins/api/figma/
 - https://developers.figma.com/docs/plugins/api/properties/nodes-exportasync/
+- https://developers.figma.com/docs/plugins/api/properties/nodes-reactions/
 
 ## 本地服务与联测
 
@@ -32,6 +33,8 @@
 路由前缀 `/__local/figma/bridge/`：本机 owner 可 GET `status/metadata/selection/context/results/:id`，POST `commands` 入队，POST `pair` `{action:'create',projectId}` 生成码或 `{action:'revoke',projectId,pairingId}` 撤销。插件以 opaque Origin `null` POST `pair` `{code,fileKey,sessionId}`；恢复时用 `{token,fileKey,sessionId}`。之后以 `Authorization: Bearer <token>` 调用 POST `selection/ack`、GET `pull`，正文/查询均包含文件与会话绑定。`selection` 上报 `{fileKey,sessionId,snapshot:{fileKey,sessionId,revision,pageId,nodes,...}}`。`ack` 上报 `{fileKey,sessionId,results:[{id,ok,fileKey,sessionId,changedNodeIds,data?,...}]}`。owner 的状态和结果不返回配对 token/hash。
 
 命令 `type` 为 `read-context/get-node/select-node/export-node/export-schema/create-frame/create-text/patch-nodes`。导出节点要 `nodeId` 和 `format:'PNG'|'SVG'|'JSON_REST_V1'`；`export-schema` 直接返回标准 Schema 到 `result.data`。其余导出为 `result.data={nodeId,format,mimeType,encoding,content}`。写命令必带当前 `selectionRevision`。批量修改还带 `targets:[{nodeId,expectedType,patches:[{kind,...}]}]`；默认锁当前选区，明确节点模式需显式 `lock:'nodes'`。旧的无绑定 `set-characters/set-fills` 和任意 JS 执行均未开放。
+
+原型连线的 `get-prototype-links` 和 `set-prototype-link` 均需当前单选的 `nodeId`、`pageId` 和 `selectionRevision`。读取会返回现有交互及当前页可作为目的地的画框。写入需明确 `destinationId`，用于创建「点击后跳转」或替换一个简单点击跳转。首次新建可传 `expectedClickDestinationId: null` 核对当前无点击跳转。替换时需提供已读取的旧目标 ID，聊天还需逐次确认。悬停等其他交互保持原样。
 
 运行 `node --test test/figma-bridge.test.mjs`。可复用 `figma-plugin-bridge/test-harness.mjs` 的 `createPluginHarness(fileKey)` 和 `createPluginUiHarness({plugin,baseUrl})`：后者执行真实 UI 脚本，经真实本机 HTTP 服务配对/轮询/回执；前者只是明确的 Figma scene fixture，不接真实账号。示例：
 

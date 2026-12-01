@@ -78,6 +78,63 @@ async function checkChatSelection() {
     frameTarget.targetNodeIds.join()===plugin.frame.id && textTarget.targetNodeIds.join()===plugin.text.id &&
     textTarget.selectionRevision>pageTarget.selectionRevision;
 }
+async function checkAssetAndPrototype() {
+  const expectedPNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC','base64');
+  const originalExport = plugin.text.exportAsync.bind(plugin.text);
+  plugin.text.exportAsync = async settings => settings.format === 'PNG' ? new Uint8Array(expectedPNG) : originalExport(settings);
+  selectFixtureLayers([plugin.text]);
+  await until(async()=>await frame("!document.getElementById('export-figma-assets').disabled")&&
+    await main(`window.__astrixFigmaChatContext()?.targetNodeIds.includes(${JSON.stringify(plugin.text.id)})`),
+    'Asset export available for the selected layer');
+  await frame("document.getElementById('export-figma-assets').click()");
+  await until(()=>frame("document.getElementById('figma-assets-dialog').open"),'Asset download dialog');
+  await frame(`(() => {
+    const create=document.createElement.bind(document);
+    const createURL=URL.createObjectURL.bind(URL);
+    let exportedBlob;
+    URL.createObjectURL=blob=>{exportedBlob=blob;return createURL(blob);};
+    document.createElement=(name,...options)=>{
+      const node=create(name,...options);
+      if(name==='a')node.click=()=>{
+        document.createElement=create;
+        URL.createObjectURL=createURL;
+        window.fixtureAssetDownload=exportedBlob.arrayBuffer().then(bytes=>({
+          name:node.download,
+          type:exportedBlob.type,
+          bytes:Array.from(new Uint8Array(bytes))
+        }));
+      };
+      return node;
+    };
+    document.getElementById('export-figma-png').click();
+  })()`);
+  const downloaded=await until(()=>frame('window.fixtureAssetDownload'),'PNG download contains fixture bytes');
+  report.assertions.selectedLayerPNG=downloaded.name===plugin.text.name+'.png'&&
+    downloaded.type==='image/png'&&Buffer.from(downloaded.bytes).equals(expectedPNG);
+  await until(()=>frame("!document.getElementById('figma-assets-dialog').open"),'PNG download closes its dialog');
+  console.log('Step: selected fixture layer exported to a valid PNG');
+
+  await frame("document.getElementById('edit-selection').click()");
+  await until(()=>frame("document.getElementById('edit-dialog').open&&!document.getElementById('prototype-actions').hidden"),
+    'Prototype editing available for the supported selected layer');
+  await frame("document.getElementById('prototype-actions').open=true");
+  const destination=JSON.stringify(plugin.frame.id);
+  await until(()=>frame(`[...document.getElementById('prototype-destination').options].some(option=>option.value===${destination})`),
+    'Prototype panel lists the actual same-page destination');
+  await frame(`(() => {
+    const target=document.getElementById('prototype-destination');
+    target.value=${destination};
+    target.dispatchEvent(new Event('change',{bubbles:true}));
+    document.getElementById('prototype-apply').click();
+  })()`);
+  await until(()=>frame("document.getElementById('prototype-feedback').textContent.includes('Figma 已确认写入点击跳转')"),
+    'Prototype panel shows verified writeback');
+  report.assertions.selectedLayerPrototype=plugin.text.reactions.some(reaction=>
+    reaction.trigger?.type==='ON_CLICK'&&reaction.actions?.some(action=>
+      action.type==='NODE'&&action.navigation==='NAVIGATE'&&action.destinationId===plugin.frame.id));
+  await frame("document.getElementById('edit-dialog').close()");
+  console.log('Step: click-to-frame destination confirmed by the paired fixture');
+}
 async function checkChatWrite(sessionId) {
   const {createServer} = require('node:http');
   const frameName = plugin.frame.name;
@@ -190,6 +247,41 @@ async function checkChatWrite(sessionId) {
       generated.height===240 && generated.children.some(node=>node.type==='TEXT'&&node.characters===layoutText) &&
       plugin.page.children.length===existingChildCount+1 && generated.parent===plugin.page &&
       plugin.text.characters==='ASTRIX LINK TEST' && plugin.frame.name===frameName && plugin.undos===3;
+
+    const generatedTitle=generated.children.find(node=>node.name==='Layout title');
+    const locator='.astrix-figma-result-list button[aria-label="定位图层 Layout title"]';
+    const locatorQuery='document.querySelector('+JSON.stringify(locator)+')';
+    const locate=()=>main(locatorQuery+'.click()');
+    await until(()=>main('Boolean('+locatorQuery+')'),'Chat renders the generated Figma layer locator');
+    await locate();
+    await until(()=>plugin.page.selection[0]?.id===generatedTitle.id,'Clicking the live result selects its exact Figma layer');
+    report.assertions.chatResultLocatesGeneratedLayer=true;
+    console.log('Step: chat result selected its generated fixture layer');
+    await until(async()=>{
+      const history=await request('/api/session/history_message?sessionId='+encodeURIComponent(sessionId));
+      return history.some(message=>message.messageRole==='assistant'&&message.messageEvents?.some(event=>
+        event.name==='local-figma-result'&&event.value.nodes.some(node=>node.id===generatedTitle.id)));
+    },'Result locator is in the local assistant history');
+
+    selectFixtureLayers([generated]);
+    const sessionURL=win.webContents.getURL();
+    const navigate=async url=>{
+      // Use the same new-window action as the workbench's local shortcut links.
+      // The desktop shell handles it by flushing and replacing the current page.
+      await main(`void window.open(${JSON.stringify(url)},'_blank')`);
+      await until(()=>win.webContents.getURL()===url&&!win.webContents.isLoadingMainFrame(),
+        'Normal local navigation commits '+new URL(url).pathname);
+    };
+    await navigate(origin+'/home');
+    console.log('Step: returned to home before reopening the saved session');
+    await navigate(sessionURL);
+    await until(()=>main(`Boolean(${locatorQuery})&&window.m0LocalDesktop&&
+      window.__astrixFigmaChatContext()?.targetNodeIds.includes(${JSON.stringify(generated.id)})`),
+      'Reloaded reply replays the locator from assistant history');
+    await locate();
+    await until(()=>plugin.page.selection[0]?.id===generatedTitle.id,'Replayed locator still selects the exact generated layer');
+    report.assertions.chatResultLocatorSurvivesReload=true;
+    console.log('Step: reopened chat result selected its saved fixture layer');
   } finally {
     await request('/__local/model',{mode:'demo',allowFigmaWriteTools:false},'PUT');
     provider.closeAllConnections();
@@ -221,7 +313,7 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   const metadata=await request('/__local/figma/metadata?projectId='+project.id);
   const access=JSON.parse(await fs.readFile(metadata.manifestPath,'utf8')).networkAccess;
   report.assertions.materializedPlugin=access.allowedDomains?.length===1&&access.allowedDomains[0]==='none'&&access.devAllowedDomains?.includes('http://localhost:'+port);
-  const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));plugin=harness.createPluginHarness();ui=await harness.createPluginUiHarness({plugin,baseUrl:origin});await ui.pair(code);let busy=false;pump=setInterval(async()=>{if(busy)return;busy=true;try{await ui.tick()}catch(error){report.pumpError=error.message}finally{busy=false}},80);
+  const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly});ui=await harness.createPluginUiHarness({plugin,baseUrl:origin});await ui.pair(code);let busy=false;pump=setInterval(async()=>{if(busy)return;busy=true;try{await ui.tick()}catch(error){report.pumpError=error.message}finally{busy=false}},80);
   await frame(`document.getElementById('pair-dialog').close()`);
   await until(()=>host.visible,'Login page resumes after pairing dialog');report.assertions.loginResumesAfterModal=true;
   // The synthetic file binding is explicitly scoped to this isolated test.
@@ -234,6 +326,7 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   await checkDesignPanelSwitch(host,remote);
   if(checkDesignPanelsOnly){
     await checkChatWrite(session.sessionId);
+    await checkAssetAndPrototype();
     if(!Object.values(report.assertions).every(Boolean))throw Error('A Design panel integration assertion failed');
     return await finish(true);
   }

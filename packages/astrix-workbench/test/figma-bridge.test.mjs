@@ -45,6 +45,35 @@ test('every queued write, pull and acknowledgement is bound to its paired file, 
   assert.equal((await f.request('results/'+command.id+'?projectId=2&fileKey='+FILE+'&sessionId='+SESSION)).status,404);
 });
 
+test('prototype bridge validates a single selected source and requires an exact applied link receipt',async t=>{
+  const f=await fixture(t);
+  const paired=await f.pair({selection:{...snapshot(),nodes:[{...selected,supports:{prototype:true}}]}});
+  const args={type:'set-prototype-link',pageId:'0:1',nodeId:selected.id,destinationId:'1:2',expectedClickDestinationId:null};
+  assert.equal((await f.command({...args,nodeId:'1:3'})).status,409);
+  assert.equal((await f.command({...args,pageId:'0:9'})).status,409);
+  assert.equal((await f.command({...args,destinationId:selected.id})).status,400);
+  assert.equal((await f.command({...args,selectionRevision:0})).status,409);
+  assert.equal((await f.command({...args,selectionRevision:0,type:'get-prototype-links'})).status,409);
+  const queued=await f.command(args);
+  assert.equal(queued.status,202);
+  const [command]=(await f.pull(paired)).data.commands;
+  assert.equal(command.expectedClickDestinationId,null);
+  const send=values=>f.request('ack',{fileKey:FILE,sessionId:SESSION,results:[receipt(command,values)]},{
+    plugin:true,token:paired.token,
+  });
+  const content={
+    source:{id:command.nodeId,name:'Button',type:'TEXT'},destination:{id:command.destinationId,name:'Details',type:'FRAME'},
+    pageId:command.pageId,previousDestinationId:null,changed:true,trigger:'ON_CLICK',navigation:'NAVIGATE',
+  };
+  const values={nodeId:command.nodeId,data:{format:'PROTOTYPE_LINKS',content}};
+  assert.equal((await send({nodeId:command.nodeId})).status,409);
+  assert.equal((await send({...values,changedNodeIds:[command.destinationId]})).status,409);
+  assert.equal((await send({...values,data:{...values.data,content:{...content,previousDestinationId:'1:8'}}})).status,409);
+  assert.equal((await send(values)).status,200);
+  const result=await f.request('results/'+queued.data.id+'?projectId=1&fileKey='+FILE+'&sessionId='+SESSION);
+  assert.deepEqual(result.data.result.data.content,content);
+});
+
 test('service execute waits for the adapted plugin VM receipt, preserves native undo and returns real export data',async t=>{
   const f=await fixture(t),p=plugin(),snap=p.snapshot(),pair=await f.pair({sessionId:p.id,selection:snap});
   const context=await f.service.getContext({projectId:1,fileKey:FILE,sessionId:p.id});assert.equal(context.selectionRevision,snap.revision);assert.equal(context.nodes[0].id,'1:1');

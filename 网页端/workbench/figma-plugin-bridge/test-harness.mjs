@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
 const source=await fs.readFile(new URL('./code.js',import.meta.url),'utf8');
-export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map()}={}){
+export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map(),prototype=false}={}){
   const nodes=new Map(),messages=[],loadedFonts=[],documentWrites={relaunchData:0,createFrame:0,createText:0,commitUndo:0};let counter=0,undos=0;
   const page={id:'0:1',type:'PAGE',name:'Page 1',selection:[],children:[],appendChild(node){if(node.parent?.children)node.parent.children=node.parent.children.filter(value=>value!==node);node.parent=this;this.children.push(node);}};
   function remove(){
@@ -12,7 +12,14 @@ export function createPluginHarness(fileKey="FigmaFile_123",{storage=new Map()}=
     this.removed=true;
     nodes.delete(this.id);
   }
-  function make(type,id){const node={id:id||'new-'+(++counter),type,name:type,x:10,y:20,width:100,height:80,opacity:1,visible:true,locked:false,removed:false,fills:[{type:'SOLID',color:{r:1,g:1,b:1},opacity:1}],strokes:[],effects:[],rotation:0,children:[],layoutMode:'NONE',cornerRadius:0,characters:'Initial',fontName:{family:'Inter',style:'Regular'},fontSize:16,textAlignHorizontal:'LEFT',resize(w,h){this.width=w;this.height=h;},getRangeAllFontNames(){return [this.fontName]},appendChild:type==='FRAME'?page.appendChild:undefined,remove,async exportAsync(settings){if(settings.format==='JSON_REST_V1')return {document:{id:this.id,type:this.type,name:this.name,children:[]}};if(settings.format==='SVG_STRING')return '<svg xmlns="http://www.w3.org/2000/svg"><rect width="100" height="80"/></svg>';return new Uint8Array([137,80,78,71,13,10,26,10]);}};nodes.set(node.id,node);return node;}
+  function make(type,id){const node={id:id||'new-'+(++counter),type,name:type,x:10,y:20,width:100,height:80,opacity:1,visible:true,locked:false,removed:false,fills:[{type:'SOLID',color:{r:1,g:1,b:1},opacity:1}],strokes:[],effects:[],rotation:0,children:[],layoutMode:'NONE',cornerRadius:0,characters:'Initial',fontName:{family:'Inter',style:'Regular'},fontSize:16,textAlignHorizontal:'LEFT',resize(w,h){this.width=w;this.height=h;},getRangeAllFontNames(){return [this.fontName]},appendChild:type==='FRAME'?page.appendChild:undefined,remove,async exportAsync(settings){if(settings.format==='JSON_REST_V1')return {document:{id:this.id,type:this.type,name:this.name,children:[]}};if(settings.format==='SVG_STRING')return '<svg xmlns="http://www.w3.org/2000/svg"><rect width="100" height="80"/></svg>';return new Uint8Array([137,80,78,71,13,10,26,10]);}};
+    if(prototype){
+      node.reactions=[];
+      node.setReactionsAsync=async function(reactions){this.reactions=structuredClone(reactions);};
+    }
+    nodes.set(node.id,node);
+    return node;
+  }
   function create(type,count){
     documentWrites[count]=(documentWrites[count]||0)+1;
     const node=make(type);

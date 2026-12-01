@@ -35,6 +35,26 @@
 .astrix-figma-chat-action:hover { background: #f4f0fd; }
 .astrix-figma-chat-action:focus-visible { outline: 2px solid #7659c6; }
 
+.astrix-figma-results {
+  color: #525b72;
+  font: 12px/1.5 -apple-system, BlinkMacSystemFont, sans-serif;
+}
+.astrix-figma-results summary { cursor: pointer; }
+.astrix-figma-result-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 8rem;
+  margin-top: 6px;
+  overflow-y: auto;
+}
+.astrix-figma-result-list button {
+  cursor: pointer;
+  font: inherit;
+}
+.astrix-figma-result-list button:hover { background: #e9e0fc; }
+.astrix-figma-result-list button:focus-visible { outline: 2px solid #7659c6; }
+
 .astrix-figma-approval {
   position: fixed;
   z-index: 2147483602;

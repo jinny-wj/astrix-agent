@@ -11,6 +11,7 @@ import {createCanvasService} from '../../../网页端/workbench/server/canvas.mj
 import {createPluginHarness,createPluginUiHarness} from '../../../网页端/workbench/figma-plugin-bridge/test-harness.mjs';
 
 const FILE='FigmaFile_123',OTHER='AnotherFile_456';
+const VALID_PNG='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC';
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(action){for(let count=0;count<100;count++){const value=await action();if(value)return value;await delay(2);}throw Error('Workspace fixture timeout');}
 async function pumpUi(ui,operation){
@@ -111,6 +112,52 @@ test('Bridge HTML export verifies the plugin schema and keeps a rendered PNG inl
   assert.deepEqual(await fs.readdir(f.projects[0].projectPath),[]);
   assert.equal(live.ui.errors.length,0);
   await assert.rejects(f.workspace.exportHTML(1,{...payload,selectionRevision:0}),error=>error.status===409);
+});
+
+test('Bridge PNG and SVG downloads use the captured layer and actual plugin payloads',async t=>{
+  const f=await fixture(t),live=await f.connect();
+  const payload={source:'bridge',...live.captured,nodeId:live.plugin.text.id};
+  const originalExport=live.plugin.text.exportAsync.bind(live.plugin.text);
+  live.plugin.text.exportAsync=async settings=>settings.format==='PNG'?Buffer.from(VALID_PNG,'base64'):originalExport(settings);
+  const png=await pumpUi(live.ui,f.workspace.exportAsset(1,{...payload,format:'PNG'}));
+  assert.deepEqual(png,{fileKey:FILE,nodeId:live.plugin.text.id,format:'PNG',contentType:'image/png',
+    name:live.plugin.text.name,content:VALID_PNG});
+  const svg=await pumpUi(live.ui,f.workspace.exportAsset(1,{...payload,format:'SVG'}));
+  assert.equal(svg.contentType,'image/svg+xml');
+  assert.match(Buffer.from(svg.content,'base64').toString(),/<rect width="100" height="80"\/>/);
+  await assert.rejects(f.workspace.exportAsset(1,{...payload,format:'SVG',selectionRevision:0}),error=>error.status===409);
+  await assert.rejects(f.workspace.exportAsset(1,{...payload,format:'PNG',nodeId:live.plugin.frame.id}),error=>error.status===409);
+  await assert.rejects(f.workspace.exportAsset(1,{...payload,format:['PNG']}),error=>error.status===400);
+  live.plugin.text.exportAsync=originalExport;
+  await assert.rejects(pumpUi(live.ui,f.workspace.exportAsset(1,{...payload,format:'PNG'})),error=>error.status===502&&/完整/.test(error.message));
+  live.plugin.text.exportAsync=async()=>'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>';
+  await assert.rejects(pumpUi(live.ui,f.workspace.exportAsset(1,{...payload,format:'SVG'})),error=>error.status===502);
+  assert.deepEqual(await fs.readdir(f.projects[0].projectPath),[]);
+});
+
+test('native asset downloads preserve embedded raster SVG bytes and discard a changed selection',async t=>{
+  const f=await fixture(t);
+  const url='https://www.figma.com/design/MainFileKey123/branch/'+FILE+'/Fixture?node-id=1-2';
+  await f.workspace.set(1,{url});
+  const payload={source:'native-link',fileKey:FILE,nodeId:'1:2',format:'SVG'};
+  const svg='<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'+
+    '<mask id="m1" style="mask-type:alpha" maskUnits="userSpaceOnUse"><rect width="100" height="80"/></mask>'+
+    '<image width="100" height="80" mask="url(#m1)" xlink:href="data:image/png;base64,'+VALID_PNG+'"/></svg>';
+  const resolveAsset=async(binding,nodeId,format)=>{
+    assert.equal(binding.fileKey,FILE);
+    assert.deepEqual([nodeId,format],['1:2','SVG']);
+    return {nodeId,format,name:'素材',bytes:Buffer.from(svg)};
+  };
+  const output=await f.workspace.exportAsset(1,payload,undefined,{resolveAsset});
+  assert.equal(output.name,'素材');
+  assert.equal(Buffer.from(output.content,'base64').toString(),svg);
+  await assert.rejects(f.workspace.exportAsset(2,payload,undefined,{resolveAsset}),error=>error.status===409);
+  await assert.rejects(f.workspace.exportAsset(1,{...payload,nodeId:'1:3'},undefined,{resolveAsset}),error=>error.status===409);
+  await assert.rejects(f.workspace.exportAsset(1,payload,undefined,{resolveAsset:async(...args)=>{
+    const rendered=await resolveAsset(...args);
+    await f.workspace.set(1,{url:url.replace('1-2','1-3')});
+    return rendered;
+  }}),error=>error.status===409);
 });
 
 test('actual plugin schema export runs the recovered KRN generator and saves matching PNG bytes and SHA in only its project',async t=>{

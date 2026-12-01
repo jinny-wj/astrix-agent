@@ -60,7 +60,9 @@ test('a verified partial Figma receipt appears in chat and history even if the m
       prompt:'Use test Figma scope.',tools:[{type:'function',function:{name:'figma_edit_subtree',parameters:{type:'object',properties:{}}}}],
       async call(){
         writes++;
-        onWrite({...receipt,projectId});
+        onWrite({...receipt,projectId,fileKey:'otherFile',nodes:[{id:'4:9',name:'跨稿件'}]});
+        onWrite({...receipt,projectId,status:'unconfirmed',nodes:[{id:'1:4',name:'待核对按钮'}]});
+        onWrite({...receipt,projectId,nodes:[{id:'1:3',name:'标题'},{id:'https://example.invalid',name:'损坏的 ID'}]});
         return partial;
       },
     };
@@ -83,6 +85,12 @@ test('a verified partial Figma receipt appears in chat and history even if the m
   assert.deepEqual(answer.events.find(event=>event.name==='local-figma-written').value,{
     projectId:f.project.id,fileKey:receipt.fileKey,nodeId:receipt.nodeId,
   });
+  const expectedLayers=[{
+    type:'CUSTOM',name:'local-figma-result',value:{
+      projectId:f.project.id,fileKey:receipt.fileKey,source:'native-link',nodes:[{id:'1:3',name:'标题'}],
+    },
+  }];
+  assert.deepEqual(answer.events.filter(event=>event.name==='local-figma-result'),expectedLayers);
   assert.equal((await f.get()).data.messages.at(-1).content,content);
   await f.post(body);
   assert.equal(writes,1);
@@ -90,6 +98,11 @@ test('a verified partial Figma receipt appears in chat and history even if the m
   const failed=await f.post({...body,message:'修改当前容器的第二批图层',requestId:'model-error-fixture'});
   assert.ok(failed.events.find(event=>event.type==='RUN_ERROR').message.includes(report));
   assert.ok((await f.get()).data.error.includes(report));
+  f.restart();
+  const assistant=f.api.state.messages['session-a'].filter(message=>message.messageRole==='assistant');
+  assert.equal(assistant.length,2);
+  for(const message of assistant)
+    assert.deepEqual(message.messageEvents.filter(event=>event.name==='local-figma-result'),expectedLayers);
   assert.equal(writes,2);
 });
 

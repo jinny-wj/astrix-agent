@@ -10,10 +10,14 @@ const html='<!doctype html><html><p>Figma 测试文字</p></html>';
 const fileKey='TestFile123';
 
 function fixture({clipboardAvailable=true}={}){
-  const elements=new Map(),requests=[],copies=[];
+  const elements=new Map(),requests=[],copies=[],downloads=[],blobs=[];
   const window={},location=new URL('http://localhost:4317/figma-workspace.html?projectId=12');
+  class FixtureURL extends URL {
+    static createObjectURL(blob){blobs.push(blob);return 'blob:fixture/'+blobs.length;}
+    static revokeObjectURL(){}
+  }
   const scope={
-    window,parent:window,location,URL,URLSearchParams,parseFigmaFilePath,AbortController,AbortSignal,Option:class{},
+    window,parent:window,location,URL:FixtureURL,URLSearchParams,parseFigmaFilePath,AbortController,AbortSignal,Blob,atob,Option:class{},
     document:{
       getElementById(id){
         if(!elements.has(id))elements.set(id,{
@@ -22,6 +26,10 @@ function fixture({clipboardAvailable=true}={}){
         });
         return elements.get(id);
       },
+      createElement(tag){
+        assert.equal(tag,'a');
+        return {click(){downloads.push({filename:this.download,url:this.href});}};
+      },
       querySelectorAll:()=>[],
     },
     navigator:{clipboard:{async writeText(value){
@@ -29,8 +37,8 @@ function fixture({clipboardAvailable=true}={}){
       copies.push(value);
     }}},
     fetch(url,options){
-      assert.equal(url,'/__local/figma/export-html?projectId=12');
-      return new Promise(resolve=>requests.push({resolve,body:JSON.parse(options.body),signal:options.signal}));
+      assert.match(url,/^\/__local\/figma\/export-(html|assets)\?projectId=12$/);
+      return new Promise(resolve=>requests.push({url,resolve,body:JSON.parse(options.body),signal:options.signal}));
     },
     addEventListener(){},dispatchEvent(){},CustomEvent:class{},setTimeout:()=>0,clearTimeout(){},
   };
@@ -55,7 +63,7 @@ function fixture({clipboardAvailable=true}={}){
       }
     };
   `,scope);
-  return {elements,requests,copies,actions:scope.actions};
+  return {elements,requests,copies,downloads,blobs,actions:scope.actions};
 }
 
 function complete(request,overrides={}){
@@ -73,7 +81,7 @@ test('copies HTML from the exact confirmed native selection and surfaces export 
   complete(f.requests[0],{warnings:['特殊效果需补齐。']});
   await pending;
   assert.deepEqual(f.copies,[html]);
-  assert.match(f.elements.get('figma-html-status').textContent,/已复制 HTML。 特殊效果需补齐。/);
+  assert.match(f.elements.get('figma-export-status').textContent,/已复制 HTML。 特殊效果需补齐。/);
   assert.equal(button.disabled,false);
 });
 
@@ -101,7 +109,7 @@ test('mismatching export response stays off the clipboard and denied clipboard s
   const wrong=button.onclick();
   complete(f.requests[0],{nodeId:'3:5'});
   await wrong;
-  assert.match(f.elements.get('figma-html-status').textContent,/当前图层/);
+  assert.match(f.elements.get('figma-export-status').textContent,/当前图层/);
   assert.equal(f.elements.get('figma-html-dialog').open,undefined);
 
   const valid=button.onclick();
@@ -115,4 +123,46 @@ test('mismatching export response stays off the clipboard and denied clipboard s
   assert.match(f.elements.get('figma-html-feedback').textContent,/系统复制快捷键/);
   f.elements.get('figma-html-dialog').close();
   assert.equal(textarea.value,'');
+});
+
+test('downloads through the selected Figma asset route using the returned real bytes and safe file name',async()=>{
+  const f=fixture();
+  f.actions.native('3:2');
+  await f.elements.get('export-figma-assets').onclick();
+  const dialog=f.elements.get('figma-assets-dialog'),png=f.elements.get('export-figma-png');
+  assert.equal(dialog.open,true);
+  assert.equal(png.disabled,false);
+  const downloading=png.onclick();
+  assert.equal(png.disabled,true);
+  const request=f.requests[0];
+  assert.equal(request.url,'/__local/figma/export-assets?projectId=12');
+  assert.deepEqual(request.body,{source:'native-link',fileKey,nodeId:'3:2',format:'PNG'});
+  request.resolve(Response.json({fileKey,nodeId:'3:2',format:'PNG',contentType:'image/png',content:'AQID',name:'Test/Frame'}));
+  await downloading;
+  assert.deepEqual(f.downloads,[{filename:'Test_Frame.png',url:'blob:fixture/1'}]);
+  assert.equal(f.blobs[0].type,'image/png');
+  assert.deepEqual([...new Uint8Array(await f.blobs[0].arrayBuffer())],[1,2,3]);
+  assert.equal(dialog.open,false);
+  assert.match(f.elements.get('figma-export-status').textContent,/已下载 PNG/);
+});
+
+test('does not download wrong-format responses or export a previous modal selection',async()=>{
+  const f=fixture();
+  f.actions.bridge(['3:2']);
+  await f.elements.get('export-figma-assets').onclick();
+  const svg=f.elements.get('export-figma-svg');
+  const wrong=svg.onclick();
+  const request=f.requests[0];
+  request.resolve(Response.json({fileKey,nodeId:'3:2',format:'PNG',contentType:'image/png',content:'AQID',name:'Frame'}));
+  await wrong;
+  assert.equal(f.downloads.length,0);
+  assert.match(f.elements.get('figma-assets-feedback').textContent,/有效的 SVG/);
+
+  const stale=svg.onclick();
+  f.actions.bridge(['3:3'],2);
+  assert.equal(f.requests[1].signal.aborted,true);
+  f.requests[1].resolve(Response.json({fileKey,nodeId:'3:2',format:'SVG',contentType:'image/svg+xml',content:'AQID',name:'Frame'}));
+  await stale;
+  assert.equal(f.downloads.length,0);
+  assert.equal(svg.disabled,true);
 });
