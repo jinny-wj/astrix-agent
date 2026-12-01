@@ -307,7 +307,7 @@ function installBridge() {
       const allowedPictures=pictures.images.filter(image=>image.vectorSource!==undefined?includeVectors:includeImages);
       const measured=allowedPictures.length?await renderWebCapture({...styledDocument,images:allowedPictures},{signal}):styled;
       signal.throwIfAborted();
-      const {stylesheetUrls:_styles,imageUrls:_images,warnings=[],...result}=measured;
+      const {stylesheetUrls:_styles,imageUrls:_images,convertedImages=[],warnings=[],...result}=measured;
       if(includeVectors){
         const vectors=await import(pathToFileURL(path.join(layout.webRoot,'frontend-tools','web-capture-vector.mjs')).href);
         let totalBytes=0,skipped=false;
@@ -336,7 +336,44 @@ function installBridge() {
         }
       }
       collect(result.nodes);
-      const assets=new Map(allowedPictures.filter(image=>usedImages.has(image.id)).map(({url:_source,...image})=>[image.id,image]));
+      const assets=new Map();
+      const webpSources=new Map();
+      for(const {url:_source,...image} of allowedPictures){
+        if(!usedImages.has(image.id))continue;
+        if(image.contentType==='image/webp')webpSources.set(image.id,image);
+        else assets.set(image.id,image);
+      }
+      if(webpSources.size){
+        const {captureImageAssetFromBytes,maxCaptureImageBytes,maxCaptureImageCount}=await import(pathToFileURL(path.join(layout.webRoot,'server','web-capture-images.mjs')).href);
+        const remapped=new Map();
+        for(const {sourceId,contentType,width,height,base64} of convertedImages.slice(0,maxCaptureImageCount)){
+          const source=webpSources.get(sourceId);
+          if(!source||remapped.has(sourceId)||contentType!=='image/png'||typeof base64!=='string'||
+             base64.length>Math.ceil(maxCaptureImageBytes/3)*4)continue;
+          try{
+            const asset=captureImageAssetFromBytes(Buffer.from(base64,'base64'),contentType);
+            if(asset.base64!==base64||asset.width!==width||asset.height!==height||
+               width>source.width||height>source.height||
+               Math.abs(width*source.height-height*source.width)>Math.max(source.width,source.height))continue;
+            assets.set(asset.id,asset);
+            remapped.set(sourceId,asset.id);
+          }catch{ /* Invalid raster output is discarded below. */ }
+        }
+        function replaceWebp(nodes){
+          return nodes.filter(node=>{
+            if(webpSources.has(node.imageId)){
+              const id=remapped.get(node.imageId);
+              if(!id)return false;
+              node.imageId=id;
+            }
+            if(node.children)node.children=replaceWebp(node.children);
+            return true;
+          });
+        }
+        result.nodes=replaceWebp(result.nodes);
+        if(remapped.size<webpSources.size)warnings.push('部分 WebP 图片无法转换为 Figma 支持的格式');
+        signal.throwIfAborted();
+      }
       return {...result,url:document.url,
         ...(assets.size&&{images:[...assets.values()]}),
         warnings:[...warnings,...(css.skipped?['部分网页样式未能读取，预览采用可用样式。']:[]),

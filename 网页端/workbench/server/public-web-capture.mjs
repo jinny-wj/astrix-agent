@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import {lookup as dnsLookup} from 'node:dns/promises';
 import {request as httpRequest} from 'node:http';
 import {request as httpsRequest} from 'node:https';
@@ -7,6 +8,7 @@ import {pipeline} from 'node:stream/promises';
 import {checkServerIdentity} from 'node:tls';
 import {createBrotliDecompress,createGunzip,createInflate} from 'node:zlib';
 import {captureImageAssetFromBytes,maxCaptureImageBytes,maxCaptureImageCount,maxCaptureImagePixels,maxCaptureImageTotalBytes} from './web-capture-images.mjs';
+import {staticWebpSize} from './web-capture-webp.cjs';
 
 const MAX_URL_LENGTH=4096;
 const MAX_REDIRECTS=4;
@@ -19,10 +21,11 @@ const REQUEST_TIMEOUT_MS=8000;
 const REDIRECT_STATUSES=new Set([301,302,303,307,308]);
 const RESERVED_SUFFIXES=new Set(['localhost','local','internal','lan','corp','home','onion','test','invalid','example']);
 const LEGACY_PRIVATE_HOST_PREFIX=/^(?:10\.|127\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[0-1])\.)/;
-const contentTypes={html:['text/html','application/xhtml+xml'],css:['text/css'],image:['image/png','image/jpeg'],
-  vectorImage:['image/png','image/jpeg','image/svg+xml']};
-const mimeErrors={html:'该链接未返回 HTML 网页。',css:'该链接未返回 CSS 样式表。',image:'该链接未返回 PNG 或 JPEG 图片。',
-  vectorImage:'该链接未返回 PNG、JPEG 或 SVG 图像。'};
+const rasterContentTypes=['image/png','image/jpeg','image/webp'];
+const contentTypes={html:['text/html','application/xhtml+xml'],css:['text/css'],image:rasterContentTypes,
+  vectorImage:[...rasterContentTypes,'image/svg+xml']};
+const mimeErrors={html:'该链接未返回 HTML 网页。',css:'该链接未返回 CSS 样式表。',image:'该链接未返回 PNG、JPEG 或 WebP 图片。',
+  vectorImage:'该链接未返回 PNG、JPEG、WebP 或 SVG 图像。'};
 
 const restricted=new BlockList();
 for(const [address,prefix] of [
@@ -216,7 +219,11 @@ export function createPublicWebCapture({lookup=dnsLookup,request=optionsRequest,
             images.push({url:url.href,vectorSource});
             continue;
           }
-          const asset=captureImageAssetFromBytes(bytes,contentType);
+          const webp=contentType==='image/webp';
+          const dimensions=webp?staticWebpSize(bytes):null;
+          if(webp&&!dimensions)continue;
+          const asset=webp?{...dimensions,contentType,id:createHash('sha256').update(bytes).digest('hex'),base64:bytes.toString('base64')}:
+            captureImageAssetFromBytes(bytes,contentType);
           const size=asset.width*asset.height;
           if(size>maxCaptureImagePixels-pixels)continue;
           pixels+=size;

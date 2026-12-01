@@ -6,6 +6,7 @@ import test from 'node:test';
 import * as zlib from 'node:zlib';
 import {createPublicWebCapture} from '../../../网页端/workbench/server/public-web-capture.mjs';
 import {normalizeCaptureImageAsset} from '../../../网页端/workbench/server/web-capture-images.mjs';
+import {staticWebpSize} from '../../../网页端/workbench/server/web-capture-webp.cjs';
 
 const {brotliCompressSync,deflateSync,gzipSync}=zlib;
 
@@ -15,6 +16,9 @@ const PRIVATE_IPV4={address:'10.24.30.40',family:4};
 const PAGE_URL='https://capture.example.org/base/index.html';
 const markup='<main>测试设计</main>';
 const PNG=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQmPEOAAJSAZebwHU+AAAAAElFTkSuQmCC','base64');
+const WEBP=Buffer.from('UklGRjgAAABXRUJQVlA4ICwAAABwAQCdASoHAAUAAUAmJaACdAFAAAD+72SRV6vMq//DlP/8OU//w5T/hfwAAA==','base64');
+const TRANSPARENT_WEBP=Buffer.from('UklGRlgAAABXRUJQVlA4WAoAAAAQAAAABwAABQAAQUxQSA8AAAABB1DAiAgABOF/20RE/0MAVlA4ICIAAABwAQCdASoIAAYAAUAmJZQCdAFAAAD+/DeG0iEGIwzrAAAA','base64');
+const LOSSLESS_WEBP=Buffer.from('UklGRlQAAABXRUJQVlA4TEgAAAAvP8AIAA/wkuEvULwIbv4DDwwi2WpzdBlIBWmRhIAO6YmAiP5PAP+bWmvNQ14C1KVB2xVxTx1te+65uKeO2BPUHchLgLR4/hM=','base64');
 const response=(data,headers={},statusCode=200)=>Object.assign(Readable.from([Buffer.from(data)]),{headers,statusCode});
 const html=(data=markup,headers={})=>response(data,{'content-type':'text/html; charset=UTF-8',...headers});
 const css=(data,headers={})=>response(data,{'content-type':'text/css',...headers});
@@ -38,6 +42,28 @@ function syntheticPng(width,height,{animated=false}={}){
   return Buffer.concat([PNG.subarray(0,8),pngChunk('IHDR',header),
     ...(animated?[pngChunk('acTL',Buffer.from([0,0,0,2,0,0,0,0]))]:[]),
     pngChunk('IDAT',deflateSync(pixels)),pngChunk('IEND',Buffer.alloc(0))]);
+}
+
+function webpChunk(type,bytes){
+  const chunk=Buffer.alloc(8+bytes.length+(bytes.length&1));
+  chunk.write(type,0,'ascii');
+  chunk.writeUInt32LE(bytes.length,4);
+  bytes.copy(chunk,8);
+  return chunk;
+}
+
+function webpContainer(...chunks){
+  const bytes=Buffer.concat([Buffer.from('RIFF\0\0\0\0WEBP','latin1'),...chunks]);
+  bytes.writeUInt32LE(bytes.length-8,4);
+  return bytes;
+}
+
+function webpCanvas(width,height,flags=0){
+  const canvas=Buffer.alloc(10);
+  canvas[0]=flags;
+  canvas.writeUIntLE(width-1,4,3);
+  canvas.writeUIntLE(height-1,7,3);
+  return webpChunk('VP8X',canvas);
 }
 
 function fixture({dns={},routes={},lookup,timeoutMs}={}) {
@@ -205,10 +231,74 @@ test('public CDN rasters use pinned anonymous transport and retain their declare
   ]);
   for(const request of f.requests){
     assert.equal(request.agent,false);
-    assert.equal(request.headers.Accept,'image/png, image/jpeg');
+    assert.equal(request.headers.Accept,'image/png, image/jpeg, image/webp');
     assert.equal(request.servername,request.headers.Host);
     assert.deepEqual(Object.keys(request.headers).sort(),['Accept','Accept-Encoding','Host','User-Agent']);
   }
+});
+
+test('static WebP validates real VP8, transparent VP8X and VP8L fixtures',()=>{
+  assert.deepEqual(staticWebpSize(WEBP),{width:7,height:5});
+  assert.deepEqual(staticWebpSize(TRANSPARENT_WEBP),{width:8,height:6});
+  assert.deepEqual(staticWebpSize(LOSSLESS_WEBP),{width:64,height:36});
+  const exif=webpChunk('EXIF',Buffer.from('bounded metadata'));
+  const withMetadata=webpContainer(webpCanvas(7,5,0x08),WEBP.subarray(12),exif);
+  assert.deepEqual(staticWebpSize(withMetadata),{width:7,height:5});
+  const malformedPadding=webpChunk('EXIF',Buffer.from([1]));
+  malformedPadding[9]=1;
+  assert.equal(staticWebpSize(webpContainer(webpCanvas(7,5,0x08),WEBP.subarray(12),malformedPadding)),null);
+});
+
+test('static WebP rejects incomplete, animated, nested and inconsistent containers',()=>{
+  const change=(bytes,edit)=>{
+    const copy=Buffer.from(bytes);
+    edit(copy);
+    return copy;
+  };
+  const coded=WEBP.subarray(12),canvas=webpCanvas(7,5);
+  const invalid=[
+    PNG,
+    WEBP.subarray(0,-1),
+    Buffer.concat([WEBP,Buffer.alloc(2)]),
+    webpContainer(coded,Buffer.alloc(2)),
+    change(WEBP,bytes=>bytes.writeUInt32LE(0xffffffff,16)),
+    change(WEBP,bytes=>bytes.writeUIntLE(0xfffff0,20,3)),
+    change(WEBP,bytes=>bytes.writeUInt16LE(4097,26)),
+    change(WEBP,bytes=>bytes.writeUInt16LE(0,28)),
+    change(LOSSLESS_WEBP,bytes=>bytes[24]|=0x20),
+    webpContainer(webpCanvas(7,5,0x02),coded),
+    webpContainer(webpCanvas(7,5,0x80),coded),
+    webpContainer(webpCanvas(8,5),coded),
+    webpContainer(webpCanvas(4097,5),coded),
+    webpContainer(webpCanvas(7,5,0x20),coded),
+    webpContainer(canvas,coded,webpChunk('ANIM',Buffer.alloc(6))),
+    webpContainer(canvas,coded,webpChunk('ANMF',Buffer.alloc(16))),
+    webpContainer(canvas,coded,webpChunk('LIST',WEBP)),
+    webpContainer(canvas,coded,webpChunk('RIFF',WEBP)),
+    webpContainer(canvas,coded,LOSSLESS_WEBP.subarray(12)),
+    webpContainer(webpCanvas(7,5,0x10),webpChunk('ALPH',Buffer.from([0,255])),coded),
+    webpContainer(webpCanvas(7,5,0x10),coded,webpChunk('ALPH',Buffer.alloc(36))),
+  ];
+  for(const bytes of invalid)assert.equal(staticWebpSize(bytes),null);
+});
+
+test('public WebP capture verifies static bytes and leaves Figma raster input unchanged',async()=>{
+  const webp=value=>response(value,{'content-type':'image/webp'});
+  const f=fixture({routes:{
+    'cdn.example.net/icon.webp':()=>webp(TRANSPARENT_WEBP),
+    'cdn.example.net/animated.webp':()=>webp(webpContainer(webpCanvas(7,5,0x02),WEBP.subarray(12))),
+    'cdn.example.net/masquerading.webp':()=>webp(PNG),
+    'cdn.example.net/private.webp':()=>redirect('https://127.0.0.1/image.webp'),
+  }});
+  const cdn='https://cdn.example.net/';
+  const names=['icon.webp','animated.webp','masquerading.webp','private.webp'];
+  const result=await f.fetchCaptureImages(PAGE_URL,names.map(name=>cdn+name));
+  const expected={url:cdn+'icon.webp',id:sha256(TRANSPARENT_WEBP),contentType:'image/webp',
+    width:8,height:6,base64:TRANSPARENT_WEBP.toString('base64')};
+  assert.deepEqual(result,{images:[expected],skipped:3});
+  assert.throws(()=>normalizeCaptureImageAsset(expected),error=>error.status===415);
+  assert.deepEqual(await f.fetchCaptureImages(PAGE_URL,[expected.url],{includeVectors:true}),{images:[expected],skipped:0});
+  assert.ok(f.requests.every(request=>request.headers.Host==='cdn.example.net'&&request.hostname===PUBLIC_IPV4.address));
 });
 
 test('CDN images reject insecure, local and private destinations including redirect hops',async()=>{
@@ -247,7 +337,7 @@ test('explicit SVG retrieval preserves public URL and bytes without parsing exte
   assert.deepEqual(await f.fetchCaptureImages(PAGE_URL,[base+'icon.svg']),{images:[],skipped:1});
   const result=await f.fetchCaptureImages(PAGE_URL,['icon.svg','dtd.svg','large.svg','private.svg'].map(name=>base+name),{includeVectors:true});
   assert.deepEqual(result,{images:[{url:base+'icon.svg',vectorSource:safe}],skipped:3});
-  assert.equal(f.requests.at(-1).headers.Accept,'image/png, image/jpeg, image/svg+xml');
+  assert.equal(f.requests.at(-1).headers.Accept,'image/png, image/jpeg, image/webp, image/svg+xml');
   assert.ok(f.requests.every(request=>request.headers.Host==='cdn.example.net'&&request.hostname===PUBLIC_IPV4.address));
 });
 

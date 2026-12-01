@@ -120,8 +120,8 @@ async function test(){
         <img class="warning" alt="Warp" src="/hero.png" style="transform:scaleX(2)">
         <img class="warning anim" alt="Animated" src="/hero.png">
         <img class="warning" alt="Stretched" src="/hero.png" style="object-fit:fill">
-        <img class="warning" alt="Srcset" src="/ignored.png" srcset="/ignored2.png 2x">
-        <picture><source srcset="/ignored3.png 1x, /ignored4.png 2x"><img class="warning" alt="Picture" src="/ignored.png"></picture>
+        <img class="warning" alt="Srcset" src="/ignored.png" srcset="/ignored2.png 200w" sizes="auto">
+        <picture><source srcset="file:///private/ignored.png"><img class="warning" alt="Picture" src="/ignored.png"></picture>
         <img class="warning" alt="Data" src="${cssData}" onload="fetch('/event')">
         <img class="warning" alt="Foreign" src="http://localhost:${server.address().port}/foreign.png">
         <img style="display:none" alt="Hidden" src="/hidden.png">
@@ -209,6 +209,28 @@ async function test(){
       assert.ok(backgroundResult.warnings.includes(warning),warning);
     const narrow=await capture({...backgrounds,width:400});
     assert.deepEqual(narrow.imageUrls,[cdn.url,relocated.url,address+'/narrow.png',selectedPicture.url]);
+    const small=fixtureImage(address+'/catalog/small,variant.png','png'),large=fixtureImage(address+'/catalog/large.png','png');
+    const retina=fixtureImage(address+'/density.png','png');
+    const responsivePage={url:page.url,width:800,html:`<!doctype html><style>body{margin:0}img{display:block;object-fit:contain}</style>
+      <img alt="Responsive slots" width="96" height="64" src="/fallback.png"
+        srcset="/catalog/small,variant.png 64w,/catalog/large.png 512w" sizes="(max-width: 499px) 20px, 320px">
+      <picture><source media="(min-width: 500px)" type="image/not-supported" srcset="/unsupported.png">
+        <source media="(min-width: 500px)" type="image/webp" srcset="/wide.webp 1x, /wide-retina.webp 1.01x">
+        <source media="(max-width: 499px)" type="image/png" srcset="/compact.png">
+        <img width="96" height="64" alt="Media choice" src="/picture-fallback.png"></picture>
+      <picture><source type="image/png" srcset="/density.png 2x"><img alt="Intrinsic 2x" src="/density-fallback.png"></picture>
+      <picture><source type="image/png" srcset="file:///private/blocked.png"><img alt="Blocked choice" src="/blocked-fallback.png"></picture>`};
+    const wideProbe=await capture(responsivePage);
+    assert.equal(wideProbe.imageUrls[0],large.url);
+    assert.ok([address+'/wide.webp',address+'/wide-retina.webp'].includes(wideProbe.imageUrls[1]));
+    assert.deepEqual(wideProbe.imageUrls.slice(2),[retina.url]);
+    const narrowProbe=await capture({...responsivePage,width:400});
+    assert.deepEqual(narrowProbe.imageUrls,[small.url,address+'/compact.png',retina.url]);
+    assert.ok(narrowProbe.warnings.includes('无法精确重建的响应式图片未纳入捕获'));
+    const finalResponsive=flatten((await capture({...responsivePage,width:400,images:[small,retina]})).nodes);
+    assert.deepEqual(finalResponsive.filter(node=>node.imageId).map(({name,width,height})=>[name,width,height]),[
+      ['Responsive slots',96,64],['Intrinsic 2x',6,4],
+    ]);
     const vectorURL=address+'/art.svg',badVectorURL=address+'/doctype.svg';
     const vectorSource=`<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 24" width="36" height="24">
       <path d="M0 0 L36 0 L36 24 Z" fill="#334455"/><rect x="1" y="2" width="9" height="6" stroke="#ff9900" stroke-width="2"/>

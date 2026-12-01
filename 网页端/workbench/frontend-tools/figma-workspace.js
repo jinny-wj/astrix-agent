@@ -1365,7 +1365,7 @@ function renderWebCaptureControls(){
   $('figma-web-capture-url').disabled=writing;
   $('figma-web-capture-width').disabled=writing;
   const media=[];
-  if(webCaptureSupportsImages(target))media.push('公开 PNG、JPEG，含部分背景图');
+  if(webCaptureSupportsImages(target))media.push('公开 PNG、JPEG、静态 WebP，含部分背景图');
   if(webCaptureSupportsVectors(target))media.push('SVG 导入为可编辑矢量');
   $('figma-web-capture-images').disabled=writing||!media.length;
   $('figma-web-capture-image-note').textContent=media.join(' · ')||'需要在当前稿件运行新版 Astrix Bridge';

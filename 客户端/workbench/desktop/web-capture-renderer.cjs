@@ -1,6 +1,7 @@
 'use strict';
 
 const {createHash,randomUUID}=require('node:crypto');
+const {staticWebpSize}=require('../../../网页端/workbench/server/web-capture-webp.cjs');
 
 const maxHTMLBytes=2*1024*1024;
 const maxCSSBytes=512*1024;
@@ -14,7 +15,7 @@ const viewportHeight=900;
 const captureTimeout=8000;
 const capturePage='data:text/html;charset=UTF-8,'+encodeURIComponent(
   '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" '+
-  'content="default-src \'none\'; script-src \'none\'; style-src \'unsafe-inline\'; img-src data:; base-uri \'none\'; form-action \'none\'">'+
+  'content="default-src \'none\'; script-src \'none\'; style-src \'unsafe-inline\'; img-src data: blob:; base-uri \'none\'; form-action \'none\'">'+
   '<title>Astrix Layout Capture</title><body></body>',
 );
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
@@ -71,7 +72,7 @@ function normalizeImages(rows,page,includeVectors){
       return {url:url.href,vectorSource:row.vectorSource};
     }
     const {id,contentType,width,height,base64}=row;
-    if(!/^[a-f0-9]{64}$/.test(id)||!['image/png','image/jpeg'].includes(contentType)||
+    if(typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id)||!['image/png','image/jpeg','image/webp'].includes(contentType)||
       ![width,height].every(size=>Number.isInteger(size)&&size>=1&&size<=4096)||
       typeof base64!=='string'||!base64||base64.length>Math.ceil(maxImageBytes/3)*4)
       throw fail('网页图片的格式、尺寸或数据无效');
@@ -80,11 +81,11 @@ function normalizeImages(rows,page,includeVectors){
     totalPixels+=width*height;
     if(bytes.length>maxImageBytes||totalBytes>maxImageBatchBytes||totalPixels>maxImagePixels)
       throw fail('网页图片超出可导入容量',413);
-    const size=contentType==='image/png'?staticPngSize(bytes):jpegSize(bytes);
+    const size=contentType==='image/webp'?staticWebpSize(bytes):contentType==='image/png'?staticPngSize(bytes):jpegSize(bytes);
     if(bytes.toString('base64')!==base64||createHash('sha256').update(bytes).digest('hex')!==id||
       size?.width!==width||size.height!==height)
       throw fail('网页图片校验失败或包含动画');
-    return {url:url.href,id,width,height,dataURL:'data:'+contentType+';base64,'+base64};
+    return {url:url.href,id,contentType,width,height,dataURL:'data:'+contentType+';base64,'+base64};
   });
 }
 
@@ -116,7 +117,7 @@ function normalizeCaptureInput(input){
   if(input.includeVectors!==undefined&&typeof input.includeVectors!=='boolean')throw fail('矢量捕获选项无效');
   const includeVectors=input.includeVectors===true;
   const images=normalizeImages(input.images??[],page,includeVectors);
-  return {html:input.html,url:page.href,width:input.width,stylesheets:safeStylesheets,images,includeVectors};
+  return {html:input.html,url:page.href,width:input.width,stylesheets:safeStylesheets,images,includeVectors,maxImageBytes};
 }
 
 const vectorSizingPrefix='data:image/svg+xml;charset=utf-8,';
@@ -145,10 +146,12 @@ async function captureLayout(input){
   const stylesheetUrls=[];
   const imageUrls=[];
   const pendingImages=new Map();
+  const selectedResponsiveImages=new Map();
   const backgroundMarkers=new Map();
   const markerOffset=Math.floor(Math.random()*100000)+1000;
   const decodedImages=new Map();
   const decodedBackgrounds=new Map();
+  const webpProbes=new Map();
   const inlineVectors=new Map(),decodedVectors=new Map(),vectorAssets=new Map();
   const vectorNamespace='http://www.w3.org/2000/svg';
   const vectorWarning='部分 SVG 包含无法还原的结构、引用或效果，已跳过';
@@ -397,32 +400,49 @@ async function captureLayout(input){
       `${viewBox?` viewBox="${viewBox.join(' ')}"`:''}/>`;
     return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(xml);
   }
-  function deterministicSrcset(value){
-    return /^([^\s,]+)(?:\s+1(?:\.0+)?x)?$/.exec(value.trim())?.[1];
+  const responsiveWarning='无法精确重建的响应式图片未纳入捕获';
+  const responsiveTypes=new Set(['image/png','image/jpeg','image/webp',...(input.includeVectors?['image/svg+xml']:[])]);
+  let responsiveToken=0;
+  function parseSrcset(value){
+    if(value.length>8192)return null;
+    const candidates=[],space=/[\t\n\f\r ]/;
+    for(let index=0;index<value.length;){
+      // HTML consumes the URL up to ASCII whitespace. Interior commas are
+      // part of a URL; only trailing URL commas or descriptor commas delimit.
+      while(index<value.length&&(value[index]===','||space.test(value[index])))index++;
+      const start=index;
+      while(index<value.length&&!space.test(value[index]))index++;
+      let url=value.slice(start,index),descriptor='';
+      if(!url)break;
+      if(url.endsWith(','))url=url.replace(/,+$/,'');
+      else{
+        const startDescriptor=index;
+        let insideParentheses=false;
+        for(;index<value.length;index++){
+          const char=value[index];
+          if(char===','&&!insideParentheses)break;
+          if(char==='(')insideParentheses=true;
+          if(char===')')insideParentheses=false;
+        }
+        descriptor=value.slice(startDescriptor,index).trim();
+        if(index<value.length)index++;
+      }
+      if(candidates.length>=32)return null;
+      if(url)candidates.push({url,descriptor});
+    }
+    return candidates;
   }
   function collectImage(node,element){
-    let src;
-    const responsiveWarning=()=>warnings.add('无法精确重建的响应式图片未纳入捕获');
-    if(node.parentElement?.localName==='picture'){
-      for(const candidate of node.parentElement.children){
-        if(candidate===node)break;
-        const candidates=candidate.localName==='source'&&candidate.getAttribute('srcset');
-        if(!candidates||candidates.trim()==='')continue;
-        const media=candidate.getAttribute('media');
-        if(media&&!window.matchMedia(media).matches)continue;
-        const type=candidate.getAttribute('type')?.trim().toLowerCase();
-        if(type&&!['image/png','image/jpeg',...(input.includeVectors?['image/svg+xml']:[])].includes(type)){responsiveWarning();return;}
-        src=deterministicSrcset(candidates);
-        if(!src){responsiveWarning();return;}
-        break;
-      }
+    const src=node.getAttribute('src')?.trim(),srcset=node.getAttribute('srcset')?.trim();
+    const sources=[];
+    if(node.parentElement?.localName==='picture')for(const candidate of node.parentElement.children){
+      if(candidate===node)break;
+      if(candidate.localName==='source'&&candidate.getAttribute('srcset')?.trim())sources.push(candidate);
     }
-    const srcset=node.getAttribute('srcset')?.trim();
-    if(!src&&srcset){
-      src=deterministicSrcset(srcset);
-      if(!src){responsiveWarning();return;}
+    if(srcset||sources.length){
+      pendingImages.set(element,{src,srcset,sizes:node.getAttribute('sizes')||'',sources});
+      return;
     }
-    src??=node.getAttribute('src')?.trim();
     if(!src)return;
     const url=imageURL(src,input.url);
     if(!url){
@@ -430,6 +450,85 @@ async function captureLayout(input){
       return;
     }
     pendingImages.set(element,url);
+  }
+  async function selectResponsiveImages(){
+    const probes=[];
+    const pixels=Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'),char=>char.charCodeAt(0));
+    const placeholderImage=new Blob([pixels],{type:'image/gif'});
+    for(const [element,config] of pendingImages){
+      if(typeof config==='string')continue;
+      pendingImages.delete(element);
+      if(!element.checkVisibility({opacityProperty:true,visibilityProperty:true}))continue;
+      const candidates=new Map(),sources=[];
+      const isAuto=sizes=>/^\s*auto(?:[\s,]|$)/i.test(sizes);
+      const addCandidate=(url,descriptor,sizes,available)=>{
+        responsiveToken++;
+        // Chromium treats data: candidates as cached when choosing between
+        // densities. Distinct local blob URLs preserve normal selection.
+        const placeholder=URL.createObjectURL(placeholderImage);
+        candidates.set(placeholder,{url:available?imageURL(url,input.url):null,descriptor,sizes});
+        return placeholder;
+      };
+      const rewrite=(value,sizes,available)=>{
+        const entries=parseSrcset(value||'');
+        if(!entries||sizes.length>2048||isAuto(sizes))return null;
+        return entries.map(({url,descriptor})=>{
+          // Leave invalid descriptors invalid without allowing uncontrolled
+          // descriptor text to become a URL in the rewritten attribute.
+          if(!/^[\d.eExw+h\-\t\n\f\r ]*$/.test(descriptor))descriptor='invalid';
+          return addCandidate(url,descriptor,sizes,available)+(descriptor?' '+descriptor:'');
+        }).join(', ');
+      };
+      if(probes.length>=100||config.sources.length>8||responsiveToken>2048){warnings.add(responsiveWarning);continue;}
+      let valid=true;
+      for(const original of config.sources){
+        const media=original.getAttribute('media')||'',sizes=original.getAttribute('sizes')||'';
+        const type=(original.getAttribute('type')||'').trim();
+        if(media.length>2048||type.length>128){valid=false;break;}
+        // An inactive media query cannot affect this measurement or exhaust
+        // the budget for the current visible viewport.
+        if(media&&!window.matchMedia(media).matches)continue;
+        const sourceSet=rewrite(original.getAttribute('srcset'),sizes,!type||responsiveTypes.has(type.toLowerCase()));
+        if(sourceSet===null){valid=false;break;}
+        const source=document.createElement('source');
+        if(media)source.media=media;
+        if(type)source.type=type;
+        if(sizes)source.sizes=sizes;
+        source.srcset=sourceSet;
+        sources.push(source);
+      }
+      const srcset=valid?rewrite(config.srcset,config.sizes,true):null;
+      if(srcset===null){
+        for(const placeholder of candidates.keys())URL.revokeObjectURL(placeholder);
+        warnings.add(responsiveWarning);continue;
+      }
+      for(const source of sources)element.before(source);
+      if(config.sizes)element.sizes=config.sizes;
+      if(srcset)element.srcset=srcset;
+      if(config.src)element.src=addCandidate(config.src,'','',true);
+      probes.push({element,candidates,sources});
+    }
+    const selected=await Promise.all(probes.map(async({element,candidates,sources})=>{
+      try{await element.decode();}catch{/* An invalid source can leave no selection. */}
+      const choice=candidates.get(element.currentSrc);
+      for(const source of sources)source.remove();
+      for(const attribute of ['src','srcset','sizes'])element.removeAttribute(attribute);
+      for(const placeholder of candidates.keys())URL.revokeObjectURL(placeholder);
+      if(!choice?.url){warnings.add(responsiveWarning);return null;}
+      return {element,choice};
+    }));
+    for(const result of selected)if(result){
+      const {element,choice}=result;
+      selectedResponsiveImages.set(element,choice);
+      pendingImages.set(element,choice.url);
+    }
+  }
+  function setApprovedResponsiveSource(element,dataURL){
+    const selection=selectedResponsiveImages.get(element);
+    if(!selection?.descriptor){element.src=dataURL;return false;}
+    if(selection.sizes)element.sizes=selection.sizes;
+    element.srcset=`${dataURL} ${selection.descriptor}`;
+    return true;
   }
   const fragment=document.createDocumentFragment();
   let examined=0;
@@ -474,6 +573,8 @@ async function captureLayout(input){
     copy(node,fragment,0);
   }
   document.body.replaceChildren(fragment);
+  const orderedImageElements=[...pendingImages.keys()];
+  await selectResponsiveImages();
   function elementBox(rect,style,kind){
     if(kind==='border-box')return rect;
     if(kind!=='padding-box'&&kind!=='content-box')return null;
@@ -530,18 +631,21 @@ async function captureLayout(input){
       if(background){warnings.add('网页 SVG 背景未纳入矢量捕获');return;}
       const vector=preparedExternalVector(asset);
       if(!vector)return;
-      element.src=vectorSizingSource(vector);
-      activeImages.push({element,probe:element,vector});
+      const source=vectorSizingSource(vector),adjusted=setApprovedResponsiveSource(element,source);
+      const probe=adjusted?new Image():element;
+      if(adjusted)probe.src=source;
+      activeImages.push({element,probe,vector,adjusted});
       return;
     }
-    const probe=background?new Image():element;
-    probe.src=asset.dataURL;
-    activeImages.push({element,probe,asset,background});
+    const adjusted=!background&&setApprovedResponsiveSource(element,asset.dataURL);
+    const probe=background||adjusted?new Image():element;
+    if(background||adjusted)probe.src=asset.dataURL;
+    activeImages.push({element,probe,asset,background,adjusted});
   }
   const unsupportedBackground='部分背景图片因定位、平铺、裁剪或样式效果未导入';
   if(backgroundMarkers.size&&backgroundMarkers.has(getComputedStyle(document.documentElement).backgroundImage))
     warnings.add('HTML 根元素的背景图片未纳入捕获');
-  const imageElements=backgroundMarkers.size?[document.body,...document.body.querySelectorAll('*')]:pendingImages.keys();
+  const imageElements=backgroundMarkers.size?[document.body,...document.body.querySelectorAll('*')]:orderedImageElements;
   for(const element of imageElements){
     if(!element.checkVisibility({opacityProperty:true,visibilityProperty:true}))continue;
     const style=getComputedStyle(element),background=backgroundMarkers.get(style.backgroundImage),picture=pendingImages.get(element);
@@ -563,10 +667,12 @@ async function captureLayout(input){
     if(inlineVectors.has(record.root)&&unsupportedImageMotion(record.root))record.animated=true;
   }
   installStyle('*,*::before,*::after { animation: none !important; transition: none !important; }');
-  await Promise.all(activeImages.map(async({element,probe,asset,background,vector})=>{
-    try{await probe.decode();}catch{warnings.add('部分网页图片无法解码');return;}
+  await Promise.all(activeImages.map(async({element,probe,asset,background,vector,adjusted})=>{
+    try{await Promise.all([probe.decode(),...(adjusted?[element.decode()]:[])]);}
+    catch{warnings.add('部分网页图片无法解码');return;}
+    const displaySize=adjusted?{displayWidth:element.naturalWidth,displayHeight:element.naturalHeight}:{};
     if(vector){
-      if(probe.naturalWidth>0&&probe.naturalHeight>0)decodedVectors.set(element,{vector,width:probe.naturalWidth,height:probe.naturalHeight});
+      if(probe.naturalWidth>0&&probe.naturalHeight>0)decodedVectors.set(element,{vector,width:probe.naturalWidth,height:probe.naturalHeight,...displaySize});
       else warnings.add(vectorWarning);
       return;
     }
@@ -574,7 +680,8 @@ async function captureLayout(input){
       warnings.add('部分网页图片实际尺寸未通过核对');
       return;
     }
-    (background?decodedBackgrounds:decodedImages).set(element,asset);
+    if(asset.contentType==='image/webp')webpProbes.set(asset.id,{probe,asset});
+    (background?decodedBackgrounds:decodedImages).set(element,adjusted?{...asset,...displaySize}:asset);
   }));
 
   const maxNodes=59,maxDepth=7,maxHeight=12000,maxTextLength=2000,maxTextTotal=24000;
@@ -780,7 +887,7 @@ async function captureLayout(input){
   function externalVectorLayer(element,record,rect,style,anchor,output){
     let imageBox=box(elementBox(rect,style,'content-box'));
     if(!imageBox)return;
-    const {vector,width,height}=record;
+    const {vector,width,height,displayWidth=width,displayHeight=height}=record;
     const viewBox=vector.viewBox||[0,0,width,height];
     if(style.objectPosition!=='50% 50%'||corner(imageBox,style).cornerRadius||
       Math.abs(width*viewBox[3]/viewBox[2]-height)>1){warnings.add(vectorWarning);return;}
@@ -788,8 +895,9 @@ async function captureLayout(input){
     if(style.objectFit==='fill')aspect='none';
     else if(style.objectFit==='cover')aspect='xMidYMid slice';
     else if(style.objectFit==='none'||style.objectFit==='scale-down'){
-      if(width<=imageBox.width&&height<=imageBox.height){
-        imageBox={left:imageBox.left+(imageBox.width-width)/2,top:imageBox.top+(imageBox.height-height)/2,width,height};
+      if(displayWidth>0&&displayHeight>0&&displayWidth<=imageBox.width&&displayHeight<=imageBox.height){
+        imageBox={left:imageBox.left+(imageBox.width-displayWidth)/2,top:imageBox.top+(imageBox.height-displayHeight)/2,
+          width:displayWidth,height:displayHeight};
       }else if(style.objectFit==='none'){warnings.add(vectorWarning);return;}
     }
     const name=(element.getAttribute('alt')||element.getAttribute('aria-label')||element.id||vector.label).trim().slice(0,100)||'SVG 矢量';
@@ -807,6 +915,7 @@ async function captureLayout(input){
     let imageBox=box(elementBox(rect,style,'content-box'));
     if(!imageBox)return;
     const {width,height}=imageBox;
+    const {displayWidth=asset.width,displayHeight=asset.height}=asset;
     const sameRatio=Math.abs(width*asset.height/asset.width-height)<=0.5;
     let imageScaleMode='FIT';
     switch(style.objectFit){
@@ -817,9 +926,9 @@ async function captureLayout(input){
         break;
       case 'none':
       case 'scale-down':
-        if(asset.width<=width&&asset.height<=height){
-          imageBox={left:imageBox.left+(width-asset.width)/2,top:imageBox.top+(height-asset.height)/2,
-            width:asset.width,height:asset.height};
+        if(displayWidth>0&&displayHeight>0&&displayWidth<=width&&displayHeight<=height){
+          imageBox={left:imageBox.left+(width-displayWidth)/2,top:imageBox.top+(height-displayHeight)/2,
+            width:displayWidth,height:displayHeight};
         }else if(style.objectFit==='none'){
           warnings.add('按原始尺寸裁切的图片未纳入捕获');
           return;
@@ -899,7 +1008,77 @@ async function captureLayout(input){
   const fill=htmlFill||rgb(getComputedStyle(document.body).backgroundColor)||'#ffffff';
   measure(document.body,{left:0,top:0},nodes,1);
   if(layerLimit)warnings.add('已保留前 59 个可编辑图层');
-  return {title,width:input.width,height,fill,nodes,warnings:[...warnings],stylesheetUrls,imageUrls};
+
+  async function encodeWebp(probe,asset){
+    const canvas=document.createElement('canvas');
+    const context=canvas.getContext('2d',{alpha:true});
+    if(!context)throw Error('Canvas unavailable');
+    const prefix='data:image/png;base64,';
+    let scale=1;
+    try{
+      for(let attempt=0;attempt<5;attempt++){
+        // A 256 px maximum edge keeps even uncompressible RGBA within the limit.
+        if(attempt===4)scale=Math.min(scale,256/Math.max(asset.width,asset.height));
+        const width=Math.max(1,Math.floor(asset.width*scale));
+        const height=Math.max(1,Math.floor(asset.height*scale));
+        canvas.width=width;
+        canvas.height=height;
+        context.imageSmoothingQuality='high';
+        context.drawImage(probe,0,0,width,height);
+        const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+        if(!blob||blob.type!=='image/png')throw Error('PNG encoding failed');
+        if(blob.size<=input.maxImageBytes){
+          const data=await new Promise((resolve,reject)=>{
+            const reader=new FileReader();
+            reader.onload=()=>resolve(reader.result);
+            reader.onerror=()=>reject(reader.error);
+            reader.readAsDataURL(blob);
+          });
+          if(typeof data!=='string'||!data.startsWith(prefix))throw Error('PNG transfer failed');
+          return {sourceId:asset.id,contentType:'image/png',width,height,base64:data.slice(prefix.length)};
+        }
+        scale*=Math.max(0.5,Math.min(0.8,0.9*Math.sqrt(input.maxImageBytes/blob.size)));
+      }
+      throw Error('PNG exceeded the asset limit');
+    }finally{
+      canvas.width=canvas.height=0;
+    }
+  }
+  const convertedImages=[],unavailableWebp=new Set();
+  if(webpProbes.size){
+    const usedWebp=new Set();
+    function collectWebp(layers){
+      for(const node of layers){
+        if(webpProbes.has(node.imageId))usedWebp.add(node.imageId);
+        if(node.children)collectWebp(node.children);
+      }
+    }
+    collectWebp(nodes);
+    for(const id of usedWebp){
+      const {probe,asset}=webpProbes.get(id);
+      try{
+        const encoded=await encodeWebp(probe,asset);
+        if(encoded.width!==asset.width||encoded.height!==asset.height)
+          warnings.add('部分 WebP 图片已降低分辨率，保留原图层尺寸');
+        convertedImages.push(encoded);
+      }catch{
+        unavailableWebp.add(id);
+        warnings.add('部分 WebP 图片无法转换为 Figma 支持的格式');
+      }
+    }
+  }
+  function keepAvailableImage(node){
+    if(unavailableWebp.has(node.imageId))return false;
+    if(!node.children)return true;
+    node.children=node.children.filter(keepAvailableImage);
+    if(node.children.length)return true;
+    delete node.children;
+    if(!node.fill)return false;
+    node.type='RECTANGLE';
+    return true;
+  }
+  return {title,width:input.width,height,fill,nodes:unavailableWebp.size?nodes.filter(keepAvailableImage):nodes,
+    warnings:[...warnings],stylesheetUrls,imageUrls,...(convertedImages.length&&{convertedImages})};
 }
 
 function createWebCaptureRenderer({BrowserWindow,session}){
@@ -915,7 +1094,8 @@ function createWebCaptureRenderer({BrowserWindow,session}){
     partition.setDevicePermissionHandler(()=>false);
     partition.webRequest.onBeforeRequest((details,callback)=>{
       const mainPage=details.resourceType==='mainFrame'&&details.url===capturePage;
-      const asset=details.resourceType==='image'&&(allowedImages.has(details.url)||allowVectorSizing&&isVectorSizingPlaceholder(details.url));
+      const localProbe=busy&&/^blob:null\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(details.url);
+      const asset=details.resourceType==='image'&&(allowedImages.has(details.url)||localProbe||allowVectorSizing&&isVectorSizingPlaceholder(details.url));
       callback({cancel:!mainPage&&!asset});
     });
     partition.on('will-download',event=>event.preventDefault());

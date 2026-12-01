@@ -11,8 +11,9 @@ const captureScreenshots=!process.argv.includes('--skip-screenshots');
 const checkWebCaptureRegion=process.argv.includes('--web-capture-region');
 const checkWebCaptureBackground=process.argv.includes('--web-capture-background');
 const checkWebCaptureVectors=process.argv.includes('--web-capture-vectors');
+const checkWebCaptureWebp=process.argv.includes('--web-capture-responsive-webp');
 const checkWebCaptureImages=checkWebCaptureBackground||process.argv.includes('--web-capture-images');
-const checkPublicWebCapture=checkWebCaptureRegion||checkWebCaptureImages||checkWebCaptureVectors||process.argv.includes('--web-capture');
+const checkPublicWebCapture=checkWebCaptureRegion||checkWebCaptureImages||checkWebCaptureVectors||checkWebCaptureWebp||process.argv.includes('--web-capture');
 process.env.M0_LOCAL_PROFILE='real-figma-integration';process.env.M0_LOCAL_PORT=String(port);
 process.env.M0_LOCAL_DATA_DIR=path.join(root,'.local-data/real-figma-integration');process.env.M0_LOCAL_WORKSPACE=path.join(process.env.M0_LOCAL_DATA_DIR,'workspace');delete process.env.M0_LOCAL_URL;
 const report={mode:'real-website-desktop-and-plugin-api-fixture',assertions:{},steps:[]};let win,finishing=false,pump,ui,plugin,fixtureGuestPull;
@@ -275,6 +276,80 @@ async function checkEditableSvgCapture(){
     await until(()=>plugin.page.selection[0]?.id===imported?.id,'SVG import result locates its exact Figma frame');
     report.assertions.svgImportLocatorVerified=Boolean(imported);
     console.log('Step: inline and public CDN SVG imported as clipped editable Figma vectors');
+  }finally{
+    global.fetch=upstream;
+  }
+}
+async function checkResponsiveWebpCapture(){
+  const url='https://example.com/astrix-responsive-webp/';
+  const small='https://www.gstatic.com/webp/gallery3/1_webp_ll.webp';
+  const large='https://www.gstatic.com/webp/gallery/1.webp';
+  const html=`<!doctype html><title>Astrix responsive WebP fixture</title>
+    <main><h1>Responsive image beside editable text</h1>
+      <img alt="Responsive WebP" style="display:block;object-fit:contain" width="320" height="220"
+        sizes="(max-width:700px) 120px, 1000px" srcset="${small} 400w, ${large} 550w">
+    </main>`;
+  const upstream=global.fetch,imageRequests=[];
+  global.fetch=(input,options)=>{
+    const route=new URL(input instanceof Request?input.url:input);
+    if(route.origin!==origin||typeof options?.body!=='string')return upstream(input,options);
+    const part=route.pathname.match(/^\/__local\/figma\/web-capture\/(document|images)$/)?.[1];
+    if(!part)return upstream(input,options);
+    const body=JSON.parse(options.body);
+    if(body.url!==url)return upstream(input,options);
+    if(part==='document')return Promise.resolve(Response.json({url,html}));
+    imageRequests.push(body.urls);
+    return upstream(input,options);
+  };
+  const startingNodes=new Set(plugin.page.children.map(node=>node.id));
+  const startingImages=plugin.imageCreations.length;
+  try{
+    await frame("document.getElementById('open-web-capture').click()");
+    await until(()=>frame("document.getElementById('figma-web-capture-dialog').open&&document.getElementById('figma-web-capture-images').checked"),
+      'The paired Bridge enables the capture image option');
+    async function previewAt(width){
+      await frame(`(()=>{
+        for(const [id,value] of [['url',${JSON.stringify(url)}],['width',${width}]]){
+          const field=document.getElementById('figma-web-capture-'+id);
+          field.value=String(value);field.dispatchEvent(new Event('input',{bubbles:true}));
+        }
+        document.getElementById('figma-web-capture-form').requestSubmit();
+      })()`);
+      return until(()=>frame(`(()=>{
+        const image=document.querySelector('#figma-web-capture-viewport img');
+        if(document.getElementById('figma-web-capture-import').disabled||!image?.naturalWidth)return null;
+        return {src:image.src,width:image.naturalWidth,height:image.naturalHeight};
+      })()`),'Responsive WebP capture preview at '+width+'px',35000).catch(async error=>{
+        throw Error(error.message+' '+await frame("document.getElementById('figma-web-capture-feedback').textContent"));
+      });
+    }
+    const wide=await previewAt(1000);
+    const narrow=await previewAt(420);
+    report.assertions.responsiveCaptureOnlyDownloadsChosenSources=JSON.stringify(imageRequests)===JSON.stringify([[large],[small]]);
+    report.assertions.responsiveCapturePreviewsNormalizedRastersWithoutWrite=
+      wide.src.startsWith('data:image/png;base64,')&&narrow.src.startsWith('data:image/png;base64,')&&wide.src!==narrow.src&&
+      wide.width<=550&&wide.height<=368&&narrow.width<=400&&narrow.height<=301&&
+      plugin.page.children.length===startingNodes.size&&plugin.imageCreations.length===startingImages;
+    report.responsiveCaptureSources={imageRequests,wide:[wide.width,wide.height],narrow:[narrow.width,narrow.height]};
+    await frame("document.getElementById('figma-web-capture-import').click()");
+    await until(()=>frame("!document.getElementById('figma-web-capture-locate').hidden"),
+      'The paired plugin confirms the image import',15000).catch(async error=>{
+      throw Error(error.message+' '+await frame("document.getElementById('figma-web-capture-feedback').textContent"));
+    });
+    const root=plugin.page.children.find(node=>!startingNodes.has(node.id));
+    const walk=node=>[node,...(node.children||[]).flatMap(walk)];
+    const layers=root?walk(root):[];
+    const image=layers.find(node=>node.name==='Responsive WebP'&&node.type==='RECTANGLE');
+    const hash=image?.fills?.find(paint=>paint.type==='IMAGE')?.imageHash;
+    const imported=plugin.imageCreations.slice(startingImages).find(asset=>asset.hash===hash);
+    report.assertions.responsiveCaptureWritesPreviewPngAndEditableText=root?.type==='FRAME'&&Boolean(imported)&&
+      narrow.src==='data:image/png;base64,'+imported.bytes.toString('base64')&&
+      layers.some(node=>node.type==='TEXT'&&node.characters==='Responsive image beside editable text')&&
+      plugin.page.children.length===startingNodes.size+1;
+    await frame("document.getElementById('figma-web-capture-locate').click()");
+    await until(()=>root&&plugin.page.selection[0]?.id===root.id,'Responsive image import locates its exact frame');
+    report.assertions.responsiveCaptureLocatorVerified=Boolean(root);
+    console.log('Step: previewed public WebP at two widths and confirmed the paired plugin receipt');
   }finally{
     global.fetch=upstream;
   }
@@ -863,7 +938,7 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   report.assertions.materializedPlugin=access.allowedDomains?.length===1&&access.allowedDomains[0]==='none'&&access.devAllowedDomains?.includes('http://localhost:'+port);
   const harness=await import(path.join(layout.webRoot,'figma-plugin-bridge/test-harness.mjs'));
   plugin=harness.createPluginHarness(undefined,{prototype:checkDesignPanelsOnly,annotations:checkDesignPanelsOnly,
-    images:checkWebCaptureImages||checkWebCaptureVectors,vectors:checkWebCaptureVectors,
+    images:checkWebCaptureImages||checkWebCaptureVectors||checkWebCaptureWebp,vectors:checkWebCaptureVectors,
     geometry:checkDesignPanelsOnly,viewport:checkDesignPanelsOnly,activity:checkDesignPanelsOnly});
   const fixtureFetch=(url,options)=>fixtureGuestPull&&new URL(url).pathname.endsWith('/bridge/pull')
     ?fixtureGuestPull(url,options):fetch(url,options);
@@ -889,6 +964,11 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   await checkChatSelection();
   await checkDesignPanelSwitch(host,remote);
   if(checkPublicWebCapture){
+    if(checkWebCaptureWebp){
+      await checkResponsiveWebpCapture();
+      if(!Object.values(report.assertions).every(Boolean))throw Error('A responsive WebP capture assertion failed');
+      return await finish(true);
+    }
     if(checkWebCaptureVectors){
       await checkEditableSvgCapture();
       if(!Object.values(report.assertions).every(Boolean))throw Error('An editable SVG capture assertion failed');
