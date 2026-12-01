@@ -20,12 +20,14 @@ async function endpoint(t,projectId,otherProjects=[]){
   let service;
   const server=http.createServer(async(req,res)=>{if(!await service.handle(req,res,new URL(req.url,'http://127.0.0.1'))){res.statusCode=404;res.end();}});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port,origin='http://127.0.0.1:'+port;
+  const start=()=>new Promise(resolve=>server.listen(port,'127.0.0.1',resolve));
+  const stop=()=>server.listening&&new Promise(resolve=>{server.close(resolve);server.closeAllConnections();});
   service=createFigmaBridge({dataDir:path.join(directory,'data'),port,resolveProject:id=>projects.get(String(id)),commandTimeoutMs:3000});
-  t.after(async()=>{service.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await fs.rm(directory,{recursive:true,force:true});});
+  t.after(async()=>{service.close();await stop();await fs.rm(directory,{recursive:true,force:true});});
   async function request(route,body,token){const response=await fetch(origin+'/__local/figma/bridge/'+route,{method:body?'POST':'GET',headers:{...(body?{'content-type':'application/json'}:{}),...(token?{origin:'null',authorization:'Bearer '+token}:{})},body:body?JSON.stringify(body):undefined});return {status:response.status,data:await response.json()};}
   async function code(id=projectId){return (await request('pair',{action:'create',projectId:id})).data.code;}
   const context=(plugin,id=projectId)=>service.getContext({projectId:id,fileKey:FILE,sessionId:plugin.id}).catch(()=>null);
-  return {origin,port,projectId,directory,service,request,code,context};
+  return {origin,port,projectId,directory,service,request,code,context,start,stop};
 }
 
 test('prepared plugin allows only the two fixed loopback services and its current custom port',async t=>{
@@ -67,6 +69,73 @@ test('one plugin independently pairs two projects and fans out the same real fix
   });
   assert.deepEqual(Object.keys(restored.endpoints).sort(),[one.origin,two.origin].sort());
   assert.equal(restored.endpoints[one.origin].sessionId,reopened.id);assert.equal(restored.endpoints[two.origin].sessionId,reopened.id);assert.equal(resumed.errors.length,0);
+});
+
+test('saved pairing reconnects automatically after its loopback service returns',async t=>{
+  const one=await endpoint(t,1),two=await endpoint(t,2),plugin=createPluginHarness(FILE);
+  const endpoints=[one.origin,two.origin];
+  const original=await createPluginUiHarness({plugin,baseUrl:one.origin,endpoints});
+  await original.pair(await one.code());
+  await original.pair(await two.code(),{endpoint:two.origin});
+  const storageKey='astrix-figma-bridge-pairings-v2';
+  const pairing=()=>plugin.storage.get(storageKey)?.endpoints[one.origin];
+  const saved=await until(pairing);
+  await one.stop();
+
+  let now=Date.now();
+  const reopened=createPluginHarness(FILE,{storage:plugin.storage});
+  const ui=await createPluginUiHarness({plugin:reopened,baseUrl:one.origin,endpoints,now:()=>now});
+  await until(()=>ui.status.includes('自动连接'));
+  assert.equal(pairing().sessionId,plugin.id);
+  await until(()=>two.context(reopened));
+  reopened.page.selection=[reopened.frame];reopened.publish();
+  await until(async()=>(await two.context(reopened))?.nodes[0]?.id===reopened.frame.id);
+
+  await one.start();
+  const resumes=()=>ui.requests.filter(url=>canonicalOrigin(url)===one.origin&&new URL(url).pathname.endsWith('/pair')).length;
+  assert.equal(resumes(),1);
+  now+=2999;
+  await ui.tick();
+  assert.equal(resumes(),1);
+  assert.equal(await one.context(reopened),null);
+  now++;
+  await ui.tick();
+  assert.equal(resumes(),2);
+  assert.match(ui.status,/^已配对/);
+  assert.equal((await one.context(reopened)).nodes[0]?.id,reopened.frame.id);
+  const current=await until(()=>pairing()?.sessionId===reopened.id&&pairing());
+  assert.equal(current.pairingId,saved.pairingId);
+  assert.equal(current.token,saved.token);
+
+  const context={projectId:1,fileKey:FILE,sessionId:reopened.id};
+  const command=await one.request('commands',{...context,type:'get-node',nodeId:reopened.frame.id});
+  assert.equal(command.status,202);
+  await ui.tick();
+  const receipt=await until(async()=>{
+    const result=await one.request('results/'+command.data.id+'?'+new URLSearchParams(context));
+    return result.data.status==='completed'&&result.data;
+  });
+  assert.equal(receipt.result.ok,true);
+  assert.equal(receipt.result.data.content.document.id,reopened.frame.id);
+  assert.equal(ui.errors.length,0);
+  assert.equal(reopened.undos,0);
+});
+
+test('a revoked saved pairing asks for a new code and stays disconnected',async t=>{
+  const service=await endpoint(t,1),plugin=createPluginHarness(FILE);
+  const original=await createPluginUiHarness({plugin,baseUrl:service.origin});
+  await original.pair(await service.code());
+  const record=await until(()=>plugin.storage.get('astrix-figma-bridge-pairings-v2')?.endpoints[service.origin]);
+  assert.equal((await service.request('pair',{action:'revoke',projectId:1,pairingId:record.pairingId})).status,200);
+  let now=Date.now();
+  const reopened=createPluginHarness(FILE,{storage:plugin.storage});
+  const ui=await createPluginUiHarness({plugin:reopened,baseUrl:service.origin,now:()=>now});
+  await until(()=>ui.status.includes('请重新配对'));
+  assert.match(ui.status,/^恢复连接失败/);
+  now+=10000;
+  await ui.tick();
+  assert.equal(ui.requests.length,1);
+  assert.equal(await service.context(reopened),null);
 });
 
 test('a rejected initial selection does not complete pairing and a new plugin session can reconnect',async t=>{

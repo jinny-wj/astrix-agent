@@ -10,14 +10,15 @@ function loopback(value){const u=new URL(value);if(u.protocol!=='http:'||!['127.
 const allowed=new Set(configured.map(loopback));
 function endpoint(value){const origin=loopback(String(value).trim());if(!allowed.has(origin))throw Error('此服务不在插件本机白名单中，请使用对应工作台生成的插件');return origin;}
 let snapshot=null,restored=false,sequence=0;const saved={},pending=new Map(),logs=[];
-const connections=['','-web'].filter((suffix,index)=>$('base'+suffix)&&($('base'+suffix).value||configured[index])).map((suffix,index)=>({suffix,label:index?'网页端':'客户端',origin:'',credentials:null,authorized:false,generation:0,controllers:new Set(),upload:Promise.resolve(),lastUpload:0,busy:false,resuming:null,pairing:false,viewportPollTimer:null}));
+const reconnectDelayMs=3000;
+const connections=['','-web'].filter((suffix,index)=>$('base'+suffix)&&($('base'+suffix).value||configured[index])).map((suffix,index)=>({suffix,label:index?'网页端':'客户端',origin:'',credentials:null,authorized:false,generation:0,controllers:new Set(),upload:Promise.resolve(),lastUpload:0,busy:false,resuming:null,resumeAfter:0,pairing:false,viewportPollTimer:null}));
 function status(connection,text){$('status'+connection.suffix).textContent=text;}
 function log(connection,text){logs.unshift(new Date().toLocaleTimeString()+' '+(connection?connection.label+'：':'')+String(text));$('log').textContent=logs.slice(0,30).join('\n');}
 function scope(value=snapshot){return{fileKey:value.fileKey,sessionId:value.sessionId};}
 function ticket(connection){return{connection,origin:connection.origin,generation:connection.generation,credentials:connection.credentials,...scope()};}
 function current(value,authorized=false){const c=value.connection;return c.generation===value.generation&&c.origin===value.origin&&c.credentials===value.credentials&&snapshot?.fileKey===value.fileKey&&snapshot?.sessionId===value.sessionId&&(!authorized||c.authorized);}
 function clearViewportPoll(connection){clearTimeout(connection.viewportPollTimer);connection.viewportPollTimer=null;}
-function cancel(connection){const previous=connection.origin;connection.generation++;clearViewportPoll(connection);for(const controller of connection.controllers)controller.abort();connection.controllers.clear();connection.authorized=false;connection.credentials=null;connection.upload=Promise.resolve();connection.lastUpload=0;connection.busy=false;connection.resuming=null;connection.pairing=false;$('pair'+connection.suffix).disabled=false;for(const [id,value]of pending)if(value.ticket.connection===connection)pending.delete(id);if(previous)parent.postMessage({pluginMessage:{type:'cancel-connection',connectionId:previous}},'*');}
+function cancel(connection){const previous=connection.origin;connection.generation++;clearViewportPoll(connection);for(const controller of connection.controllers)controller.abort();connection.controllers.clear();connection.authorized=false;connection.credentials=null;connection.upload=Promise.resolve();connection.lastUpload=0;connection.busy=false;connection.resuming=null;connection.resumeAfter=0;connection.pairing=false;$('pair'+connection.suffix).disabled=false;for(const [id,value]of pending)if(value.ticket.connection===connection)pending.delete(id);if(previous)parent.postMessage({pluginMessage:{type:'cancel-connection',connectionId:previous}},'*');}
 function selectedEndpoint(connection){const origin=endpoint($('base'+connection.suffix).value);if(connections.some(other=>other!==connection&&other.origin===origin&&(other.authorized||other.credentials||other.pairing)))throw Error('此本机服务已在另一连接中使用');return origin;}
 async function request(value,route,body,{auth=true,duringPairing=false}={}){
   const requiresActiveConnection=auth&&!duringPairing;
@@ -28,7 +29,13 @@ async function request(value,route,body,{auth=true,duringPairing=false}={}){
   // The manifest permits localhost development URLs. Keep the original
   // canonical origin for pairing/storage/receipts; change transport only.
   const transport=new URL(value.origin+'/__local/figma/bridge/'+route);transport.hostname='localhost';
-  try{const response=await fetch(transport.href,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,...(controller?{signal:controller.signal}:{})});const result=await response.json();if(!current(value,requiresActiveConnection))throw Error('连接已切换，已忽略原请求结果');if(!response.ok)throw Object.assign(Error(result.error||'请求失败 '+response.status),{status:response.status,code:result.code});return result;}
+  try{
+    const response=await fetch(transport.href,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,...(controller?{signal:controller.signal}:{})});
+    const result=response.ok?await response.json():await response.json().catch(()=>null);
+    if(!current(value,requiresActiveConnection))throw Error('连接已切换，已忽略原请求结果');
+    if(!response.ok)throw Object.assign(Error(result?.error||'请求失败 '+response.status),{status:response.status,code:result?.code});
+    return result;
+  }
   finally{if(timer!==null)clearTimeout(timer);if(controller)value.connection.controllers.delete(controller);}
 }
 function persist(connection){const credentials={...connection.credentials,base:connection.origin,...scope()};saved[connection.origin]=credentials;parent.postMessage({pluginMessage:{type:'save-pairing',endpoint:connection.origin,credentials}},'*');}
@@ -74,14 +81,25 @@ function pairingFailed(connection,error,label){
   status(connection,label+' · '+instruction);
   log(connection,label+'：'+(error.name==='AbortError'?'本机请求超时':error.message));
 }
+function transientResumeError(error){
+  if(error.status)return error.status===408||error.status===429||error.status>=500;
+  return error.name==='AbortError'||error.name==='TypeError';
+}
 async function resume(connection){
-  if(!restored||!snapshot||!connection.credentials||connection.pairing)return;if(connection.resuming)return connection.resuming;
+  if(!restored||!snapshot||!connection.credentials||connection.authorized||connection.pairing||Date.now()<connection.resumeAfter)return;
+  if(connection.resuming)return connection.resuming;
   if(connection.credentials.fileKey!==snapshot.fileKey){cancel(connection);status(connection,'保存的连接属于其他文件，请为当前文件配对');return;}
   const value=ticket(connection),operation=(async()=>{
     try{
       const result=await request(value,'pair',{token:value.credentials.token,fileKey:value.fileKey,sessionId:value.sessionId},{auth:false});
-      await confirmPairing(value,result);
-    }catch(error){if(current(value))pairingFailed(connection,error,'恢复连接失败');}
+      if(await confirmPairing(value,result))connection.resumeAfter=0;
+    }catch(error){
+      if(!current(value))return;
+      if(!transientResumeError(error)){pairingFailed(connection,error,'恢复连接失败');return;}
+      if(!connection.resumeAfter)log(connection,'本机服务暂不可用，稍后自动恢复');
+      connection.resumeAfter=Date.now()+reconnectDelayMs;
+      status(connection,'等待本机服务 · 恢复后自动连接');
+    }
   })();
   connection.resuming=operation;try{await operation;}finally{if(connection.resuming===operation)connection.resuming=null;}
 }
@@ -106,7 +124,8 @@ async function pair(connection){
   finally{if(connection.generation===value.generation){connection.pairing=false;$('pair'+connection.suffix).disabled=false;}}
 }
 async function poll(connection){
-  if(!connection.authorized||!connection.credentials||!snapshot||connection.busy)return;
+  if(!connection.authorized)return resume(connection);
+  if(!connection.credentials||!snapshot||connection.busy)return;
   const value=ticket(connection);connection.busy=true;
   try{
     await connection.upload;

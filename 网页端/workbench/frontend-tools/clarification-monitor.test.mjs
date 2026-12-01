@@ -19,7 +19,7 @@ function harness({stored = new Map(),url = 'http://127.0.0.1:5273/aicode-v2?id=1
   const history = {pushState(_state,_title,next){if(next)location.href = new URL(next,location.href).href;},replaceState(_state,_title,next){if(next)location.href = new URL(next,location.href).href;}};
   let handler = responder || (() => sse([]));
   const window = {ReadableStream,crypto:{randomUUID:()=> 'request-proof'},fetch:async(input,init) => {const target = new URL(input instanceof Request ? input.url : String(input),location.href);const call = {url:target,pathname:target.pathname,init,body:typeof init?.body === 'string' ? JSON.parse(init.body) : null};calls.push(call);return handler(call);}};
-  vm.runInNewContext(source,{window,document,Response,Request,ReadableStream,TextDecoder,URL,location,history,localStorage:{getItem:key=>stored.get(key) || null,setItem:(key,value)=>stored.set(key,value)},structuredClone,addEventListener:(name,callback)=>listeners.set(name,callback)});
+  vm.runInNewContext(source,{window,document,Response,Request,ReadableStream,TextDecoder,URL,AbortSignal,location,history,localStorage:{getItem:key=>stored.get(key) || null,setItem:(key,value)=>stored.set(key,value)},structuredClone,setTimeout:callback=>setImmediate(callback),addEventListener:(name,callback)=>listeners.set(name,callback)});
   const settle = async() => {for(let i = 0;i < 8;i++)await new Promise(resolve=>setImmediate(resolve));};
   return {window,document,elements,calls,stored,location,history,settle,dispatch:(name,event)=>listeners.get(name)?.(event),
     setResponder:fn=>{handler = fn;},
@@ -207,6 +207,101 @@ test('refresh keeps interrupted tasks visible with their original request',async
   const stored=new Map([['astrix-clarification-session:1',JSON.stringify({sessionId:'session-one',projectId:'1'})]]);
   const h=harness({stored,responder:()=>new Response(JSON.stringify({...snapshot('interrupted'),error:'连接中断，原任务已保留'}))});
   await h.settle();assert.equal(h.panel().hidden,false);assert.match(h.heading().textContent,/原任务已保留/);assert.equal(h.state().originalRequest,'把原标题改成新标题');
+});
+
+test('right chat with an incomplete stream reads through backend recovery and shows the saved receipt',async()=>{
+  const received=[{type:'RUN_STARTED',threadId:'session-one'},{type:'CUSTOM',name:'local-conversation',value:snapshot('running')}];
+  const receipt='Figma 已确认写入 新标题（2:3）。';
+  let reads=0;
+  const h=harness({responder:call=>{
+    if(call.pathname==='/__local/chat')return sse(received);
+    assert.equal(call.pathname,'/__local/conversations/session-one');
+    assert.equal(call.url.searchParams.get('projectId'),'1');
+    assert.notEqual(call.init?.method,'POST');
+    if(++reads===1)return new Response('{}',{status:503});
+    if(reads===2)return Response.json(snapshot('running'));
+    return Response.json({...snapshot('interrupted'),error:receipt,messages:[{id:'saved-result',role:'assistant',content:receipt}]});
+  }});
+  const response=await h.window.fetch('/__local/chat',{method:'POST',body:JSON.stringify({sessionId:'session-one',projectId:'1'})});
+  assert.equal(await response.text(),events(received));
+  await h.settle();
+  assert.equal(reads,3);
+  assert.equal(h.calls.filter(call=>call.init?.method==='POST').length,1);
+  assert.equal(h.state().status,'interrupted');
+  assert.equal(h.state().messages[0].content,receipt);
+  assert.equal(h.panel().hidden,false);
+});
+
+test('an accepted clarification with a reset stream recovers completion without restoring the old question',async()=>{
+  const h=harness();
+  await openPending(h);
+  let upstream,reads=0;
+  h.setResponder(call=>{
+    if(call.pathname==='/__local/chat')return new Response(new ReadableStream({start(controller){upstream=controller;}}),{headers:{'content-type':'text/event-stream'}});
+    return Response.json(snapshot(++reads===1?'awaiting_user':'completed'));
+  });
+  h.field().value='秋日活动';
+  h.button('补充并继续').onclick();
+  await h.settle();
+  upstream.enqueue(new TextEncoder().encode(events([{type:'RUN_STARTED',threadId:'session-one'},{type:'CUSTOM',name:'local-conversation',value:snapshot('running')}])));
+  await h.settle();
+  upstream.error(Error('connection reset'));
+  await h.settle();
+  assert.equal(reads,2);
+  assert.equal(h.calls.filter(call=>call.body?.clarificationAnswer).length,1);
+  assert.equal(h.state().status,'completed');
+  assert.equal(h.state().pending,null);
+});
+
+test('an unanswered clarification stays recoverable after the status read budget expires',async()=>{
+  const h=harness();
+  await openPending(h);
+  let reads=0;
+  h.setResponder(call=>{
+    if(call.pathname==='/__local/chat')throw Error('failed to fetch');
+    return ++reads<=4?new Response('{}',{status:503}):Response.json(snapshot());
+  });
+  h.field().value='秋日活动';
+  h.field().oninput();
+  h.button('补充并继续').onclick();
+  await h.settle();
+  assert.equal(reads,4);
+  assert.equal(h.state().status,'unverified');
+  assert.equal(h.state().pending,null);
+  h.button('重新检查任务状态').onclick();
+  await h.settle();
+  assert.equal(h.state().status,'awaiting_user');
+  assert.equal(h.field().value,'秋日活动');
+  assert.equal(h.calls.filter(call=>call.body?.clarificationAnswer).length,1);
+});
+
+test('a task status read after disconnect cannot take over a newly opened conversation',async()=>{
+  let finishOld;
+  const h=harness({responder:call=>{
+    if(call.pathname==='/__local/chat')return sse([{type:'RUN_STARTED',threadId:'session-one'},{type:'CUSTOM',name:'local-conversation',value:snapshot('running')}]);
+    if(call.pathname.endsWith('/session-one'))return new Promise(resolve=>{finishOld=resolve;});
+    return Response.json(snapshot('awaiting_user','session-two','2'));
+  }});
+  await (await h.window.fetch('/__local/chat',{method:'POST',body:JSON.stringify({sessionId:'session-one',projectId:'1'})})).text();
+  await h.settle();
+  assert.equal(h.state().status,'checking');
+  h.history.pushState({},'','/aicode-v2?id=2&sessionId=session-two');
+  await h.settle();
+  finishOld(Response.json(snapshot('interrupted')));
+  await h.settle();
+  assert.equal(h.state().status,'awaiting_user');
+  assert.equal(h.state().sessionId,'session-two');
+});
+
+test('recovery does not show another window’s newer task as the disconnected task',async()=>{
+  const h=harness({responder:call=>call.pathname==='/__local/chat'
+    ? sse([{type:'RUN_STARTED',threadId:'session-one'},{type:'CUSTOM',name:'local-conversation',value:snapshot('running')}])
+    : Response.json({...snapshot('completed'),taskId:'task-two',originalRequest:'另外打开的新任务'})});
+  await (await h.window.fetch('/__local/chat',{method:'POST',body:JSON.stringify({sessionId:'session-one',projectId:'1'})})).text();
+  await h.settle();
+  assert.equal(h.state().status,'unverified');
+  assert.equal(h.state().taskId,'task-one');
+  assert.equal(h.state().originalRequest,'把原标题改成新标题');
 });
 
 test('project and same-project conversation navigation hide stale tasks',async() => {

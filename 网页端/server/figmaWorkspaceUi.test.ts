@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os'
 import vm from 'node:vm'
 import test from 'node:test'
 
+type ReceiveDesktopEvent = (type: string, payload: Record<string, unknown>) => void
+
 // Run the complete authored page against an isolated real HTTP application.
 // The DOM adapter observes state and clicks; it does not emulate live Figma.
 async function fixture(context: { after: (fn: () => Promise<void>) => void }) {
@@ -25,8 +27,9 @@ async function fixture(context: { after: (fn: () => Promise<void>) => void }) {
     .replace(/^import \{[^\n]+\} from ['"]\.\/figma-file-path\.mjs['"];\n/m, '')
   const calls: string[] = []
   async function load(query = '', unavailable = false, native = false, hooks: {
-    beforeFetch?: (url: string) => Promise<void | Response>
+    beforeFetch?: (url: string, options?: RequestInit) => Promise<void | Response>
     onShow?: (params: { url: string; projectId: string }) => Record<string, unknown> | void
+    onMount?: (receive: ReceiveDesktopEvent) => void
   } = {}) {
     const elements = new Map<string, any>()
     for (const match of html.matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g)) {
@@ -35,13 +38,19 @@ async function fixture(context: { after: (fn: () => Promise<void>) => void }) {
     }
     const listeners = new Map<string, Array<(event?: any) => void>>()
     const document = { hidden: false, activeElement: null, getElementById: (id: string) => elements.get(id), querySelector: () => null, querySelectorAll: (selector: string) => selector === 'dialog' ? [elements.get('pair-dialog'), elements.get('edit-dialog')] : [] }
-    const sandbox: any = { document, URL, URLSearchParams, structuredClone, crypto, console, location: new URL(base + '/figma-workspace.html' + query), history: { replaceState() {} }, fetch: async (url: string, options?: RequestInit) => { calls.push(url); if (unavailable) return new Response(JSON.stringify({ error: '测试服务不可用' }), { status: 503 }); return await hooks.beforeFetch?.(url) || fetch(base + url, options) }, addEventListener: (name: string, fn: (event?: any) => void) => { const list = listeners.get(name) || []; list.push(fn); listeners.set(name, list) }, dispatchEvent() {}, CustomEvent: class {}, ResizeObserver: class { observe() {} }, Option: class { text: string; value: string; constructor(text: string, value: string) { this.text = text; this.value = value } }, setInterval() {}, setTimeout() {}, clearTimeout() {}, open() { throw Error('This test must not open Figma') } }
+    const sandbox: any = { document, URL, URLSearchParams, structuredClone, crypto, console, location: new URL(base + '/figma-workspace.html' + query), history: { replaceState() {} }, fetch: async (url: string, options?: RequestInit) => { calls.push(url); if (unavailable) return new Response(JSON.stringify({ error: '测试服务不可用' }), { status: 503 }); return await hooks.beforeFetch?.(url, options) || fetch(base + url, options) }, addEventListener: (name: string, fn: (event?: any) => void) => { const list = listeners.get(name) || []; list.push(fn); listeners.set(name, list) }, dispatchEvent() {}, CustomEvent: class {}, ResizeObserver: class { observe() {} }, Option: class { text: string; value: string; constructor(text: string, value: string) { this.text = text; this.value = value } }, setInterval() {}, setTimeout() {}, clearTimeout() {}, open() { throw Error('This test must not open Figma') } }
     const nativeCalls: string[] = []
     if (native) sandbox.m0LocalDesktop = { figmaHost: { available: async () => true, show: async (params: { url: string; projectId: string }) => { nativeCalls.push('show'); return hooks.onShow?.(params) || {} }, hide: async () => { nativeCalls.push('hide') }, updateBounds: async () => ({}), onStatus() {} } }
     sandbox.window = sandbox; sandbox.parent = sandbox
     Object.assign(sandbox, figmaTargets, { AbortController, AbortSignal })
     vm.runInNewContext(script, sandbox, { filename: 'figma-workspace.js' })
-    for (let count = 0; count < 100; count++) { if (sandbox.m0FigmaWorkspace.getStatus().phase !== 'loading') return { sandbox, elements, listeners, nativeCalls }; await new Promise(resolve => setTimeout(resolve, 5)) }
+    const receive = (type: string, payload: Record<string, unknown>) => {
+      const data = { source: 'm0-local-figma-parent', type, payload }
+      const event = vm.runInNewContext('({ origin: location.origin, source: parent })', sandbox)
+      for (const listener of listeners.get('message') || []) listener({ ...event, data })
+    }
+    hooks.onMount?.(receive)
+    for (let count = 0; count < 100; count++) { if (sandbox.m0FigmaWorkspace.getStatus().phase !== 'loading') return { sandbox, elements, listeners, nativeCalls, receive }; await new Promise(resolve => setTimeout(resolve, 5)) }
     throw Error('Figma page did not finish initialization')
   }
   return { application, base, load, calls }
@@ -130,6 +139,119 @@ test('恢复期间新建的 Figma 界面只收到 ready 也能恢复', async con
   assert.equal(attempts, 2)
   assert.equal(page.sandbox.m0FigmaWorkspace.getStatus().phase, 'ready')
   assert.equal(page.elements.get('open-file').disabled, false)
+})
+
+test('服务恢复后自动核对聊天写入设置', async context => {
+  const f = await fixture(context)
+  const project = f.application.api.createProject({ projectName: '恢复写入设置' })
+  let checks = 0
+  const page = await f.load('?projectId=' + project.id, false, true, {
+    beforeFetch: async url => {
+      if (url !== '/__local/model') return
+      checks++
+      return checks === 1
+        ? Response.json({ error: '后台正在恢复' }, { status: 503 })
+        : Response.json({ allowFigmaWriteTools: true })
+    }
+  })
+  assert.equal(page.elements.get('ai-status').textContent, '聊天写入状态不可用')
+  const getStatus = page.sandbox.m0FigmaWorkspace.getStatus
+  page.receive('service-status', { state: 'ready' })
+  for (let attempt = 0; attempt < 25 && !getStatus().aiWrite; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(checks, 2)
+  assert.equal(getStatus().aiWrite, true)
+  page.receive('service-status', { state: 'recovering' })
+  assert.equal(getStatus().aiWrite, false)
+})
+
+test('已恢复的工作区忽略断线前迟到的写入设置', async context => {
+  const f = await fixture(context)
+  const project = f.application.api.createProject({ projectName: '防止过期写入设置' })
+  let resolvePrevious: (value: Response) => void = () => {}
+  const previous = new Promise<Response>(resolve => { resolvePrevious = resolve })
+  let checks = 0
+  let receive: ReceiveDesktopEvent = () => {}
+  const loading = f.load('?projectId=' + project.id, false, true, {
+    beforeFetch: async url => {
+      if (url === '/__local/model') return ++checks === 1 ? previous : Response.json({ allowFigmaWriteTools: false })
+    },
+    onShow: () => {
+      // Sidecar requests start synchronously before native availability settles.
+      setImmediate(() => {
+        receive('service-status', { state: 'recovering' })
+        receive('service-status', { state: 'ready' })
+        resolvePrevious(Response.json({ allowFigmaWriteTools: true }))
+      })
+    },
+    onMount: mounted => { receive = mounted }
+  })
+  const page = await loading
+  assert.equal(checks, 2)
+  assert.equal(page.sandbox.m0FigmaWorkspace.getStatus().aiWrite, false)
+  assert.equal(page.elements.get('ai-status').textContent, '聊天写入未开启')
+})
+
+test('ready 早于初次工作区请求失败时重新读取绑定', async context => {
+  const f = await fixture(context)
+  const project = f.application.api.createProject({ projectName: '恢复初次加载' })
+  let resolvePrevious: (value: Response) => void = () => {}
+  const previous = new Promise<Response>(resolve => { resolvePrevious = resolve })
+  let reads = 0
+  const page = await f.load('?projectId=' + project.id, false, true, {
+    beforeFetch: async url => {
+      if (url.startsWith('/__local/figma/workspace?') && ++reads === 1) return previous
+    },
+    onMount: receive => {
+      receive('service-status', { state: 'recovering' })
+      receive('service-status', { state: 'ready' })
+      resolvePrevious(Response.json({ error: '首次连接已中断' }, { status: 503 }))
+    }
+  })
+  assert.equal(reads, 2)
+  assert.equal(page.sandbox.m0FigmaWorkspace.getStatus().phase, 'ready')
+  assert.equal(page.elements.get('open-file').disabled, false)
+})
+
+test('后台恢复后只保存画布最后确认的文件', async context => {
+  const f = await fixture(context)
+  const project = f.application.api.createProject({ projectName: '恢复画布绑定' })
+  const original = 'https://www.figma.com/design/OriginalCanvas',
+    intervening = 'https://www.figma.com/design/SkippedCanvas',
+    latest = 'https://www.figma.com/design/LatestCanvas'
+  const url = '/__local/figma/workspace?projectId=' + project.id
+  const initial = await fetch(f.base + url, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: original })
+  })
+  assert.equal(initial.status, 200)
+  let connected = true
+  const puts: string[] = []
+  const page = await f.load('?projectId=' + project.id, false, true, {
+    beforeFetch: async (path, options) => {
+      if (path !== url || options?.method !== 'PUT') return
+      puts.push(JSON.parse(String(options.body)).url)
+      if (!connected) return Response.json({ error: '后台正在恢复' }, { status: 503 })
+    }
+  })
+  connected = false
+  page.receive('service-status', { state: 'recovering' })
+  for (const target of [intervening, latest]) {
+    page.receive('host-status', { url: target, fileKey: target.split('/').at(-1), projectId: project.id })
+  }
+  assert.equal(page.sandbox.m0FigmaWorkspace.getStatus().url, latest)
+  await new Promise(resolve => setImmediate(resolve))
+  connected = true
+  page.receive('service-status', { state: 'ready' })
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const workspace = await fetch(f.base + url).then(result => result.json())
+    if (workspace.url === latest) {
+      assert.deepEqual(puts, [latest])
+      return
+    }
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.fail('恢复后未保存当前已确认的画布绑定')
 })
 
 test('取消原生切稿后恢复原稿件和保存绑定', async context => {

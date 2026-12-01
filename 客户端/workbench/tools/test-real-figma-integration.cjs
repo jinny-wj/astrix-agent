@@ -664,6 +664,20 @@ async function checkDesktopRecovery(){
   const owner=win.webContents,host=win.figmaHost;
   const before=await request('/__local/health');
   const draft='隔离验收未发送输入';
+  await request('/__local/model',{mode:'demo',allowFigmaWriteTools:true},'PUT');
+  await frame('window.fixturePreviousWorkspace=true;location.reload()');
+  await until(()=>frame(`!window.fixturePreviousWorkspace&&
+    window.m0FigmaWorkspace?.getStatus().phase==='ready'&&window.m0FigmaWorkspace.getStatus().aiWrite===true`),
+    'Reloaded workspace has the previous write setting');
+  await frame(`(() => {
+    window.fixtureWorkspaceServicePhases=[];
+    addEventListener('message',event=>{
+      if(event.data?.source==='m0-local-figma-parent'&&event.data.type==='service-status'){
+        window.fixtureWorkspaceServicePhases.push(event.data.payload.state);
+      }
+    });
+  })()`);
+  await request('/__local/model',{mode:'demo',allowFigmaWriteTools:false},'PUT');
   await main(`(() => {
     window.fixtureServicePhases=[];
     window.m0LocalDesktop.onServiceStatus(status=>window.fixtureServicePhases.push(status.state));
@@ -683,6 +697,17 @@ async function checkDesktopRecovery(){
   await until(()=>main(`window.__astrixFigmaChatContext()?.targetNodeIds.includes(${JSON.stringify(plugin.text.id)})`),
     'Bridge selection becomes usable again after backend recovery');
   report.assertions.backendRecoveryRestoresSelection=true;
+  try{
+    await until(()=>frame("document.getElementById('ai-status').textContent==='聊天写入未开启'"),
+      'The restored workspace reads the current write setting without a reload',6000);
+  }catch(error){
+    const diagnostics=await frame(`({
+      phases:window.fixtureWorkspaceServicePhases, label:document.getElementById('ai-status').textContent
+    })`);
+    const currentSetting=await request('/__local/model').then(model=>model.allowFigmaWriteTools);
+    throw Error(error.message+' '+JSON.stringify({...diagnostics,currentSetting}),{cause:error});
+  }
+  report.assertions.backendRecoveryRefreshesWriteSettings=await frame('window.m0FigmaWorkspace.getStatus().aiWrite===false');
   console.log('Step: owned backend recovered with its window, unsent input and paired selection');
 }
 async function checkFigmaRendererRecovery(host){

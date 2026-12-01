@@ -7,6 +7,7 @@
   const sourceFetch = window.fetch.bind(window);
   const storagePrefix = 'astrix-clarification-session:';
   const figmaWriteModeKey = 'm0-figma-permission-mode';
+  const recoveryDelays = [0,250,650,1300];
   let panel, heading, content, statusLine, toggle, current = null, context = null;
   let generation = 0, restoring = 0, busy = false, route = '', nextNewTask = false;
   const drafts = new Map();
@@ -46,7 +47,7 @@
     if (!current || !sameProject(current)) { if(panel)panel.hidden = true; return; }
     if (!current.pending && !current.display) { if(panel)panel.hidden = true; return; }
     create(); panel.hidden = false;
-    const labels = {awaiting_user:'等待你补充需求',running:'继续原任务…',ready:'需求已补齐 · 等待配置模型',completed:'原任务本轮已结束',cancelled:'当前任务已取消',interrupted:'连接已中断 · 原任务已保留',error:'任务未完成'};
+    const labels = {awaiting_user:'等待你补充需求',running:'继续原任务…',checking:'正在核对任务状态…',unverified:'任务状态待确认',ready:'需求已补齐 · 等待配置模型',completed:'原任务本轮已结束',cancelled:'当前任务已取消',interrupted:'连接已中断 · 原任务已保留',error:'任务未完成'};
     heading.textContent = labels[current.status] || '需求澄清';
     content.replaceChildren();
     if (current.originalRequest) content.append(message('原任务：' + current.originalRequest));
@@ -92,6 +93,12 @@
     }
     if (current.output) content.append(message(current.output));
     if (current.error) content.append(message(current.error,'astrix-error'));
+    if (current.status === 'unverified' && context?.sessionId === current.sessionId) {
+      const requestContext = context;
+      const retry = document.createElement('button'); retry.type = 'button'; retry.textContent = '重新检查任务状态';
+      retry.onclick = () => void reconcile(requestContext);
+      content.append(retry);
+    }
     if (Array.isArray(current.messages) && current.messages.length) {
       const details = document.createElement('details'), summary = document.createElement('summary'), records = document.createElement('div'); summary.textContent = '查看当前会话记录'; records.className = 'astrix-records';
       for (const item of current.messages.slice(-30)) records.append(message((item.role === 'user' ? '你：' : 'Astrix：') + String(item.content || '')));
@@ -101,6 +108,7 @@
   function accept(snapshot, requestContext) {
     if (!snapshot || !sameProject(snapshot) || requestContext && requestContext !== context) return;
     const id = session(snapshot.sessionId); if(!id)return;
+    if (requestContext && id===requestContext.sessionId && !requestContext.taskId) requestContext.taskId = session(snapshot.taskId);
     const retained = current?.sessionId === id ? current : {};
     current = {...retained,...snapshot,sessionId:id,display:retained.display || Boolean(snapshot.pending) || ['ready','interrupted','error'].includes(snapshot.status) || Boolean(requestContext?.direct)};
     remember(current); render();
@@ -201,6 +209,7 @@
     if (event.type === 'RUN_FINISHED') { requestContext.finished = true;return; }
     if (event.type === 'RUN_STARTED') {
       requestContext.sessionId = event.threadId || requestContext.sessionId;
+      requestContext.started = true;
       rejectOtherSessionApproval(requestContext.sessionId);
       return;
     }
@@ -209,14 +218,39 @@
     }
     if (event.type === 'CUSTOM' && event.name === 'local-conversation') { accept({...event.value,projectId:event.value?.projectId ?? requestContext.projectId},requestContext); return; }
     if (event.type === 'TEXT_MESSAGE_CONTENT' && current?.sessionId === requestContext.sessionId && requestContext.direct) { current.output = (current.output || '') + String(event.delta || ''); current.display = true; render(); }
-    if (event.type === 'RUN_ERROR' && current?.sessionId === requestContext.sessionId) { current.error = String(event.message || '请求未完成，请重试。'); if(current.status === 'running')current.status = 'error'; render(); }
+    if (event.type === 'RUN_ERROR') {
+      requestContext.finished = true;
+      if (current?.sessionId === requestContext.sessionId) { current.error = String(event.message || '请求未完成，请重试。'); if(current.status === 'running')current.status = 'error'; render(); }
+    }
   }
   function observe(response, requestContext) {
     if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) return response;
     const reader = response.body.getReader(), decoder = new TextDecoder(); let buffer = '', cancelled = false;
     const release = () => { try { reader.releaseLock(); } catch {} };
     const consume = chunk => { try { buffer += decoder.decode(chunk,{stream:true}); let index; while((index = buffer.indexOf('\n')) >= 0){const line = buffer.slice(0,index).replace(/\r$/,'');buffer = buffer.slice(index+1);if(line.startsWith('data:'))try{receive(JSON.parse(line.slice(5).trim()),requestContext);}catch{}} if(buffer.length > 1024*1024)buffer = ''; }catch{} };
-    const stream = new ReadableStream({async pull(controller){try{const result = await reader.read();if(cancelled)return;if(result.done){closeFigmaApproval(null,requestContext);if(requestContext.direct && !requestContext.finished && requestContext === context && current?.status === 'running'){current.error = '连接已结束，任务状态尚未确认，请刷新恢复。';current.status = 'error';render();}controller.close();release();return;}consume(result.value);controller.enqueue(result.value);}catch(error){if(cancelled)return;closeFigmaApproval(null,requestContext);controller.error(error);release();}},async cancel(reason){cancelled = true;closeFigmaApproval(null,requestContext);try{await reader.cancel(reason);}finally{release();}}});
+    function disconnected() {
+      closeFigmaApproval(null,requestContext);
+      if (requestContext.trackedChat && !requestContext.direct && requestContext.started && !requestContext.finished) {
+        void reconcile(requestContext);
+      }
+    }
+    const stream = new ReadableStream({
+      async pull(controller) {
+        try {
+          const result = await reader.read();
+          if (cancelled) return;
+          if (result.done) { disconnected(); controller.close(); release(); return; }
+          consume(result.value); controller.enqueue(result.value);
+        } catch (error) {
+          if (cancelled) return;
+          disconnected(); controller.error(error); release();
+        }
+      },
+      async cancel(reason) {
+        cancelled = true; closeFigmaApproval(null,requestContext);
+        try { await reader.cancel(reason); } finally { release(); }
+      }
+    });
     const wrapped = new Response(stream,{status:response.status,statusText:response.statusText,headers:response.headers});
     for(const key of ['url','redirected','type'])Object.defineProperty(wrapped,key,{value:response[key]});
     return wrapped;
@@ -234,19 +268,31 @@
     const mode = figmaContext?.writeMode || localStorage.getItem(figmaWriteModeKey);
     const figmaWriteMode = ['deny','ask_each_time','allow_all'].includes(mode) ? mode : undefined;
     busy = true;
-    const id = requestId(), requestContext = {sessionId:snapshot.sessionId,projectId:snapshot.projectId,direct:true,generation:++generation}; context = requestContext;
+    const id = requestId(), requestContext = {sessionId:snapshot.sessionId,projectId:snapshot.projectId,taskId:snapshot.taskId,direct:true,pendingId:pending.id,generation:++generation}; context = requestContext;
     current = {...current,status:'running',output:'',error:'',display:true}; render();
+    let knownRejection = false;
     try {
       const text = (pending.questions || []).map(q => q.prompt + '：' + (answers[q.id] || '')).join('\n');
       const response = await sourceFetch('/__local/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({
         sessionId:snapshot.sessionId,projectId:snapshot.projectId,requestId:id,message:text,
         clarificationAnswer:{id:pending.id,answers},...(figmaContext&&{figmaContext}),figmaWriteMode,
       })});
-      if (!response.ok) {const result = await response.json().catch(() => ({}));throw Error(result.error?.message || result.error || '提交补充信息失败');}
+      if (!response.ok) {
+        knownRejection = response.status >= 400 && response.status < 500;
+        const result = await response.json().catch(() => ({}));
+        throw Error(result.error?.message || result.error || '提交补充信息失败');
+      }
       const reader = observe(response,requestContext).body.getReader(); while(!(await reader.read()).done){}
-      if(context === requestContext)await restore(snapshot.sessionId,requestContext.projectId);
-    } catch(error) { if(context === requestContext && sameProject(snapshot)){current = {...current,status:'awaiting_user',pending,error:error.message};render();} }
-    finally {busy = false;if(context === requestContext)render();}
+      if (requestContext.finished) {
+        if (context === requestContext) await restore(snapshot.sessionId,requestContext.projectId);
+      } else {
+        await reconcile(requestContext);
+      }
+    } catch (error) {
+      await reconcile(requestContext,knownRejection ? error.message : '');
+    } finally {
+      if (context === requestContext) { busy = false; render(); }
+    }
   }
   async function cancelTask(snapshot) {
     if(busy || snapshot !== current)return;closeFigmaApproval();busy = true;render();const token = ++generation;context = null;
@@ -254,10 +300,48 @@
     catch(error){if(token === generation && current){current.error = error.message;render();}}
     finally{busy = false;if(token === generation)render();}
   }
+  async function readConversation(id,projectId,signal) {
+    const query = projectId ? '?projectId=' + encodeURIComponent(projectId) : '';
+    const response = await sourceFetch('/__local/conversations/' + encodeURIComponent(id) + query,{signal});
+    if (!response.ok) return null;
+    const snapshot = await response.json();
+    return snapshot?.sessionId === id && (!projectId || String(snapshot.projectId) === String(projectId)) ? snapshot : null;
+  }
+  async function reconcile(requestContext,rejection = '') {
+    const id = session(requestContext?.sessionId);
+    const isCurrent = () => Boolean(id && requestContext === context && sameProject(requestContext));
+    if (!isCurrent() || requestContext.recovering) return;
+    requestContext.recovering = true;
+    ++restoring;
+    const existing = current?.sessionId === id ? current : {};
+    current = {...existing,sessionId:id,projectId:requestContext.projectId,status:'checking',pending:null,error:'',display:true};
+    render();
+    try {
+      // The POST may have taken effect before its stream disconnected.
+      for (const [index,delay] of recoveryDelays.entries()) {
+        if (delay) await new Promise(resolve => setTimeout(resolve,delay));
+        if (!isCurrent()) return;
+        const snapshot = await readConversation(id,requestContext.projectId,AbortSignal.timeout(1200)).catch(() => null);
+        if (!isCurrent()) return;
+        if (!snapshot || snapshot.status === 'running' || requestContext.taskId && snapshot.taskId !== requestContext.taskId) continue;
+        const wasPending = requestContext.pendingId && snapshot.pending?.id === requestContext.pendingId;
+        if (wasPending && !rejection && index < recoveryDelays.length - 1) continue;
+        accept(wasPending && rejection ? {...snapshot,error:rejection} : snapshot,requestContext);
+        return;
+      }
+      current = {...current,status:'unverified',error:'暂时无法核对这次操作，请检查任务状态后再继续。'};
+      render();
+    } finally {
+      requestContext.recovering = false;
+    }
+  }
   async function restore(id, projectId = project()) {
     if (!session(id)) return;
     const token = ++restoring, observedGeneration = generation, observedScope = scope();
-    try {const query = projectId ? '?projectId=' + encodeURIComponent(projectId) : '';const response = await sourceFetch('/__local/conversations/' + encodeURIComponent(id) + query);if(!response.ok)return;const snapshot = await response.json();if(token !== restoring || observedGeneration !== generation || observedScope !== scope())return;accept(snapshot);}
+    try {
+      const snapshot = await readConversation(id,projectId);
+      if (snapshot && token === restoring && observedGeneration === generation && observedScope === scope()) accept(snapshot);
+    }
     catch{/* A failed optional restore cannot interfere with the existing chat. */}
   }
   function routeChanged() {
@@ -281,7 +365,7 @@
       if(method === 'POST' && /(?:\/agent\/chat|\/__local\/chat|\/__local\/workflow\/run)$/.test(url.pathname)){
         routeChanged();const raw = init?.body ?? (input instanceof Request ? await input.clone().text() : null);let body = {};
         if(typeof raw === 'string')try{body = JSON.parse(raw);}catch{}
-        requestContext = {sessionId:session(body.sessionId || body.threadId),projectId:body.projectId ?? project(),direct:false,generation:++generation};context = requestContext;
+        requestContext = {sessionId:session(body.sessionId || body.threadId),projectId:body.projectId ?? project(),direct:false,trackedChat:!url.pathname.endsWith('/workflow/run'),generation:++generation};context = requestContext;busy = false;
         rejectOtherSessionApproval(requestContext.sessionId);
         if(nextNewTask && typeof raw === 'string'){init = {...init,body:JSON.stringify({...body,newTask:true})};nextNewTask = false;}
         if(current?.sessionId === requestContext.sessionId){current.output = '';current.error = '';}
@@ -290,7 +374,7 @@
     const response = await sourceFetch(input,init);return requestContext ? observe(response,requestContext) : response;
   };
   window.fetch = monitored;window.nativeFetch = monitored;
-  window.astrixClarification = Object.freeze({restore:()=>{const id = current?.sessionId;if(id)return restore(id,current.projectId);},getState:()=>current ? structuredClone(current) : null});
+  window.astrixClarification = Object.freeze({restore:()=>{const id = current?.sessionId;if(current?.status === 'unverified')return reconcile(context);if(id&&!context?.recovering)return restore(id,current.projectId);},getState:()=>current ? structuredClone(current) : null});
   addEventListener('m0-figma-permission-mode-change',()=>{if(figmaWriteDenied())rejectFigmaApproval();});
   addEventListener('storage',event=>{if(event.key===figmaWriteModeKey&&figmaWriteDenied())rejectFigmaApproval();});
   addEventListener('popstate',routeChanged);addEventListener('hashchange',routeChanged);

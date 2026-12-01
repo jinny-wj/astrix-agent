@@ -14,7 +14,7 @@ let selectionExport=null,assetDialogTarget=null,exportStatusTimer;
 let motionPanel=null,authorshipPanel=null,heatmapPanel=null,webCapturePanel=null,webCaptureCancelFlight=null;
 let canvasHeatmap=null,canvasHeatmapSubscription=null;
 let inspectedPrototype=null,inspectedAnnotations=null;
-let serviceAvailable=true,serviceInitRetried=false;
+let serviceAvailable=true,serviceInitRetried=false,serviceEpoch=0,writeSettingsFlight=null;
 const assetFormats=Object.freeze({PNG:'image/png',SVG:'image/svg+xml'});
 const prototypeLabels=Object.freeze({NAVIGATE:'点击跳转',OVERLAY:'打开浮层',BACK:'返回上一屏'});
 let nextBridgePoll=0;
@@ -357,6 +357,13 @@ function setTargetURL(value,{persist=false}={}){
   if(persist)void persistURL(parsed.url).catch(error=>notice(error.message,true));
   return parsed;
 }
+function saveConfirmedHostURL(){
+  const host=state.host;
+  if(!serviceAvailable||pendingOpen||!host?.fileKey||host.url!==state.url||host.loading||host.error)return;
+  void persistURL(host.url).catch(error=>{
+    if(!disposed&&serviceAvailable&&host.url===state.url)notice(error.message,true);
+  });
+}
 function updateHostStatus(status){
   if(!state.ready||!status||disposed)return;
   if(status.projectId!==undefined&&status.projectId!==null&&String(status.projectId)!==String(projectId))return;
@@ -376,7 +383,8 @@ function updateHostStatus(status){
       const previousFile=state.fileKey;
       const input=$('file-url');
       const didCancelInput=retainedCanvas&&input.value.trim()===state.url;
-      setTargetURL(status.url,{persist:true});
+      setTargetURL(status.url);
+      saveConfirmedHostURL();
       if(didCancelInput)input.value=state.url;
       if(state.fileKey!==previousFile)void poll();
     }catch{}
@@ -393,20 +401,51 @@ function updateHostStatus(status){
     if($('notice').textContent===previousError){clearTimeout(noticeTimer);$('notice').hidden=true;}
   }
 }
+function setChatWriteState(next){
+  chatWriteState=next;
+  state.aiWrite=next==='allowed';
+  $('ai-status').textContent=next==='allowed'?'聊天写入设置已开启':next==='disabled'?'聊天写入未开启':
+    next==='loading'?'正在核对聊天写入设置…':'聊天写入状态不可用';
+  publishContext();
+}
+function cancelChatWriteCheck(){
+  const previous=writeSettingsFlight;
+  writeSettingsFlight=null;
+  previous?.controller.abort();
+}
+function checkChatWriteSettings(){
+  if(disposed||!state.ready||!serviceAvailable)return;
+  if(writeSettingsFlight)return writeSettingsFlight.promise;
+  const flight={controller:new AbortController()};
+  writeSettingsFlight=flight;
+  const signal=AbortSignal.any([flight.controller.signal,AbortSignal.timeout(5000)]);
+  flight.promise=api('/__local/model',{signal}).then(model=>{
+    if(writeSettingsFlight===flight)setChatWriteState(model.allowFigmaWriteTools===true?'allowed':'disabled');
+  }).catch(()=>{
+    if(writeSettingsFlight===flight)setChatWriteState('unavailable');
+  }).finally(()=>{
+    if(writeSettingsFlight===flight)writeSettingsFlight=null;
+  });
+  return flight.promise;
+}
+function renderServiceControls(){
+  for(const id of ['open-file','refresh-selection','create-pair'])$(id).disabled=!state.ready||!serviceAvailable;
+}
 function applyDesktopServiceStatus(status){
   if(disposed||!['ready','recovering','failed'].includes(status?.state))return;
   const available=status.state==='ready';
   const changed=available!==serviceAvailable;
+  if(changed)serviceEpoch++;
   serviceAvailable=available;
-  $('open-file').disabled=!state.ready||!available;
-  $('refresh-selection').disabled=!state.ready||!available;
-  $('create-pair').disabled=!state.ready||!available;
+  renderServiceControls();
   if(!available){
     serviceInitRetried=false;
     cancelBridgePoll();
     clearNativeLink();
     state.online=false;
     state.selection=null;
+    cancelChatWriteCheck();
+    if(state.ready)setChatWriteState(status.state==='recovering'?'loading':'unavailable');
     renderSelection();
     $('bridge-status').textContent=status.state==='failed'?'本地服务不可用':'正在恢复本地连接…';
     return;
@@ -416,7 +455,9 @@ function applyDesktopServiceStatus(status){
     void initialize();
     return;
   }
+  if(changed||chatWriteState==='unavailable')void checkChatWriteSettings();
   if(!changed)return;
+  saveConfirmedHostURL();
   void pollOAuth();
   void poll();
 }
@@ -2105,12 +2146,14 @@ $('download-result').onclick=()=>{try{const data=state.exportData;if(!data)throw
 function projectControls(enabled){for(const id of ['file-url','open-file','open-external','connect-bridge','plugin-folder','refresh-selection','create-pair','reveal-plugin'])$(id).disabled=!enabled;}
 function requireProject(unavailable=false){state.phase='project-required';state.ready=false;$('workspace-title').textContent=unavailable?'请重新选择项目':'先选择 Astrix 项目';$('host-description').textContent=unavailable?'当前项目不存在或目录不可用，请回到工作台选择可用项目。':'Figma 文件与 Plugin Bridge 会绑定到当前项目。';$('workspace-help').textContent='创建或打开一个项目后，再切换到 Design 连接真实 Figma。';$('host-status').textContent='请先选择项目';$('bridge-status').textContent='选择项目后连接 Bridge';$('ai-status').textContent='选择项目后读取 AI 权限';$('selection-title').textContent='尚未选择项目';$('selection-summary').textContent='请先创建或打开 Astrix 项目。';$('choose-project').hidden=false;$('placeholder-open').hidden=true;projectControls(false);publishContext();emit('ready');}
 async function initialize(){
+  const startedAt=serviceEpoch;
   state.phase='loading';
   projectControls(false);
   let workspace;
   try{
     workspace=await api('/__local/figma/workspace?'+query(),{signal:AbortSignal.timeout(5000)});
     if(disposed)return;
+    if(serviceAvailable&&startedAt!==serviceEpoch)return initialize();
     if(workspace.projectId!==null&&workspace.projectId!==undefined){
       projectId=String(workspace.projectId);
       const url=new URL(location.href);
@@ -2121,6 +2164,7 @@ async function initialize(){
     setTargetURL(savedURL||'https://www.figma.com/files');
   }catch(error){
     if(disposed)return;
+    if(serviceAvailable&&startedAt!==serviceEpoch)return initialize();
     if(error.status===409||error.status===404){requireProject(error.status===404);return;}
     state.phase='error';
     notice(error.message,true);
@@ -2138,6 +2182,7 @@ async function initialize(){
   state.ready=true;
   $('bridge-base').value=location.origin;
   projectControls(true);
+  renderServiceControls();
   renderAuthorshipControls();
   renderHeatmapControls();
   renderWebCaptureControls();
@@ -2159,18 +2204,7 @@ async function initialize(){
       // Creating a pairing code can also prepare the plugin on demand.
       if(!disposed)$('plugin-directory').placeholder='生成配对码后显示';
     }),
-    api('/__local/model',{signal:AbortSignal.timeout(5000)}).then(model=>{
-      if(disposed)return;
-      state.aiWrite=model.allowFigmaWriteTools===true;
-      chatWriteState=state.aiWrite?'allowed':'disabled';
-      $('ai-status').textContent=state.aiWrite?'聊天写入设置已开启':'聊天写入未开启';
-      publishContext();
-    }).catch(()=>{
-      if(disposed)return;
-      chatWriteState='unavailable';
-      $('ai-status').textContent='聊天写入状态不可用';
-      publishContext();
-    }),
+    checkChatWriteSettings(),
   ]);
   if(!disposed)state.phase='ready';
 }
@@ -2189,6 +2223,7 @@ addEventListener('visibilitychange',()=>{
 addEventListener('pagehide',()=>{
   disposed=true;
   cancelBridgePoll();
+  cancelChatWriteCheck();
   selectionExport?.controller.abort();
   motionPanel?.controller.abort();
   authorshipPanel?.controller?.abort();
