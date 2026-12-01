@@ -63,6 +63,26 @@ test('Bridge will not complete a creation without the actual created layer ID',a
   assert.equal((await send({nodeId:'1:2',changedNodeIds:['1:2']})).status,200);
 });
 
+test('cropped layouts require a capable Bridge and a receipt with the exact clipped frame size',async t=>{
+  const f=await fixture(t),paired=await f.pair();
+  const args={type:'create-layout',pageId:'0:1',nodes:[{type:'FRAME',name:'Web crop',width:120,height:80,clipsContent:true}]};
+  const oldPlugin=await f.command(args);
+  assert.equal(oldPlugin.status,409);
+  assert.match(oldPlugin.data.error,/重新运行最新版/);
+  assert.deepEqual((await f.pull(paired)).data.commands,[]);
+  const selection={...snapshot(FILE,SESSION,2),supportsLayoutClipping:true};
+  assert.equal((await f.request('selection',{fileKey:FILE,sessionId:SESSION,snapshot:selection},{plugin:true,token:paired.token})).status,200);
+  assert.equal((await f.command({...args,selectionRevision:2})).status,202);
+  const [command]=(await f.pull(paired)).data.commands;
+  assert.equal(command.nodes[0].clipsContent,true);
+  const send=node=>f.request('ack',{fileKey:FILE,sessionId:SESSION,results:[receipt(command,{
+    nodeId:'12:1',changedNodeIds:['12:1'],data:{content:{nodes:[{id:'12:1',type:'FRAME',...node}]}}
+  })]},{plugin:true,token:paired.token});
+  assert.equal((await send({width:120,height:80})).status,409);
+  assert.equal((await send({width:121,height:80,clipsContent:true})).status,409);
+  assert.equal((await send({width:120,height:80,clipsContent:true})).status,200);
+});
+
 test('prototype bridge validates a single selected source and requires an exact applied link receipt',async t=>{
   const f=await fixture(t);
   const paired=await f.pair({selection:{...snapshot(),nodes:[{...selected,supports:{prototype:true}}]}});

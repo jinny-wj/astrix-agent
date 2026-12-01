@@ -973,6 +973,7 @@ $('figma-authorship-dialog').onclose=()=>{
   if(!$('figma-authorship-dialog').open)clearAuthorship();
 };
 const webCaptureFontWeights=Object.freeze({regular:400,medium:500,semibold:600,bold:700});
+const webCaptureRegionFields=['x','y','width','height'];
 function desktopWebCapture(){
   try{return window.m0LocalDesktop?.webCapture||(parent!==window?parent.m0LocalDesktop?.webCapture:null);}
   catch{return null;}
@@ -1008,7 +1009,15 @@ function cancelWebCaptureRead(panel){
   }
 }
 function clearWebCapturePreview(panel){
+  panel.full=null;
   panel.preview=null;
+  panel.regionMode=false;
+  panel.stage=null;
+  panel.outline=null;
+  panel.drag=null;
+  setWebCaptureRegionBox(panel,null);
+  clearWebCaptureRegionOutput();
+  $('figma-web-capture-zoom').value='fit';
   $('figma-web-capture-output').hidden=true;
   $('figma-web-capture-viewport').replaceChildren();
   $('figma-web-capture-warnings').replaceChildren();
@@ -1020,7 +1029,7 @@ function renderWebCaptureControls(){
   const panel=webCapturePanel;
   if(!panel)return;
   const target=webCaptureTarget(),key=webCaptureTargetKey(target);
-  const displayed=panel.writing||panel.read||panel.preview;
+  const displayed=panel.writing||panel.read||panel.full;
   if(!panel.writing&&displayed&&displayed.key!==key){
     cancelWebCaptureRead(panel);
     clearWebCapturePreview(panel);
@@ -1029,18 +1038,29 @@ function renderWebCaptureControls(){
   const pageName=panel.writing?.pageName||panel.preview?.detail.pageName||
     (target?.source==='bridge'?state.selection?.pageName:target?.pageName)||target?.pageId;
   $('figma-web-capture-target').textContent=pageName?`导入页面 · ${pageName}`:'请连接 Figma 写入插件，或在当前稿件中选中一个可编辑页面或图层。';
-  const writing=Boolean(panel.writing),expired=panel.preview?.detail.expiresAt<=Date.now();
-  if(expired){clearWebCapturePreview(panel);webCaptureFeedback('网页预览已过期，请重新生成预览。',true);}
+  const writing=Boolean(panel.writing);
+  if(!writing&&panel.full?.detail.expiresAt<=Date.now()){
+    cancelWebCaptureRead(panel);
+    clearWebCapturePreview(panel);
+    webCaptureFeedback('网页预览已过期，请重新生成预览。',true);
+  }else if(!writing&&panel.preview?.detail.expiresAt<=Date.now()){
+    panel.preview=null;
+    clearWebCaptureRegionOutput();
+    webCaptureFeedback('局部预览已过期，请重新预览区域。',true);
+  }
   $('figma-web-capture-close').disabled=writing;
   $('figma-web-capture-url').disabled=writing;
   $('figma-web-capture-width').disabled=writing;
   const previewButton=$('figma-web-capture-preview');
   previewButton.disabled=writing||!target||!available;
-  previewButton.textContent=panel.read?'重新预览':'生成预览';
-  $('figma-web-capture-import').disabled=writing||!panel.preview;
+  previewButton.textContent=panel.read&&!panel.read.region?'重新预览':'生成预览';
+  const importer=$('figma-web-capture-import');
+  importer.disabled=writing||!panel.preview;
+  importer.textContent=panel.regionMode?'导入所选区域':'导入当前 Figma 页面';
   const locate=$('figma-web-capture-locate'),receipt=panel.receipt;
   locate.hidden=!receipt;
   locate.disabled=writing||!receipt||activeWorkspaceFile()!==receipt.fileKey||!canLocateFigmaReference(receipt.rootId);
+  renderWebCaptureRegionControls(panel);
 }
 function publicCaptureURL(value){
   let url;
@@ -1078,14 +1098,15 @@ function appendWebCaptureNodes(parent,nodes,scale,budget,depth=1){
     parent.append(layer);
   }
 }
-function displayWebCapturePreview(detail){
+function validateWebCapturePreview(detail,{region=false}={}){
   if(typeof detail?.id!=='string'||!detail.id||typeof detail.title!=='string'||typeof detail.pageName!=='string'||
      !Number.isFinite(detail.expiresAt)||detail.expiresAt<=Date.now()||!Number.isInteger(detail.totalLayers)||
-     detail.totalLayers<2||detail.totalLayers>60||!Number.isFinite(detail.width)||detail.width<320||detail.width>1920||
+     detail.totalLayers<2||detail.totalLayers>60||!Number.isFinite(detail.width)||detail.width<(region?1:320)||detail.width>1920||
      !Number.isFinite(detail.height)||detail.height<1||detail.height>12000)throw Error('未收到有效的网页预览。');
-  const url=publicCaptureURL(detail.url),viewport=$('figma-web-capture-viewport');
-  $('figma-web-capture-output').hidden=false;
-  const scale=Math.min(1,Math.max(viewport.clientWidth-2||0,220)/detail.width);
+  return publicCaptureURL(detail.url);
+}
+function buildWebCaptureStage(detail,viewport,zoom='fit'){
+  const scale=['1','1.5','2'].includes(zoom)?Number(zoom):Math.min(1,Math.max(viewport.clientWidth-2||0,220)/detail.width);
   const stage=document.createElement('div');
   stage.className='web-capture-stage';
   stage.setAttribute('aria-hidden','true');
@@ -1095,21 +1116,193 @@ function displayWebCapturePreview(detail){
   const budget={remaining:detail.totalLayers-1};
   appendWebCaptureNodes(stage,detail.nodes,scale,budget);
   if(budget.remaining!==0)throw Error('网页预览的图层数量不匹配。');
+  return stage;
+}
+function displayWebCapturePage(panel,detail){
+  const viewport=$('figma-web-capture-viewport'),previous=panel.stage;
+  const scrollLeft=viewport.scrollLeft,scrollTop=viewport.scrollTop;
+  const stage=buildWebCaptureStage(detail,viewport,$('figma-web-capture-zoom').value);
+  const outline=document.createElement('div');
+  outline.className='web-capture-region-box';
+  stage.append(outline);
+  panel.stage=stage;
+  panel.outline=outline;
+  panel.drag=null;
+  stage.onpointerdown=event=>startWebCaptureDrag(panel,stage,event);
+  stage.onpointermove=event=>moveWebCaptureDrag(panel,stage,event);
+  stage.onpointerup=event=>finishWebCaptureDrag(panel,stage,event);
+  stage.onpointercancel=stage.onlostpointercapture=event=>{
+    if(panel.drag?.pointerId===event.pointerId){panel.drag=null;drawWebCaptureRegion(panel);}
+  };
   viewport.replaceChildren(stage);
-  viewport.scrollTop=0;
+  const ratio=previous?parseFloat(stage.style.width)/parseFloat(previous.style.width):1;
+  viewport.scrollLeft=previous?scrollLeft*ratio:0;
+  viewport.scrollTop=previous?scrollTop*ratio:0;
+  drawWebCaptureRegion(panel);
+}
+function displayWebCapturePreview(panel,detail){
+  const url=validateWebCapturePreview(detail);
+  if(detail.region!==undefined)throw Error('未收到有效的整页预览。');
+  $('figma-web-capture-output').hidden=false;
+  displayWebCapturePage(panel,detail);
   $('figma-web-capture-page-title').textContent=detail.title;
   $('figma-web-capture-page-meta').textContent=`${url.hostname} · ${detail.width} × ${detail.height} px · ${detail.totalLayers} 个图层（含外层画框）`;
-  const warnings=$('figma-web-capture-warnings');
-  const messages=Array.isArray(detail.warnings)?detail.warnings.filter(message=>typeof message==='string').slice(0,8):[];
+  displayWebCaptureWarnings('figma-web-capture-warnings',detail.warnings);
+}
+function displayWebCaptureWarnings(id,value){
+  const warnings=$(id);
+  const messages=Array.isArray(value)?value.filter(message=>typeof message==='string').slice(0,8):[];
   warnings.replaceChildren(...messages.map(message=>{const item=document.createElement('li');item.textContent=message;return item;}));
   warnings.hidden=!messages.length;
+}
+function validWebCaptureRegion(box,detail){
+  return box&&webCaptureRegionFields.every(field=>Number.isSafeInteger(box[field]))&&
+    box.x>=0&&box.y>=0&&box.width>=1&&box.height>=1&&box.x+box.width<=detail.width&&box.y+box.height<=detail.height;
+}
+function webCaptureRegionInput(field){return $('figma-web-capture-region-'+field);}
+function readWebCaptureRegionBox(detail){
+  const box=Object.fromEntries(webCaptureRegionFields.map(field=>{
+    const value=webCaptureRegionInput(field).value;
+    return [field,value.trim()?Number(value):NaN];
+  }));
+  return validWebCaptureRegion(box,detail)?box:null;
+}
+function setWebCaptureRegionBox(panel,box){
+  panel.box=box;
+  for(const field of webCaptureRegionFields)webCaptureRegionInput(field).value=box?String(box[field]):'';
+  drawWebCaptureRegion(panel);
+}
+function clearWebCaptureRegionOutput(){
+  $('figma-web-capture-region-output').hidden=true;
+  $('figma-web-capture-region-viewport').replaceChildren();
+  $('figma-web-capture-region-warnings').replaceChildren();
+}
+function resetWebCaptureRegionApproval(panel){
+  cancelWebCaptureRead(panel);
+  panel.preview=null;
+  clearWebCaptureRegionOutput();
+}
+function webCaptureDragBox({anchor,point}){
+  const width=Math.abs(anchor.x-point.x),height=Math.abs(anchor.y-point.y);
+  return width&&height?{x:Math.min(anchor.x,point.x),y:Math.min(anchor.y,point.y),width,height}:null;
+}
+function drawWebCaptureRegion(panel){
+  const {stage,outline,full}=panel;
+  if(!stage||!outline)return;
+  stage.dataset.regionMode=String(panel.regionMode&&!panel.writing);
+  const box=panel.regionMode&&full&&(panel.drag?webCaptureDragBox(panel.drag):panel.box);
+  outline.hidden=!box;
+  if(!box)return;
+  const {width,height}=full.detail,pct=(value,total)=>`${100*value/total}%`;
+  outline.dataset.approved=String(Boolean(panel.preview?.detail.region));
+  Object.assign(outline.style,{left:pct(box.x,width),top:pct(box.y,height),width:pct(box.width,width),height:pct(box.height,height)});
+}
+function renderWebCaptureRegionControls(panel){
+  const writing=Boolean(panel.writing),regionMode=panel.regionMode;
+  $('figma-web-capture-modes').hidden=!panel.full;
+  $('figma-web-capture-full-mode').setAttribute('aria-pressed',String(!regionMode));
+  $('figma-web-capture-region-mode').setAttribute('aria-pressed',String(regionMode));
+  for(const id of ['figma-web-capture-full-mode','figma-web-capture-region-mode','figma-web-capture-zoom'])$(id).disabled=writing||!panel.full;
+  $('figma-web-capture-region-form').hidden=!regionMode;
+  for(const field of webCaptureRegionFields)webCaptureRegionInput(field).disabled=writing;
+  const button=$('figma-web-capture-region-preview'),pending=Boolean(panel.read?.region);
+  button.disabled=!regionMode||!panel.box||Boolean(panel.drag)||writing||pending;
+  button.textContent=pending?'正在预览区域…':'预览区域';
+  drawWebCaptureRegion(panel);
+}
+function chooseWebCaptureMode(regionMode){
+  const panel=webCapturePanel;
+  if(!panel?.full||panel.writing||panel.regionMode===regionMode)return;
+  resetWebCaptureRegionApproval(panel);
+  panel.regionMode=regionMode;
+  panel.drag=null;
+  panel.preview=regionMode?null:panel.full;
+  webCaptureFeedback(regionMode?'框选要导入的区域。':'确认预览后导入到上方的 Figma 页面。');
+  renderWebCaptureControls();
+}
+function webCapturePoint(stage,detail,{clientX,clientY}){
+  const rect=stage.getBoundingClientRect();
+  if(rect.width<=0||rect.height<=0||!Number.isFinite(clientX)||!Number.isFinite(clientY))return null;
+  const coord=(value,offset,size,total)=>Math.min(Math.floor(total),Math.max(0,Math.round((value-offset)*total/size)));
+  return {x:coord(clientX,rect.left,rect.width,detail.width),y:coord(clientY,rect.top,rect.height,detail.height)};
+}
+function startWebCaptureDrag(panel,stage,event){
+  if(panel!==webCapturePanel||panel.stage!==stage||!panel.regionMode||!panel.full||panel.writing||event.button!==0||event.isPrimary===false)return;
+  const anchor=webCapturePoint(stage,panel.full.detail,event);
+  if(!anchor)return;
+  event.preventDefault();
+  stage.setPointerCapture?.(event.pointerId);
+  resetWebCaptureRegionApproval(panel);
+  setWebCaptureRegionBox(panel,null);
+  panel.drag={pointerId:event.pointerId,anchor,point:anchor,clientX:event.clientX,clientY:event.clientY};
+  webCaptureFeedback('');
+  renderWebCaptureControls();
+}
+function moveWebCaptureDrag(panel,stage,event){
+  const drag=panel.drag;
+  if(panel!==webCapturePanel||panel.stage!==stage||!panel.full||!drag||drag.pointerId!==event.pointerId)return;
+  const point=webCapturePoint(stage,panel.full.detail,event);
+  if(!point)return;
+  Object.assign(drag,{point,clientX:event.clientX,clientY:event.clientY});
+  drawWebCaptureRegion(panel);
+}
+function finishWebCaptureDrag(panel,stage,event){
+  if(panel!==webCapturePanel||panel.stage!==stage||!panel.full||panel.drag?.pointerId!==event.pointerId)return;
+  moveWebCaptureDrag(panel,stage,event);
+  const box=webCaptureDragBox(panel.drag);
+  panel.drag=null;
+  if(stage.hasPointerCapture?.(event.pointerId))stage.releasePointerCapture(event.pointerId);
+  setWebCaptureRegionBox(panel,box);
+  renderWebCaptureControls();
+  if(box)return previewWebCaptureRegion();
+}
+function currentWebCaptureRead(panel,read){
+  return webCapturePanel===panel&&panel.read===read&&read.key===webCaptureTargetKey(webCaptureTarget())&&$('figma-web-capture-dialog').open;
+}
+async function previewWebCaptureRegion(event){
+  event?.preventDefault();
+  const panel=webCapturePanel,full=panel?.full;
+  if(!full||!panel.regionMode||panel.writing||full.detail.expiresAt<=Date.now()||full.key!==webCaptureTargetKey(webCaptureTarget()))return;
+  const box=readWebCaptureRegionBox(full.detail);
+  if(!box){webCaptureFeedback('请输入整页预览范围内的整数坐标和尺寸。',true);return;}
+  resetWebCaptureRegionApproval(panel);
+  panel.box=box;
+  const read={key:full.key,region:box,controller:new AbortController()};
+  panel.read=read;
+  webCaptureFeedback('正在确认局部预览…');
+  renderWebCaptureControls();
+  try{
+    const detail=await api('/__local/figma/web-capture/region?'+query(),{method:'POST',
+      body:JSON.stringify({previewId:full.detail.id,region:box}),signal:AbortSignal.any([read.controller.signal,AbortSignal.timeout(25000)])});
+    if(!currentWebCaptureRead(panel,read))return;
+    validateWebCapturePreview(detail,{region:true});
+    if(detail.id===full.detail.id||detail.url!==full.detail.url||
+       detail.width!==box.width||detail.height!==box.height||!webCaptureRegionFields.every(field=>detail.region?.[field]===box[field]))
+      throw Error('收到的局部预览与所选区域不匹配，请重新预览。');
+    const viewport=$('figma-web-capture-region-viewport');
+    $('figma-web-capture-region-output').hidden=false;
+    viewport.replaceChildren(buildWebCaptureStage(detail,viewport));
+    viewport.scrollLeft=0;
+    viewport.scrollTop=0;
+    $('figma-web-capture-region-meta').textContent=`${box.width} × ${box.height} px · 将导入 ${detail.totalLayers} 个图层（含外层画框）`;
+    displayWebCaptureWarnings('figma-web-capture-region-warnings',detail.warnings);
+    panel.preview={...full,detail};
+    webCaptureFeedback('已确认所选区域，可导入到当前 Figma 页面。');
+  }catch(error){
+    if(currentWebCaptureRead(panel,read)&&error.name!=='AbortError'){
+      clearWebCaptureRegionOutput();
+      webCaptureFeedback(error.name==='TimeoutError'?'局部预览超时，请重试。':error.message,true);
+    }
+  }finally{
+    if(panel.read===read){panel.read=null;renderWebCaptureControls();}
+  }
 }
 async function openWebCapture(){
   if(typeof desktopWebCapture()?.measure!=='function'){notice('请在 Astrix 桌面客户端使用网页捕获。',true);return;}
   if(designPane!=='layers')await switchDesignPane('layers');
   if(webCapturePanel||document.querySelector?.('dialog[open]'))return;
   if(!activeWorkspaceFile()){notice('请先在设计工作区打开要导入的 Figma 稿件。',true);return;}
-  const panel={read:null,preview:null,receipt:null,writing:null};
+  const panel={read:null,full:null,preview:null,receipt:null,writing:null,regionMode:false,box:null,drag:null,stage:null,outline:null};
   webCapturePanel=panel;
   if(!await showDialog('figma-web-capture-dialog')){webCapturePanel=null;return;}
   $('figma-web-capture-url').value='';
@@ -1133,7 +1326,7 @@ async function previewWebCapture(event){
   }catch(error){webCaptureFeedback(error.message,true);renderWebCaptureControls();return;}
   const read={id:crypto.randomUUID(),desktop,controller:new AbortController(),key:webCaptureTargetKey(target),measuring:false};
   panel.read=read;
-  const isCurrent=()=>webCapturePanel===panel&&panel.read===read&&read.key===webCaptureTargetKey(webCaptureTarget())&&$('figma-web-capture-dialog').open;
+  const isCurrent=()=>currentWebCaptureRead(panel,read);
   webCaptureFeedback('正在读取网页布局…');
   renderWebCaptureControls();
   try{
@@ -1151,8 +1344,8 @@ async function previewWebCapture(event){
     const detail=await api('/__local/figma/web-capture/preview?'+query(),{method:'POST',body:JSON.stringify({capture,target}),
       signal:AbortSignal.any([read.controller.signal,AbortSignal.timeout(25000)])});
     if(!isCurrent())return;
-    displayWebCapturePreview(detail);
-    panel.preview={detail,target,key:read.key};
+    displayWebCapturePreview(panel,detail);
+    panel.preview=panel.full={detail,target,key:read.key};
     webCaptureFeedback('确认预览后导入到上方的 Figma 页面。');
   }catch(error){
     if(isCurrent()&&error.name!=='AbortError'){
@@ -1173,7 +1366,8 @@ function verifiedWebCaptureReceipt(value,preview){
 }
 async function importWebCapture(){
   const panel=webCapturePanel,preview=panel?.preview;
-  if(!preview||panel.writing||preview.key!==webCaptureTargetKey(webCaptureTarget())||preview.detail.expiresAt<=Date.now())return;
+  if(!preview||panel.writing||panel.regionMode!==Boolean(preview.detail.region)||
+     preview.key!==webCaptureTargetKey(webCaptureTarget())||preview.detail.expiresAt<=Date.now())return;
   panel.preview=null;
   panel.writing={key:preview.key,pageName:preview.detail.pageName};
   webCaptureFeedback('正在写入 Figma，等待图层回执…');
@@ -1192,11 +1386,32 @@ async function importWebCapture(){
       webCaptureFeedback(detail+'请先到原稿核对是否已生成画框，再重新预览。',true);
     }
   }finally{
-    if(panel===webCapturePanel){panel.writing=null;renderWebCaptureControls();}
+    if(panel===webCapturePanel){panel.writing=null;clearWebCapturePreview(panel);renderWebCaptureControls();}
   }
 }
 $('open-web-capture').onclick=openWebCapture;
 $('figma-web-capture-form').onsubmit=previewWebCapture;
+$('figma-web-capture-full-mode').onclick=()=>chooseWebCaptureMode(false);
+$('figma-web-capture-region-mode').onclick=()=>chooseWebCaptureMode(true);
+$('figma-web-capture-zoom').onchange=()=>{
+  const panel=webCapturePanel;
+  if(panel?.full&&!panel.writing){displayWebCapturePage(panel,panel.full.detail);renderWebCaptureControls();}
+};
+$('figma-web-capture-viewport').onscroll=()=>{
+  const panel=webCapturePanel;
+  if(panel?.drag)moveWebCaptureDrag(panel,panel.stage,panel.drag);
+};
+$('figma-web-capture-region-form').oninput=()=>{
+  const panel=webCapturePanel;
+  if(!panel?.full||!panel.regionMode||panel.writing)return;
+  resetWebCaptureRegionApproval(panel);
+  panel.drag=null;
+  panel.box=readWebCaptureRegionBox(panel.full.detail);
+  const complete=webCaptureRegionFields.every(field=>webCaptureRegionInput(field).value.trim());
+  webCaptureFeedback(complete&&!panel.box?'坐标或尺寸超出整页预览范围。':'',complete&&!panel.box);
+  renderWebCaptureControls();
+};
+$('figma-web-capture-region-form').onsubmit=previewWebCaptureRegion;
 for(const id of ['figma-web-capture-url','figma-web-capture-width'])$(id).oninput=()=>{
   const panel=webCapturePanel;
   if(!panel||panel.writing)return;

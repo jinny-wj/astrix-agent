@@ -235,6 +235,10 @@ export function normalizeLayoutNodes(values){
       if(type==='TEXT')throw fail('文字图层无法设置圆角');
       node.cornerRadius=number(value.cornerRadius,'圆角',0,10000);
     }
+    if(value.clipsContent!==undefined){
+      if(type!=='FRAME'||typeof value.clipsContent!=='boolean')throw fail('只有画框可裁剪内部内容');
+      node.clipsContent=value.clipsContent;
+    }
     if(type==='TEXT'){
       if(typeof value.characters!=='string'||value.characters.length>2000||value.characters.includes('\0'))throw fail('文字内容无效或过长');
       node.characters=value.characters;
@@ -367,6 +371,9 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       }
       if(input.placement==='after-content'&&!command.parentId)command.placement=input.placement;
       command.nodes=normalizeLayoutNodes(input.nodes);
+      if(command.nodes.some(node=>node.clipsContent!==undefined)&&session.selection.supportsLayoutClipping!==true){
+        throw fail('请在当前 Figma 稿件重新运行最新版 Astrix Bridge，再导入网页选区',409);
+      }
     }
     if(type==='create-frame'||type==='create-text'){
       command.name=input.name===undefined?'Astrix '+(type==='create-frame'?'Frame':'Text'):string(input.name,'名称');
@@ -447,7 +454,13 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       const nodes=result.data?.content?.nodes;
       if(!Array.isArray(nodes)||nodes.length!==record.command.nodes.length||result.changedNodeIds.length!==nodes.length||
         result.nodeId!==nodes[0]?.id||new Set(result.changedNodeIds).size!==nodes.length||
-        nodes.some((node,index)=>!node||typeof node.id!=='string'||node.id!==result.changedNodeIds[index]||node.type!==record.command.nodes[index].type)){
+        nodes.some((node,index)=>{
+          const expected=record.command.nodes[index];
+          return !node||typeof node.id!=='string'||node.id!==result.changedNodeIds[index]||node.type!==expected.type||
+            (expected.clipsContent!==undefined&&node.clipsContent!==expected.clipsContent)||
+            (expected.clipsContent===true&&!['width','height'].every(field=>
+              Number.isFinite(node[field])&&Math.abs(node[field]-expected[field])<=0.02));
+        })){
         throw fail('布局回执缺少已创建的真实图层',409);
       }
     }

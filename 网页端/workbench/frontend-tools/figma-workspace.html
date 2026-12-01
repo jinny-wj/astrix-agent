@@ -115,8 +115,32 @@
   <p id="figma-web-capture-target" class="web-capture-target"></p>
   <section id="figma-web-capture-output" aria-label="网页图层预览" hidden>
     <div class="web-capture-preview-title"><strong id="figma-web-capture-page-title"></strong><span id="figma-web-capture-page-meta"></span></div>
+    <div id="figma-web-capture-modes" class="web-capture-modes">
+      <div role="group" aria-label="导入范围">
+        <button id="figma-web-capture-full-mode" type="button" aria-pressed="true">整页</button>
+        <button id="figma-web-capture-region-mode" type="button" aria-pressed="false">框选区域</button>
+      </div>
+      <select id="figma-web-capture-zoom" aria-label="网页预览缩放">
+        <option value="fit">适合宽度</option><option value="1">100%</option><option value="1.5">150%</option><option value="2">200%</option>
+      </select>
+    </div>
+    <form id="figma-web-capture-region-form" aria-label="框选坐标和尺寸" hidden>
+      <p>在下面的整页预览上拖选，或输入原始网页的像素坐标和尺寸。</p>
+      <div class="web-capture-region-fields">
+        <label>左 X<input id="figma-web-capture-region-x" type="number" min="0" step="1" required></label>
+        <label>顶 Y<input id="figma-web-capture-region-y" type="number" min="0" step="1" required></label>
+        <label>宽度<input id="figma-web-capture-region-width" type="number" min="1" step="1" required></label>
+        <label>高度<input id="figma-web-capture-region-height" type="number" min="1" step="1" required></label>
+        <button id="figma-web-capture-region-preview" type="submit">预览区域</button>
+      </div>
+    </form>
     <div id="figma-web-capture-viewport" tabindex="0" aria-label="可滚动的图层预览"></div>
     <ul id="figma-web-capture-warnings" hidden></ul>
+    <section id="figma-web-capture-region-output" class="web-capture-region-output" aria-label="局部图层预览" hidden>
+      <div class="web-capture-preview-title"><strong>局部图层预览</strong><span id="figma-web-capture-region-meta"></span></div>
+      <div id="figma-web-capture-region-viewport" tabindex="0" aria-label="可滚动的局部图层预览"></div>
+      <ul id="figma-web-capture-region-warnings" hidden></ul>
+    </section>
   </section>
   <div class="web-capture-actions">
     <button id="figma-web-capture-import" class="primary" type="button" disabled>导入当前 Figma 页面</button>

@@ -22,10 +22,16 @@ const source=readFileSync(new URL('../../../网页端/workbench/frontend-tools/f
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
 function fixture({embedded=false,holdCancel=false}={}){
-  const elements=new Map(),listeners=new Map(),measures=[],cancelled=[],cancelAcks=[],reads=[],writes=[],commands=[];
+  const elements=new Map(),listeners=new Map(),measures=[],cancelled=[],cancelAcks=[],reads=[],regions=[],writes=[],commands=[];
   function createElement(tag){
     const element={tag,textContent:'',value:'',style:{},dataset:{},children:[],clientWidth:642,
       append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;},
+      getBoundingClientRect(){
+        const viewport=get('figma-web-capture-viewport');
+        return {left:100-(viewport.scrollLeft||0),top:100-(viewport.scrollTop||0),
+          width:parseFloat(this.style.width),height:parseFloat(this.style.height)};
+      },
+      setPointerCapture(id){this.captured=id;},hasPointerCapture(id){return this.captured===id;},releasePointerCapture(){this.captured=null;},
       get innerHTML(){throw Error('Preview must use DOM nodes');},set innerHTML(_){throw Error('Preview must use DOM nodes');},
       setAttribute(){},classList:{toggle(){}},showModal(){this.open=true;},close(){this.open=false;this.onclose?.();}};
     return element;
@@ -56,6 +62,7 @@ function fixture({embedded=false,holdCancel=false}={}){
       const route=new URL(url,location);
       assert.equal(route.searchParams.get('projectId'),projectId);
       const queue=route.pathname==='/__local/figma/web-capture/preview'?reads:
+        route.pathname==='/__local/figma/web-capture/region'?regions:
         route.pathname==='/__local/figma/web-capture/import'?writes:null;
       if(queue){
         assert.equal(options.method,'POST');
@@ -74,7 +81,8 @@ function fixture({embedded=false,holdCancel=false}={}){
   };
   runInNewContext(source.slice(0,source.indexOf('new ResizeObserver'))+`
 state.ready=true;
-setTargetURL('https://www.figma.com/design/${fileKey}');
+globalThis.openFile=key=>setTargetURL('https://www.figma.com/design/'+key);
+openFile('${fileKey}');
 globalThis.bridgePage=(pageId,ids=[])=>{
   state.online=true;
   state.sessionId='${sessionId}';
@@ -98,7 +106,8 @@ globalThis.nativePage=(readOnly=false)=>{
     else await get('open-web-capture').onclick();
     get('figma-web-capture-url').value='https://example.com/start';
   };
-  return {get,measures,cancelled,cancelAcks,reads,writes,commands,open,bridgePage:scope.bridgePage,nativePage:scope.nativePage,
+  return {get,measures,cancelled,cancelAcks,reads,regions,writes,commands,open,
+    bridgePage:scope.bridgePage,nativePage:scope.nativePage,openFile:scope.openFile,
     submit:()=>get('figma-web-capture-form').onsubmit({preventDefault(){}}),
     import:()=>get('figma-web-capture-import').onclick()};
 }
@@ -207,4 +216,106 @@ test('requires a verified writable native context and does not retry an unmatche
   assert.equal(f.get('figma-web-capture-locate').hidden,true);
   assert.equal(f.get('figma-web-capture-import').disabled,true);
   assert.match(f.get('figma-web-capture-feedback').textContent,/先到原稿核对/);
+});
+
+async function openFullPreview(f){
+  await f.open();
+  const loading=f.submit();
+  f.measures[0].reply(capture);
+  await tick();
+  f.reads[0].reply(preview());
+  await loading;
+}
+
+function regionPreview(region,overrides={}){
+  return preview({id:'region-approved',region,width:region.width,height:region.height,totalLayers:2,
+    nodes:[{type:'RECTANGLE',name:'Selected block',x:0,y:0,width:region.width,height:region.height,fill:'#2467e8'}],...overrides});
+}
+
+test('dragging on a zoomed and scrolled preview submits original CSS pixels and imports only the approved crop',async()=>{
+  const f=fixture();
+  await openFullPreview(f);
+  f.get('figma-web-capture-region-mode').onclick();
+  assert.equal(f.get('figma-web-capture-import').disabled,true);
+  const viewport=f.get('figma-web-capture-viewport'),zoom=f.get('figma-web-capture-zoom');
+  zoom.value='2';zoom.onchange();
+  viewport.scrollTop=490;
+  viewport.scrollLeft=200;
+  const stage=viewport.children[0],outline=stage.children.at(-1);
+  assert.equal(stage.style.width,'2560px');
+  const pointer=(clientX,clientY)=>({clientX,clientY,button:0,pointerId:1,isPrimary:true,preventDefault(){}});
+  stage.onpointerdown(pointer(240,230));
+  viewport.scrollTop=500;
+  viewport.onscroll();
+  stage.onpointermove(pointer(160,140));
+  assert.equal(outline.hidden,false);
+  assert.equal(outline.style.left,'10.15625%');
+  const pending=stage.onpointerup(pointer(160,140));
+  const region={x:130,y:270,width:40,height:40};
+  assert.deepEqual(f.regions[0].body,{previewId:'approved-preview',region});
+  assert.equal(f.get('figma-web-capture-import').disabled,true);
+  await f.import();
+  assert.equal(f.writes.length,0);
+
+  f.regions[0].reply(regionPreview(region));
+  await pending;
+  assert.equal(outline.dataset.approved,'true');
+  assert.equal(f.get('figma-web-capture-region-output').hidden,false);
+  assert.match(f.get('figma-web-capture-region-meta').textContent,/40 × 40 px.*2 个图层/);
+  assert.equal(f.get('figma-web-capture-region-viewport').children[0].children[0].style.width,'40px');
+  const writing=f.import();
+  f.get('figma-web-capture-full-mode').onclick();
+  await f.import();
+  assert.deepEqual(f.writes.map(write=>write.body),[{previewId:'region-approved'}]);
+  assert.equal(f.get('figma-web-capture-region-x').disabled,true);
+  f.writes[0].reply({...receipt,nodes:[receipt.nodes[0],{id:'9:2',name:'Selected block',type:'RECTANGLE'}]});
+  await writing;
+  assert.match(f.get('figma-web-capture-feedback').textContent,/Figma 已确认.*2 个图层/);
+  assert.equal(f.get('figma-web-capture-import').disabled,true);
+});
+
+test('numeric regions retain the full preview when switching modes and reject stale or mismatched results',async()=>{
+  const f=fixture();
+  await openFullPreview(f);
+  const regionMode=f.get('figma-web-capture-region-mode');
+  const fullMode=f.get('figma-web-capture-full-mode');
+  const form=f.get('figma-web-capture-region-form');
+  const setBox=box=>{
+    for(const [key,value] of Object.entries(box))f.get(`figma-web-capture-region-${key}`).value=String(value);
+    form.oninput();
+  };
+  const submitBox=()=>form.onsubmit({preventDefault(){}});
+  regionMode.onclick();
+  setBox({x:1280,y:0,width:1,height:1});
+  assert.equal(f.get('figma-web-capture-region-preview').disabled,true);
+  await submitBox();
+  assert.equal(f.regions.length,0);
+
+  const region={x:0,y:0,width:1,height:1};
+  setBox(region);
+  const stale=submitBox();
+  assert.deepEqual(f.regions[0].body,{previewId:'approved-preview',region});
+  fullMode.onclick();
+  assert.equal(f.regions[0].signal.aborted,true);
+  assert.equal(f.get('figma-web-capture-import').disabled,false);
+  f.regions[0].reply(regionPreview(region));
+  await stale;
+  assert.equal(f.get('figma-web-capture-region-output').hidden,true);
+
+  regionMode.onclick();
+  const wrong=submitBox();
+  assert.deepEqual(f.regions[1].body,{previewId:'approved-preview',region});
+  f.regions[1].reply(regionPreview({...region,y:1}));
+  await wrong;
+  assert.match(f.get('figma-web-capture-feedback').textContent,/不匹配/);
+  assert.equal(f.get('figma-web-capture-import').disabled,true);
+
+  const switched=submitBox();
+  f.openFile('NextCaptureFile456');
+  assert.equal(f.regions[2].signal.aborted,true);
+  f.regions[2].reply(regionPreview(region));
+  await switched;
+  assert.equal(f.get('figma-web-capture-output').hidden,true);
+  assert.equal(f.get('figma-web-capture-region-x').value,'');
+  assert.equal(f.get('figma-web-capture-import').disabled,true);
 });

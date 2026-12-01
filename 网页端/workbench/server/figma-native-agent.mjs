@@ -151,12 +151,12 @@ function describeIncompleteBatch({status,updates,unconfirmed}){
 export function createFigmaNativeAgent({workspaceService,mcp}){
   const cached=new Map();
 
-  async function inspect(projectId,nodeId,signal,{resolveNode,previewOnly=false}={}){
+  async function inspect(projectId,nodeId,signal,{resolveNode,previewOnly=false,fresh=false}={}){
     const binding=canvasTarget(await workspaceService.get(projectId));
     if(!binding||binding.id!==nodeId)return null;
     const key=JSON.stringify([binding.projectId,binding.fileKey,nodeId]);
     const previous=cached.get(key);
-    if(!previewOnly&&previous&&previous.expires>Date.now())return previous.context;
+    if(!fresh&&!previewOnly&&previous&&previous.expires>Date.now())return previous.context;
     let node,writeMessage;
     if(previewOnly){
       node=await resolveNode?.(binding,nodeId);

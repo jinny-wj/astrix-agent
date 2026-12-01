@@ -59,6 +59,16 @@ test('a verified Figma canvas link locks one node and verifies the change from t
   assert.equal(writes.length,1);
 });
 
+test('explicit revalidation skips the live Figma node cache',async()=>{
+  const f=fixture();
+  assert.equal((await f.agent.inspect(1,'1:2')).nodes[0].name,'验收文字');
+  f.node.name='重新读取的名称';
+  assert.equal((await f.agent.inspect(1,'1:2')).nodes[0].name,'验收文字');
+  assert.equal((await f.agent.inspect(1,'1:2',undefined,{fresh:true})).nodes[0].name,'重新读取的名称');
+  assert.equal((await f.agent.inspect(1,'1:2')).nodes[0].name,'重新读取的名称');
+  assert.equal(f.requests.length,2);
+});
+
 test('native chat reads and writes the branch even when its main file has the same node ID',async()=>{
   const main=fixture(),branch=fixture();
   const url='https://www.figma.com/design/MainFileKey123/branch/BranchFileKey456/Review?node-id=1-2';

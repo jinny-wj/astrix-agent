@@ -39,6 +39,7 @@ const layerProperties = {
   stroke: {...string(7, 9), description: '#RRGGBB or #RRGGBBAA'},
   strokeWidth: number(0.01, 1000),
   cornerRadius: number(0, 10000),
+  clipsContent: {type: 'boolean', description: 'Clip the content to the bounds of this FRAME'},
   text: string(0, 12000), fontSize: number(1, 1000),
   fontFamily: string(1, 80), fontStyle: string(1, 80),
   layout: choice('horizontal', 'vertical'),
@@ -87,6 +88,9 @@ function validate(value, schema, path) {
       valid = Number.isFinite(value) && (schema.type !== 'integer' || Number.isInteger(value)) &&
         value >= schema.minimum && value <= schema.maximum;
       break;
+    case 'boolean':
+      valid = typeof value === 'boolean';
+      break;
     case 'string':
       valid = typeof value === 'string' && (schema.enum ? schema.enum.includes(value) :
         value.length >= schema.minLength && value.length <= schema.maxLength);
@@ -126,7 +130,7 @@ function toPlan(args, target) {
   const childIndexes = args.nodes.map(() => []);
   const levels = [];
   const nodes = args.nodes.map((node, index) => {
-    const {type, parentIndex, name, x, y, width, height, rotation, opacity, fill, stroke, strokeWidth, cornerRadius,
+    const {type, parentIndex, name, x, y, width, height, rotation, opacity, fill, stroke, strokeWidth, cornerRadius, clipsContent,
       text, fontSize, fontFamily, fontStyle, layout, gap, padding, horizontalSizing, verticalSizing, align,
       pointCount, path, componentIndex, componentKey, variantProperties, booleanOperation} = node;
     const parent = parentIndex === undefined ? undefined : args.nodes[parentIndex];
@@ -145,6 +149,7 @@ function toPlan(args, target) {
     if (type === 'TEXT' ? text === undefined : [text, fontSize, fontFamily, fontStyle].some(value => value !== undefined)) {
       throw fail('文字内容和排版属性仅适用于 TEXT：' + name);
     }
+    if (clipsContent !== undefined && type !== 'FRAME') throw fail('只有画框可裁剪内部内容：' + name);
     if ((fill !== undefined && (!paintTypes.has(type) || (fill !== 'none' && !hexPattern.test(fill)))) ||
       (stroke !== undefined && (!paintTypes.has(type) || !hexPattern.test(stroke))) ||
       (strokeWidth !== undefined && stroke === undefined) ||
@@ -198,7 +203,7 @@ function toPlan(args, target) {
     if (path) options.vectorPaths = [{windingRule: 'NONZERO', data: vectorPath(path)}];
     if (type === 'LINE' && width !== undefined) options.height = 0;
     if (variantProperties) options.props = Object.fromEntries(variantProperties.map(prop => [prop.name, prop.value]));
-    return {type, method: type === 'BOOLEAN_OPERATION' ? (booleanOperation ?? 'UNION').toLowerCase() : methods[type], options, parentIndex, componentIndex, componentKey};
+    return {type, method: type === 'BOOLEAN_OPERATION' ? (booleanOperation ?? 'UNION').toLowerCase() : methods[type], options, parentIndex, componentIndex, componentKey, clipsContent};
   });
   for (const [index, children] of childIndexes.entries()) {
     const {type, options} = nodes[index];
@@ -269,6 +274,7 @@ roots.forEach((index, rootIndex) => {
 });
 await $fig.done();
 for (const [index, entry] of input.nodes.entries()) {
+  if (entry.clipsContent !== undefined) plans[index].node.clipsContent = entry.clipsContent;
   if (entry.type !== 'COMPONENT_SET') continue;
   const set = plans[index].node;
   const children = set.children;
@@ -281,10 +287,11 @@ for (const [index, entry] of input.nodes.entries()) {
   });
   set.resize(24 + cols * (width + 24), 24 + Math.ceil(children.length / cols) * (height + 24));
 }
-return {rootParentId:destination.id,nodes: plans.map(plan => {
+return {rootParentId:destination.id,nodes: plans.map((plan, index) => {
   const node = plan.node;
   if (!node) throw Error('Figma 未返回所有新图层');
-  return {id:node.id,type:node.type,name:node.name,parentId:node.parent?.id,width:node.width,height:node.height};
+  return {id:node.id,type:node.type,name:node.name,parentId:node.parent?.id,width:node.width,height:node.height,
+    ...(input.nodes[index].clipsContent !== undefined && {clipsContent:node.clipsContent})};
 })};
 `;
 }
@@ -306,6 +313,9 @@ export function prepareFigmaLayout(args, target) {
           const planned = plan.nodes[index];
           const parentId = planned.parentIndex === undefined ? plan.parentId : nodes[planned.parentIndex]?.id;
           return idPattern.test(node?.id || '') && node.type === planned.type && node.name === planned.options.name &&
+            (planned.clipsContent === undefined || node.clipsContent === planned.clipsContent) &&
+            (planned.clipsContent !== true || ['width','height'].every(field=>
+              planned.options[field]===undefined||Math.abs(node[field]-planned.options[field])<=0.02)) &&
             (node.type === 'PAGE' ? typeof node.parentId === 'string' : node.parentId === parentId);
         })) throw fail('Figma 未确认完整布局已创建，请先核对原稿');
       return {nodes};

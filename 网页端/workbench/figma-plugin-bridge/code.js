@@ -210,6 +210,7 @@ function selectionSnapshot({documentChanged = false} = {}) {
     nodes: selected.slice(0,100).map(serializeSelectedNode),
     totalSelectedNodes: selected.length,
     selectionTruncated: selected.length>100,
+    supportsLayoutClipping: true,
   }
   // Figma can emit a native selection event after a command has already
   // published its new selection. Only actual context changes and writes
@@ -1346,6 +1347,9 @@ function validateLayoutNodes(nodes) {
       if (node.type === 'TEXT') throw new Error('文本图层不支持圆角')
       requireLayoutNumber(node.cornerRadius, 0, 10000)
     }
+    if (node.clipsContent !== undefined && (node.type !== 'FRAME' || typeof node.clipsContent !== 'boolean')) {
+      throw new Error('只有画框可裁剪内部内容')
+    }
     if (node.type === 'TEXT') {
       if (typeof node.characters !== 'string' || node.characters.length > 2000 || node.characters.includes('\0')) {
         throw new Error('布局文本无效或超过 2000 字符')
@@ -1415,6 +1419,10 @@ function configureLayoutNode(node, spec, font) {
   node.name = spec.name
   if (spec.fill) node.fills = [solidPaint(spec.fill)]
   if (spec.cornerRadius !== undefined) node.cornerRadius = spec.cornerRadius
+  if (spec.clipsContent !== undefined) {
+    node.clipsContent = spec.clipsContent
+    if (node.clipsContent !== spec.clipsContent) throw new Error('Figma 未应用画框裁剪')
+  }
 }
 
 function placeLayoutNode(node, parent, spec, absolute = false) {
@@ -1491,7 +1499,8 @@ async function applyCreateLayout(command) {
       format: 'CONTEXT',
       mimeType: 'application/json',
       encoding: 'json',
-      content: { nodes: nodes.map(({ id, name, type }) => ({ id, name, type })) },
+      content: { nodes: nodes.map(({ id, name, type, clipsContent, width, height }, index) => ({ id, name, type,
+        ...(specs[index].clipsContent !== undefined && { clipsContent, width, height }) })) },
     },
   })
 }

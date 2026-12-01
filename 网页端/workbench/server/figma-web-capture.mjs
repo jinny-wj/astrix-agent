@@ -20,17 +20,17 @@ function paint(value) {
   return value.toLowerCase();
 }
 
-function captureLayout(value) {
+function captureLayout(value, { region = false } = {}) {
   let url;
   try { url = new URL(value?.url); } catch { throw fail('网页预览缺少有效的网址'); }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href.length > 2048) {
     throw fail('网页预览缺少有效的网址');
   }
   const title = (typeof value.title === 'string' ? value.title.trim().replace(/\0/g, '') : '').slice(0, 130) || url.hostname.slice(0, 130);
-  const width = finite(value.width, 320, 1920);
+  const width = finite(value.width, region ? 1 : 320, 1920);
   const height = finite(value.height, 1, 12000);
   const fill = value.fill === undefined ? '#ffffff' : paint(value.fill);
-  const flat = [{ type: 'FRAME', name: '网页 · ' + title, width, height, fill }];
+  const flat = [{ type: 'FRAME', name: '网页 · ' + title, width, height, fill, ...(region && { clipsContent: true }) }];
   let characters = 0;
   function layers(nodes, parentIndex, depth) {
     if (!Array.isArray(nodes) || depth > 7 || nodes.length > maxLayers - flat.length) throw fail('网页预览超出可导入的图层范围');
@@ -58,7 +58,7 @@ function captureLayout(value) {
       } else if (node.cornerRadius !== undefined) {
         properties.cornerRadius = finite(node.cornerRadius, 0, 10000);
       }
-      const index = flat.push({ ...properties, parentIndex }) - 1;
+      const index = flat.push({ ...properties, parentIndex, ...(region && type === 'FRAME' && { clipsContent: false }) }) - 1;
       if (node.children !== undefined && (!Array.isArray(node.children) || (node.children.length && type !== 'FRAME'))) {
         throw fail('网页预览的图层层级无效');
       }
@@ -71,6 +71,34 @@ function captureLayout(value) {
     ? value.warnings.filter(warning => typeof warning === 'string').slice(0, 8).map(warning => warning.slice(0, 200))
     : [];
   return { url: url.href, title, width, height, fill, nodes, warnings, flat };
+}
+
+function captureRegion(bounds, page) {
+  if (!bounds || typeof bounds !== 'object' || Array.isArray(bounds) ||
+    Object.keys(bounds).length !== 4 || !['x', 'y', 'width', 'height'].every(key => Object.hasOwn(bounds, key) && Number.isSafeInteger(bounds[key]))) {
+    throw fail('请以整数像素指定框选区域');
+  }
+  const { x, y, width, height } = bounds;
+  const right = x + width, bottom = y + height;
+  if (x < 0 || y < 0 || width < 1 || height < 1 || right > page.width || bottom > page.height) {
+    throw fail('框选区域须在原始网页预览内');
+  }
+  function inside(nodes, parentX, parentY, topLevel) {
+    return nodes.flatMap(node => {
+      const { x: localX, y: localY, children: descendants, ...properties } = node;
+      const left = parentX + localX, top = parentY + localY;
+      const intersects = left < right && left + node.width > x && top < bottom && top + node.height > y;
+      const children = descendants ? inside(descendants, left, top, false) : [];
+      if (!intersects && !children.length) return [];
+      return [{
+        ...properties,
+        x: topLevel ? left - x : localX,
+        y: topLevel ? top - y : localY,
+        ...(children.length && { children }),
+      }];
+    });
+  }
+  return { bounds: { x, y, width, height }, nodes: inside(page.nodes, 0, 0, true) };
 }
 
 function bridgePaint(value) {
@@ -87,7 +115,7 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
       !['bridge', 'native-link'].includes(target.source)) throw fail('请先连接要导入的 Figma 页面', 409);
   }
 
-  async function verifyTarget(projectId, target, signal) {
+  async function verifyTarget(projectId, target, signal, { fresh = false } = {}) {
     checkTarget(projectId, target);
     signal?.throwIfAborted();
     if (target.source === 'bridge') {
@@ -97,7 +125,7 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
     }
     const targetId = target.targetKind === 'page' ? target.pageId : target.targetNodeIds?.[0];
     if (!nativeAgent || !nodePattern.test(targetId || '')) throw fail('无法核对当前 Figma 页面，请重新选中页面或图层', 409);
-    const verified = await nativeAgent.inspect(projectId, targetId, signal);
+    const verified = await nativeAgent.inspect(projectId, targetId, signal, { fresh });
     if (!verified || verified.readOnly || verified.fileKey !== target.fileKey || verified.pageId !== target.pageId ||
       verified.targetKind !== target.targetKind || (verified.targetKind === 'selection' && verified.targetNodeIds[0] !== targetId)) {
       throw fail('Figma 稿件、页面或选区已变更，请重新预览', 409);
@@ -107,8 +135,21 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
 
   function sweep() {
     for (const [id, entry] of previews) {
-      if (entry.state !== 'writing' && entry.preview.expiresAt <= Date.now()) previews.delete(id);
+      if (entry.submission.state !== 'writing' && entry.preview.expiresAt <= Date.now()) previews.delete(id);
     }
+  }
+
+  function savePreview({ projectId, target, flat, content, submission, expiresAt, sourceId }) {
+    sweep();
+    if (previews.size >= maxPreviews) {
+      const removable = [...previews].find(([id, entry]) => id !== sourceId && entry.submission.state !== 'writing');
+      if (!removable) throw fail('当前有网页导入正在写入，请稍候', 429);
+      previews.delete(removable[0]);
+    }
+    const id = randomUUID();
+    const record = { id, ...content, pageName: target.pageName || '当前页面', totalLayers: flat.length, expiresAt };
+    previews.set(id, { projectId, target, flat, preview: record, submission });
+    return record;
   }
 
   async function preview(projectId, body, signal) {
@@ -117,38 +158,63 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
     const { flat, ...content } = captureLayout(capture);
     const verified = await verifyTarget(projectId, target, signal);
     signal?.throwIfAborted();
+    return savePreview({ projectId, target: verified, flat, content, submission: { state: 'ready' }, expiresAt: Date.now() + previewTTL });
+  }
+
+  function requirePreview(projectId, id) {
     sweep();
-    if (previews.size >= maxPreviews) {
-      const removable = [...previews].find(([, entry]) => entry.state !== 'writing');
-      if (!removable) throw fail('当前有网页导入正在写入，请稍候', 429);
-      previews.delete(removable[0]);
-    }
-    const id = randomUUID();
-    const record = { id, ...content, pageName: verified.pageName || '当前页面', totalLayers: flat.length, expiresAt: Date.now() + previewTTL };
-    previews.set(id, { projectId, target: verified, flat, preview: record, state: 'ready' });
-    return record;
+    const entry = previews.get(id);
+    if (!entry || projectId !== entry.projectId || entry.preview.expiresAt <= Date.now())
+      throw fail('网页预览已过期或不属于当前项目，请重新预览', 404);
+    return entry;
+  }
+
+  function checkUnsubmitted(entry) {
+    if (entry.submission.state !== 'ready') throw fail('该网页预览已提交，请先核对 Figma 当前页面', 409);
+  }
+
+  async function region(projectId, body, signal) {
+    const id = body?.previewId;
+    const original = requirePreview(projectId, id);
+    checkUnsubmitted(original);
+    if (original.preview.region) throw fail('请使用原始整页预览重新框选', 409);
+    const { bounds, nodes } = captureRegion(body?.region, original.preview);
+    const { flat, ...content } = captureLayout({ ...original.preview, width: bounds.width, height: bounds.height, nodes }, { region: true });
+    const target = await verifyTarget(projectId, original.target, signal, { fresh: true });
+    signal?.throwIfAborted();
+    checkUnsubmitted(requirePreview(projectId, id));
+    return savePreview({
+      projectId, target, flat, content: { ...content, region: bounds }, submission: original.submission,
+      expiresAt: original.preview.expiresAt, sourceId: id,
+    });
   }
 
   async function importPreview(projectId, body, signal) {
-    sweep();
-    const id = typeof body?.previewId === 'string' ? body.previewId : '';
-    const entry = previews.get(id);
-    if (!entry || projectId !== entry.projectId) throw fail('网页预览已过期或不属于当前项目，请重新预览', 404);
+    const entry = requirePreview(projectId, body?.previewId);
     if (entry.receipt) {
       const binding = await workspaceService.get(projectId);
       if (binding.fileKey !== entry.receipt.fileKey) throw fail('Figma 稿件已变更，原导入回执属于另一个稿件', 409);
       return entry.receipt;
     }
-    if (entry.state !== 'ready') throw fail('该预览已提交，请先核对 Figma 当前页面', 409);
-    entry.state = 'writing';
+    checkUnsubmitted(entry);
+    signal?.throwIfAborted();
+    entry.submission.state = 'writing';
+    let dispatched = false;
+    const beforeWrite = () => {
+      signal?.throwIfAborted();
+      if (entry.preview.expiresAt <= Date.now()) throw fail('网页预览已过期，请重新预览', 404);
+      dispatched = true;
+    };
     try {
-      const target = await verifyTarget(projectId, entry.target, signal);
+      const target = await verifyTarget(projectId, entry.target, signal, { fresh: true });
       const operationSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000);
       let nodes;
       if (target.source === 'bridge') {
         const layout = entry.flat.map(({ text, fill, ...node }) => ({ ...node,
-          ...(fill && { fill: bridgePaint(fill) }), ...(text !== undefined && { characters: text }),
+          ...(fill ? { fill: bridgePaint(fill) } : node.type === 'FRAME' && { fill: { r: 0, g: 0, b: 0, a: 0 } }),
+          ...(text !== undefined && { characters: text }),
         }));
+        beforeWrite();
         const reply = await bridge.execute({ ...target, type: 'create-layout', nodes: layout, placement: 'after-content', signal: operationSignal });
         const actual = reply?.result;
         if (!reply?.ok || actual?.fileKey !== target.fileKey || actual.sessionId !== target.sessionId) {
@@ -163,6 +229,7 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
         const layout = entry.flat.map(({ fontWeight, ...node }) => ({ ...node,
           ...(fontWeight && { fontStyle: fontStyles[fontWeight] }),
         }));
+        beforeWrite();
         const reply = await scope.call('figma_create_layout', { destination: 'page', nodes: layout });
         if (!reply.acknowledged || reply.fileKey !== target.fileKey) throw fail('Figma 未确认网页导入，请核对原稿', 409);
         nodes = reply.data?.nodes;
@@ -175,9 +242,11 @@ export function createFigmaWebCapture({ workspaceService, bridge, nativeAgent })
         rootId: nodes[0].id, nodes: nodes.map(({ id, name, type }) => ({ id, name, type })) };
       return entry.receipt;
     } finally {
-      entry.state = 'submitted';
+      // Once dispatched, a disconnect may hide a real Figma write. Only
+      // cancellation before that point leaves the group safe to retry.
+      entry.submission.state = !dispatched && signal?.aborted ? 'ready' : 'submitted';
     }
   }
 
-  return { preview, importPreview };
+  return { preview, region, importPreview };
 }

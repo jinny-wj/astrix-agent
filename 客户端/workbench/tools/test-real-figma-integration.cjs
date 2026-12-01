@@ -7,7 +7,8 @@ const {app}=require('electron');
 const fs=require('node:fs/promises'),path=require('node:path');
 const root=path.resolve(__dirname,'..'),port=4361,origin='http://127.0.0.1:'+port;
 const checkDesignPanelsOnly=process.argv.includes('--design-panels');
-const checkPublicWebCapture=process.argv.includes('--web-capture');
+const checkWebCaptureRegion=process.argv.includes('--web-capture-region');
+const checkPublicWebCapture=checkWebCaptureRegion||process.argv.includes('--web-capture');
 process.env.M0_LOCAL_PROFILE='real-figma-integration';process.env.M0_LOCAL_PORT=String(port);
 process.env.M0_LOCAL_DATA_DIR=path.join(root,'.local-data/real-figma-integration');process.env.M0_LOCAL_WORKSPACE=path.join(process.env.M0_LOCAL_DATA_DIR,'workspace');delete process.env.M0_LOCAL_URL;
 const report={mode:'real-website-desktop-and-plugin-api-fixture',assertions:{},steps:[]};let win,finishing=false,pump,ui,plugin;
@@ -59,7 +60,7 @@ function selectFixtureLayers(nodes) {
 }
 
 async function checkEditableWebCapture() {
-  const startChildCount=plugin.page.children.length;
+  const startingNodes=new Set(plugin.page.children.map(node=>node.id));
   const toolbarOpened=await main(`(() => {
     const button=document.querySelector('.figma-web-capture-btn,button[aria-label="网页捕获"]');
     if(!button?.offsetWidth)return false;
@@ -86,18 +87,52 @@ async function checkEditableWebCapture() {
     throw Error(error.message+' '+await frame("document.getElementById('figma-web-capture-feedback').textContent"));
   });
   report.assertions.publicCapturePreviewWithoutWrite=ready.texts.some(text=>text.includes('documentation'))&&
-    ready.title==='Example Domain'&&plugin.page.children.length===startChildCount;
+    ready.title==='Example Domain'&&plugin.page.children.length===startingNodes.size;
+  let region;
+  if(checkWebCaptureRegion){
+    region=await frame(`(() => {
+      document.getElementById('figma-web-capture-region-mode').click();
+      const zoom=document.getElementById('figma-web-capture-zoom');
+      zoom.value='1';zoom.dispatchEvent(new Event('change',{bubbles:true}));
+      const preview=document.getElementById('figma-web-capture-viewport');
+      const text=[...preview.querySelectorAll('[data-text]')].find(node=>node.textContent.includes('documentation'));
+      if(!text)return null;
+      const stage=preview.firstElementChild.getBoundingClientRect(),box=text.getBoundingClientRect();
+      const region={x:Math.ceil(box.left-stage.left+box.width/3),y:Math.floor(box.top-stage.top),
+        width:Math.max(1,Math.floor(box.width/2)),height:Math.max(1,Math.floor(box.height))};
+      for(const [field,value] of Object.entries(region)){
+        const input=document.getElementById('figma-web-capture-region-'+field);
+        input.value=String(value);input.dispatchEvent(new Event('input',{bubbles:true}));
+      }
+      document.getElementById('figma-web-capture-region-preview').click();
+      return region;
+    })()`);
+    if(!region)throw Error('No visible paragraph in the public preview');
+    await until(()=>frame("!document.getElementById('figma-web-capture-region-output').hidden&&!document.getElementById('figma-web-capture-import').disabled"),
+      'The server confirms the webpage region preview',15000).catch(async error=>{
+      throw Error(error.message+' '+await frame("document.getElementById('figma-web-capture-feedback').textContent"));
+    });
+    report.assertions.publicCaptureRegionPreviewWithoutWrite=await frame(`document.getElementById('figma-web-capture-region-meta').textContent.includes(${JSON.stringify(`${region.width} × ${region.height}`)})`)&&
+      plugin.page.children.length===startingNodes.size;
+  }
   await frame("document.getElementById('figma-web-capture-import').click()");
   await until(()=>frame("!document.getElementById('figma-web-capture-locate').hidden"),'Web capture obtains a confirmed layout receipt',15000).catch(async error=>{
     throw Error(error.message+' '+await frame("document.getElementById('figma-web-capture-feedback').textContent"));
   });
-  const root=plugin.page.children.find(node=>node.name==='网页 · Example Domain');
+  const root=plugin.page.children.find(node=>!startingNodes.has(node.id));
   const children=root?[...root.children]:[];
   const imported=[];
   while(children.length){const node=children.shift();imported.push(node);children.push(...(node.children||[]));}
   report.assertions.publicCaptureRealEditableLayers=root?.type==='FRAME'&&root.parent===plugin.page&&
     imported.some(node=>node.type==='TEXT'&&node.characters.includes('documentation')&&ready.texts.includes(node.characters))&&
-    plugin.page.children.length===startChildCount+1;
+    plugin.page.children.length===startingNodes.size+1;
+  if(region){
+    const text=imported.find(node=>node.type==='TEXT'&&node.characters.includes('documentation'));
+    let relativeX=0;
+    for(let node=text;node&&node!==root;node=node.parent)relativeX+=node.x;
+    report.assertions.publicCaptureRegionClipsGeometry=root?.clipsContent===true&&root.width===region.width&&
+      root.height===region.height&&relativeX<0&&text.width>region.width;
+  }
   await frame("document.getElementById('figma-web-capture-locate').click()");
   await until(()=>plugin.page.selection[0]?.id===root?.id,'Correct imported Figma frame is selected');
   report.assertions.publicCaptureLocateMatchesReceipt=Boolean(root)&&plugin.page.selection[0].id===root.id;

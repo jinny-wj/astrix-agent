@@ -188,8 +188,16 @@
 }
 .web-capture-preview-title { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; margin: 4px 0 7px; }
 #figma-web-capture-page-title { overflow-wrap: anywhere; }
-#figma-web-capture-page-meta, #figma-web-capture-warnings { color: #55647a; }
-#figma-web-capture-viewport {
+#figma-web-capture-page-meta, #figma-web-capture-warnings,
+#figma-web-capture-region-meta, #figma-web-capture-region-warnings { color: #55647a; }
+.web-capture-modes { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }
+.web-capture-modes button[aria-pressed='true'] { background: #e4ecfc; border-color: #b4ccf6; color: #174785; }
+#figma-web-capture-region-form { padding: 0 0 9px; }
+#figma-web-capture-region-form p { margin: 0 0 5px; color: #55647a; }
+.web-capture-region-fields { display: grid; grid-template-columns: repeat(4, minmax(42px, 1fr)) auto; gap: 6px; align-items: end; }
+.web-capture-region-fields label { margin: 0; }
+.web-capture-region-fields button { min-height: 34px; }
+#figma-web-capture-viewport, #figma-web-capture-region-viewport {
   max-height: min(42vh, 390px);
   overflow: auto;
   border: 1px solid #dce4f1;
@@ -199,7 +207,12 @@
 .web-capture-stage { position: relative; isolation: isolate; overflow: hidden; background: #fff; }
 .web-capture-layer { position: absolute; }
 .web-capture-layer[data-text='true'] { white-space: pre-wrap; overflow: hidden; overflow-wrap: anywhere; }
-#figma-web-capture-warnings { padding-inline-start: 18px; margin: 9px 0 0; line-height: 1.55; overflow-wrap: anywhere; }
+.web-capture-stage[data-region-mode='true'] { cursor: crosshair; touch-action: none; user-select: none; }
+.web-capture-region-box { position: absolute; outline: 2px solid #2467e8; outline-offset: -2px; background: rgb(36 103 232 / 14%); pointer-events: none; }
+.web-capture-region-box[data-approved='true'] { outline-color: #177c6a; background: rgb(23 124 106 / 12%); }
+.web-capture-region-output { margin-top: 10px; border-top: 1px solid #e1e8f3; padding-top: 8px; }
+#figma-web-capture-region-viewport { max-height: min(25vh, 240px); }
+#figma-web-capture-warnings, #figma-web-capture-region-warnings { padding-inline-start: 18px; margin: 9px 0 0; line-height: 1.55; overflow-wrap: anywhere; }
 .web-capture-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 
 @media (max-width: 560px) {
@@ -209,4 +222,6 @@
   footer > div { flex-basis: 100%; }
   .web-capture-form { grid-template-columns: minmax(0, 1fr) auto; }
   .web-capture-form label:first-child { grid-column: 1 / -1; }
+  .web-capture-region-fields { grid-template-columns: repeat(4, minmax(38px, 1fr)); }
+  .web-capture-region-fields button { grid-column: 1 / -1; justify-self: start; }
 }

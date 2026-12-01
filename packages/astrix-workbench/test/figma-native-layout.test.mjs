@@ -7,7 +7,7 @@ const target = {pageId: '0:1', node: {id: '4:2', type: 'FRAME'}};
 
 test('layout builds a real ordered plan and verifies the id and parent of every layer', async () => {
   const nodes = [
-    {type: 'FRAME', name: 'Card', width: 300, height: 180, layout: 'vertical', padding: 12},
+    {type: 'FRAME', name: 'Card', width: 300, height: 180, layout: 'vertical', padding: 12, clipsContent: true},
     {type: 'TEXT', name: 'Heading', text: 'Text "quoted"', parentIndex: 0},
     {type: 'ELLIPSE', name: 'Badge', width: 24, height: 24, fill: '#5555FF', parentIndex: 0},
     {type: 'VECTOR', name: 'Icon', path: 'M0 0L20 0L20 20Z', parentIndex: 0},
@@ -19,7 +19,7 @@ test('layout builds a real ordered plan and verifies the id and parent of every 
   let sequence = 0;
   const create = type => (options, children) => {
     if (!['FRAME', 'PAGE'].includes(type)) assert.equal(children, undefined);
-    const node = {id: '9:' + (++sequence), type, name: options.name};
+    const node = {id: '9:' + (++sequence), type, name: options.name, width: options.width, height: options.height};
     for (const child of children ?? []) child.node.parent = node;
     calls.push({type, options});
     return {node};
@@ -38,6 +38,9 @@ test('layout builds a real ordered plan and verifies the id and parent of every 
   };
   const result = await runInNewContext('(async()=>{' + plan.code + '})()', {figma, $fig});
   assert.equal(plan.verify(result).nodes.length, 4);
+  assert.equal(result.nodes[0].clipsContent, true);
+  assert.throws(() => plan.verify({...result, nodes: [{...result.nodes[0], clipsContent:false}, ...result.nodes.slice(1)]}), /未确认/);
+  assert.throws(() => plan.verify({...result, nodes: [{...result.nodes[0], width:301}, ...result.nodes.slice(1)]}), /未确认/);
   assert.equal(result.nodes[1].parentId, result.nodes[0].id);
   assert.equal(calls.find(call => call.type === 'TEXT').options.characters, 'Text "quoted"');
   assert.equal(calls.find(call => call.type === 'FRAME').options.layoutMode, 'VERTICAL');
@@ -49,6 +52,8 @@ test('layout builds a real ordered plan and verifies the id and parent of every 
 test('layout rejects unsupported properties, invalid containers and cyclic local component references before write', () => {
   assert.throws(() => prepareFigmaLayout({destination: 'page',
     nodes: [{type: 'RECTANGLE', name: 'Invalid', unknownField: 1}]}, target), /参数有误/);
+  assert.throws(() => prepareFigmaLayout({destination: 'page',
+    nodes: [{type: 'RECTANGLE', name: 'Invalid', clipsContent: true}]}, target), /只有画框/);
   assert.throws(() => prepareFigmaLayout({destination: 'page',
     nodes: [{type: 'VECTOR', name: 'Invalid path', path: 'M0 0H20V20Z'}]}, target), /矢量路径/);
   assert.throws(() => prepareFigmaLayout({destination: 'selection',

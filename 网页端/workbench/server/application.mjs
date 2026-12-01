@@ -187,7 +187,7 @@ async function handle(req,res) {
         return json(res,{error:'请指定当前 Astrix 项目和 Figma 文件'},400);
       return json(res,await figmaAuthorship.list(url.searchParams.get('projectId'),url.searchParams.get('fileKey'),figmaWorkspace.get));
     }
-    const captureRoute=/^\/__local\/figma\/web-capture\/(document|stylesheets|preview|import)$/.exec(url.pathname)?.[1];
+    const captureRoute=/^\/__local\/figma\/web-capture\/(document|stylesheets|preview|region|import)$/.exec(url.pathname)?.[1];
     if(captureRoute){
       if(surface!=='desktop'||req.headers['sec-fetch-site']==='cross-site')return json(res,{error:'请在 Astrix 客户端操作网页捕获'},403);
       if(req.method!=='POST')return json(res,{error:'Method not allowed'},405);
@@ -202,7 +202,7 @@ async function handle(req,res) {
         else{
           const projectId=url.searchParams.get('projectId');
           if(url.searchParams.size!==1||!projectId)return json(res,{error:'请先选择要导入的项目'},400);
-          result=await figmaWebCapture[captureRoute==='preview'?'preview':'importPreview'](projectId,body,controller.signal);
+          result=await figmaWebCapture[captureRoute==='import'?'importPreview':captureRoute](projectId,body,controller.signal);
         }
         if(!res.destroyed)return json(res,result);
       }finally{res.removeListener('close',onClose);}
