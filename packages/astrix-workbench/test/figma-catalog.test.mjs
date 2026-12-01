@@ -11,7 +11,8 @@ async function fixture(t) {
   const original=globalThis.fetch,calls=[],statuses=new Map();let middleware,candidates=[],folderStatus=403;
   const server=http.createServer((req,res)=>{
     if(req.url.startsWith('/open?')) {
-      middleware.resolveCatalogFile(req,res,new URL(req.url,'http://local').searchParams.get('url')).then(value=>{res.setHeader('content-type','application/json');res.end(JSON.stringify(value));}).catch(error=>{res.statusCode=error.status||500;res.end(JSON.stringify({message:error.message}));});return;
+      const query=new URL(req.url,'http://local').searchParams;
+      middleware.resolveCatalogFile(req,res,query.get('url'),{reuseRecent:query.get('desktop')==='1'}).then(value=>{res.setHeader('content-type','application/json');res.end(JSON.stringify(value));}).catch(error=>{res.statusCode=error.status||500;res.end(JSON.stringify({message:error.message}));});return;
     }
     middleware(req,res,()=>{res.statusCode=404;res.end();});
   });
@@ -106,6 +107,43 @@ test('401 clears the session instead of returning partial cards; click resolver 
   f.statuses.set('OpenFile123',403);assert.equal((await f.request('/open?url='+encodeURIComponent('https://www.figma.com/design/OpenFile123'),{cookie})).response.status,403);
   f.statuses.set('OpenFile123',401);const expired=await f.request('/api/auth/figma/catalog',{cookie});assert.equal(expired.response.status,401);assert.match(expired.response.headers.get('set-cookie'),/Max-Age=0/);assert.ok(!expired.body.files);
   assert.equal((await f.request('/api/auth/figma/session',{cookie})).body.authenticated,false);
+});
+
+test('desktop opens a recently verified card without a second metadata fetch for the same live session',async t=>{
+  const f=await fixture(t),cookie=await f.login('A');
+  f.setCandidates([{url:'https://www.figma.com/design/OpenFile123'},{url:'https://www.figma.com/design/RateFile123'}]);
+  f.statuses.set('RateFile123',429);
+  const listing=await f.request('/api/auth/figma/catalog',{cookie});
+  assert.equal(listing.response.status,207);
+  assert.equal(listing.body.files[0].key,'OpenFile123');
+  const before=f.calls.length;
+  const url='https://www.figma.com/design/OpenFile123?node-id=3-4';
+  const route='/open?desktop=1&url='+encodeURIComponent(url);
+  const opened=await f.request(route,{cookie});
+  assert.equal(opened.response.status,200);
+  assert.equal(opened.body.accountId,'A');
+  assert.equal(opened.body.file.url,url);
+  assert.equal(f.calls.length,before,'the successful file opens while another catalog lookup is rate limited');
+  assert.equal((await f.request(route)).response.status,401);
+  const otherSession=await f.login('A');
+  assert.equal((await f.request(route,{cookie:otherSession})).response.status,429);
+  assert.equal((await f.request('/open?url='+encodeURIComponent(url),{cookie})).response.status,429);
+});
+
+test('a recent desktop open expires and an explicitly denied metadata lookup clears earlier verification',async t=>{
+  const f=await fixture(t),cookie=await f.login('A');
+  const realNow=Date.now();let now=realNow;
+  t.mock.method(Date,'now',()=>now);
+  f.setCandidates([{url:'https://www.figma.com/design/OpenFile123'}]);
+  const open='/open?desktop=1&url='+encodeURIComponent('https://www.figma.com/design/OpenFile123');
+  assert.equal((await f.request('/api/auth/figma/catalog',{cookie})).response.status,200);
+  now=realNow+61_000;
+  const before=f.calls.length;
+  assert.equal((await f.request(open,{cookie})).response.status,200);
+  assert.equal(f.calls.length,before+1);
+  f.statuses.set('OpenFile123',403);
+  assert.equal((await f.request('/api/auth/figma/catalog',{cookie})).response.status,207);
+  assert.equal((await f.request(open,{cookie})).response.status,403);
 });
 
 test('team sources are account scoped and opt-in; missing list scope is explicit and does not change authorization',async t=>{

@@ -130,7 +130,8 @@
         placeholder:page?(writable?'描述你想在当前 Figma 页面添加的内容…':'询问当前 Figma 页面…'):
           (writable?'描述你想怎么修改引用的图层…':'询问引用的图层…')};
     }
-    if(status.checkingNative)return {...display,hint:'正在核对 Figma 图层链接',checkingNative:true,action:'connect'};
+    if(status.checkingNative)return {...display,hint:'画布已打开 · 正在连接聊天',checkingNative:true};
+    if(status.nativeError)return {...display,hint:'聊天连接暂不可用 · 可在画布下方刷新选区'};
     if(!status.online)return {...display,hint:'连接写入插件以同步选区',action:'connect'};
     if(!context?.targetNodeIds.length){
       if(!context?.pageId)return {...display,hint:'正在同步当前 Figma 页面'};
@@ -445,7 +446,8 @@
         if(!routeId||String(payload.projectId)!==routeId)return;
         const status={
           fileOpen:payload.chat?.fileOpen===true,online:payload.chat?.online===true,
-          checkingNative:payload.chat?.checkingNative===true,writeState:payload.chat?.writeState,
+          checkingNative:payload.chat?.checkingNative===true,nativeError:payload.chat?.nativeError===true,
+          writeState:payload.chat?.writeState,
         };
         if(payload.source==='native-link'){
           const value=validNativeFigmaContext(payload)&&!status.online?{

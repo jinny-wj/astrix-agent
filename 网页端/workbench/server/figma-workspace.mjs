@@ -32,7 +32,18 @@ export function createFigmaWorkspace({api,canvas,bridge,port,dataDir}){
     else if(/^[a-zA-Z0-9_-]{1,128}$/.test(project.figmaKey||''))binding={url:'https://www.figma.com/design/'+project.figmaKey,fileKey:project.figmaKey};
     return {projectId:project.id,...binding};
   }
-  async function set(projectId,body){const context=await resolve(projectId),project=api.findProject(context.projectId),binding=body.url===''?{url:'',fileKey:null}:normalizeFigmaWorkspaceURL(body.url);project.figmaUrl=binding.url;project.figmaKey=binding.fileKey||'';project.updatedAt=Date.now();api.save();return {projectId:project.id,...binding};}
+  async function set(projectId,body){
+    const context=await resolve(projectId),project=api.findProject(context.projectId);
+    const binding=body.url===''?{url:'',fileKey:null}:normalizeFigmaWorkspaceURL(body.url);
+    const fileKey=binding.fileKey||'';
+    if(project.figmaUrl!==binding.url||project.figmaKey!==fileKey){
+      project.figmaUrl=binding.url;
+      project.figmaKey=fileKey;
+      project.updatedAt=Date.now();
+      api.save();
+    }
+    return {projectId:project.id,...binding};
+  }
   function openDraft(body){
     if(!body||typeof body!=='object'||Object.keys(body).length!==1||!Object.hasOwn(body,'url')||typeof body.url!=='string')throw fail('请选择 Figma 新建的设计稿');
     const draft=normalizeFigmaWorkspaceURL(body.url);

@@ -172,13 +172,13 @@ function hasOfficialRegistration(rows) {
   return row.length===1&&row[0].isOfficial&&row[0].hasOAuth;
 }
 
-export function createFigmaCodexMcp({env=process.env}={}) {
+export function createFigmaCodexMcp({env=process.env,resolveCli=findCodexCli}={}) {
   const childEnv=codexChildEnv(env);
   const sessions=new Map();
   async function withRegistration(operation,signal) {
     if(signal?.aborted)throw aborted();
-    const desktop=findCodexCli({...env,ASTRIX_SURFACE:'desktop'});
-    const standalone=findCodexCli({...env,ASTRIX_SURFACE:'web'});
+    const desktop=resolveCli({...env,ASTRIX_SURFACE:'desktop'});
+    const standalone=resolveCli({...env,ASTRIX_SURFACE:'web'});
     const binaries=[...new Set([desktop,standalone].filter(Boolean))];
     if(!binaries.length)throw failure('未找到用于 Figma MCP 的本机 Codex CLI。');
     const directory=await fs.mkdtemp(path.join(tmpdir(),'astrix-figma-mcp-'));
@@ -188,7 +188,7 @@ export function createFigmaCodexMcp({env=process.env}={}) {
         '--config','plugins."openai-developers@openai-curated-remote".enabled=false'];
       const direct=['--disable','plugins','--config',`mcp_servers.figma={url=${JSON.stringify(endpoint)}}`];
       const inventory=(bin,flags)=>run(bin,[...flags,'mcp','list','--json'],{env:childEnv,cwd,signal,timeout:5000},readInventory);
-      let bin,initial,scoped;
+      let bin,initial,selectedFlags;
       for(const candidate of binaries){
         for(const flags of [[...fixed,...direct],fixed]){
           const rows=await inventory(candidate,flags).catch(error=>{
@@ -196,12 +196,13 @@ export function createFigmaCodexMcp({env=process.env}={}) {
             return [];
           });
           if(hasOfficialRegistration(rows)){
-            bin=candidate;initial=rows;scoped=[...flags];break;
+            bin=candidate;initial=rows;selectedFlags=flags;break;
           }
         }
         if(bin)break;
       }
       if(!bin)throw failure('当前本机 Codex 没有已授权的官方 Figma MCP 连接。','FIGMA_MCP_AUTH_REQUIRED',409);
+      const scoped=[...selectedFlags];
       for(const row of initial)if(row.enabled&&row.name!==serverName){
         if(typeof row.name!=='string'||!serverId.test(row.name)||!['stdio','streamable_http'].includes(row.transport))throw failure('无法隔离当前 Codex 的其他 MCP 连接。');
         // Plugin-supplied servers need complete disabled entries. A dotted
@@ -209,11 +210,16 @@ export function createFigmaCodexMcp({env=process.env}={}) {
         const transport=row.transport==='stdio'?'command="false"':`url=${JSON.stringify(endpoint)}`;
         scoped.push('--config',`mcp_servers.${row.name}={${transport},enabled=false}`);
       }
-      let effective;
-      try{effective=await inventory(bin,scoped);}
-      catch(error){
-        if(error.name==='AbortError'||error.code==='FIGMA_MCP_TIMEOUT')throw error;
-        throw failure('本机 Codex 无法把官方 Figma MCP 与其他连接隔离。','FIGMA_MCP_NOT_ISOLATED',409);
+      let effective=initial;
+      // The first inventory already verifies exactly these settings when no
+      // additional server had to be disabled. Runtime verification still
+      // runs against the new isolated app-server in both cases.
+      if(scoped.length!==selectedFlags.length){
+        try{effective=await inventory(bin,scoped);}
+        catch(error){
+          if(error.name==='AbortError'||error.code==='FIGMA_MCP_TIMEOUT')throw error;
+          throw failure('本机 Codex 无法把官方 Figma MCP 与其他连接隔离。','FIGMA_MCP_NOT_ISOLATED',409);
+        }
       }
       if(!hasOfficialRegistration(effective)||effective.some(row=>row.enabled&&row.name!==serverName))throw failure('本机 Codex 无法把官方 Figma MCP 与其他连接隔离。','FIGMA_MCP_NOT_ISOLATED',409);
 

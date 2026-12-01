@@ -32,7 +32,7 @@ export function createFigmaCatalogOpen({api,workspace,resolveFile}) {
     if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>key!=='url'))throw fail('请选择一个 Figma 文件链接');
     const target=normalizeFigmaWorkspaceURL(body.url);
     if(!target.fileKey)throw fail('请选择具体的 Figma 设计文件');
-    // Authentication and a fresh metadata read belong to the OAuth instance
+    // Authentication and metadata verification belong to the OAuth instance
     // that owns this exact request cookie. Never accept a client account id.
     const verified=await resolveFile(request,response,target.url);
     requireLive(request,response);

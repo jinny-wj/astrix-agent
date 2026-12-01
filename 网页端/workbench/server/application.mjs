@@ -56,9 +56,9 @@ figmaWorkspace=createFigmaWorkspace({api,canvas,bridge:figmaBridge,port,dataDir}
 if(surface==='desktop')nativeFigmaAgent=createFigmaNativeAgent({workspaceService:figmaWorkspace,
   mcp:options.figmaCodexMcp||createFigmaCodexMcp()});
 let resolveFigmaCatalogFile=options.resolveFigmaCatalogFile;
-const figmaCatalogOpen=createFigmaCatalogOpen({api,workspace:figmaWorkspace,resolveFile:(...args)=>{
+const figmaCatalogOpen=createFigmaCatalogOpen({api,workspace:figmaWorkspace,resolveFile:(request,response,url)=>{
   if(typeof resolveFigmaCatalogFile!=='function')throw Object.assign(new Error('Figma 文件连接尚未就绪，请刷新后重试'),{status:503});
-  return resolveFigmaCatalogFile(...args);
+  return resolveFigmaCatalogFile(request,response,url,{reuseRecent:surface==='desktop'});
 }});
 const setFigmaCatalogResolver=resolver=>{if(typeof resolver!=='function')throw new TypeError('Figma catalog resolver must be a function');resolveFigmaCatalogFile=resolver;};
 let resolveFigmaNode=options.resolveFigmaNode;

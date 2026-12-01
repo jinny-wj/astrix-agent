@@ -57,6 +57,7 @@ let smokeResultWritten = false;
 let quitPrepared = false;
 let preparingQuit = false;
 let navigationPrepared = false;
+let navigationTarget = null;
 let navigationTail = Promise.resolve();
 const pendingNavigations = new Map();
 const diagnostics = { url: baseURL.href, mode: 'local-reconstruction', errors: [], console: [] };
@@ -80,6 +81,12 @@ function verifySender(event) {
 function verifyFigmaSender(event) {
   verifySender(event);
   if (!isTrustedLocalMainFrame(event,mainWindow,baseURL)) throw new Error('Figma bridge accepts only the local main frame.');
+}
+
+function canShowSurface(event) {
+  const frame = event.senderFrame;
+  return Boolean(mainWindow && !mainWindow.isDestroyed() && frame && !frame.detached &&
+    frame === mainWindow.webContents.mainFrame && (!navigationTarget || frame.url === navigationTarget));
 }
 
 async function localRPC(namespace, method, args = []) {
@@ -109,20 +116,23 @@ function openLocalPage(url) {
     if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Local application window is closed');
     if (mainWindow.webContents.getURL() === url && !mainWindow.webContents.isLoadingMainFrame()) return;
     navigationTrace('local-page-request', { url });
+    navigationTarget = url;
     activeSurface = 'none';surfaceRequest++;figmaHost?.hide();
-    await originalEditor?.flush();
-    navigationTrace('files-flushed', { url });
-    navigationPrepared = true;
     if (originalEditor) originalEditor.allowNavigate = true;
-    originalEditor?.hide();
     try {
+      await originalEditor?.flush();
+      navigationTrace('files-flushed', { url });
+      navigationPrepared = true;
+      if (originalEditor?.visible) originalEditor.hide();
       await navigateAndWait(mainWindow.webContents, url, { trace: navigationTrace });
+      if (activeSurface==='none') mainWindow.webContents.focus();
       navigationTrace('local-page-loaded', { url, actual: mainWindow.webContents.getURL() });
     } catch (error) {
       navigationTrace('local-page-failed', { url, error: error.message });
       throw error;
     } finally {
       navigationPrepared = false;
+      navigationTarget = null;
       if (originalEditor) originalEditor.allowNavigate = false;
     }
   });
@@ -176,6 +186,7 @@ function installBridge() {
     if (method === 'available') return Boolean(originalEditor?.available);
     if (!originalEditor) throw new Error('Original editor is not initialized');
     if (method === 'show') {
+      if (!canShowSurface(event)) return originalEditor.status();
       const request = ++surfaceRequest;activeSurface = 'editor';figmaHost?.hide();
       const result = await originalEditor.show({ bounds: value?.bounds });
       if (request !== surfaceRequest || activeSurface !== 'editor') { if(activeSurface!=='editor')originalEditor.hide();return originalEditor.status(); }
@@ -199,9 +210,12 @@ function installBridge() {
     if(method==='available')return Boolean(figmaHost&&!figmaHost.disposed);
     if(!figmaHost)throw new Error('Figma host is not initialized');
     if(method==='show'){
-      const request=++surfaceRequest;activeSurface='figma';await originalEditor?.flush();
-      if(request!==surfaceRequest||activeSurface!=='figma')return figmaHost.status();
-      originalEditor?.hide();return figmaHost.show(value);
+      if(!canShowSurface(event))return figmaHost.status();
+      const request=++surfaceRequest;activeSurface='figma';
+      if(originalEditor?.visible)await originalEditor.flush();
+      if(request!==surfaceRequest||activeSurface!=='figma'||!canShowSurface(event))return figmaHost.status();
+      if(originalEditor?.visible)originalEditor.hide();
+      return figmaHost.show(value);
     }
     if(method==='hide'){if(activeSurface==='figma'){activeSurface='none';surfaceRequest++;}return figmaHost.hide();}
     if(method==='updateBounds')return figmaHost.updateBounds(value);

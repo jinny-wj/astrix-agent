@@ -16,9 +16,9 @@ test('native Figma selection ignores tracking changes and drops results after th
   assert.ok(cut>0);
   const location=new URL('http://127.0.0.1:4317/figma-workspace.html?projectId=12');
   const window={},elements=new Map(),requests=[];
-  let saved;
+  let saved,saves=0;
   const scope={
-    window,parent:window,location,URL,URLSearchParams,AbortController,
+    window,parent:window,location,URL,URLSearchParams,AbortController,AbortSignal,
     document:{
       getElementById(id){
         if(!elements.has(id))elements.set(id,{dataset:{},replaceChildren(){}});
@@ -29,6 +29,7 @@ test('native Figma selection ignores tracking changes and drops results after th
     addEventListener(){},dispatchEvent(){},CustomEvent:class {},
     fetch(url,options){
       if(url.startsWith('/__local/figma/workspace?')){
+        saves++;
         saved=JSON.parse(options.body).url;
         return Response.json({url:saved});
       }
@@ -62,9 +63,11 @@ globalThis.workspaceCheck={
   await settle();
   assert.equal(requests.length,1);
   assert.equal(new URL(requests[0].url).searchParams.get('node-id'),'4-2');
+  assert.equal(new URL(requests[0].url).searchParams.has('t'),false);
   open('?node-id=4-2&t=later','4:2');
   await settle();
   assert.equal(requests.length,1);
+  assert.equal(saves,1);
   assert.equal(requests[0].signal.aborted,false);
   reply(requests[0]);
   await settle();
@@ -327,7 +330,7 @@ test('desktop draft first awaits the native file, then retries only the local bi
   assert.equal(nativeCalls,1);assert.equal(requests.length,0);assert.equal(events.at(-1).phase,'creating');
   finishNative({url:file().url,fileKey:'realFile'});await first;
   assert.equal(routes.length,0);assert.equal(events.at(-1).canResume,true);assert.match(events.at(-1).message,/继续打开/);
-  await draft.start();
+  assert.equal(await draft.start(),true);
   assert.equal(nativeCalls,1);assert.equal(requests.length,2);
   for(const {url,options} of requests){assert.equal(url,'/__local/figma/workspace/open-draft');assert.equal(options.method,'POST');assert.equal(options.credentials,'same-origin');assert.deepEqual(JSON.parse(options.body),{url:desktopFigmaDraftURL({url:file().url,fileKey:'realFile'})});}
   assert.deepEqual(routes,['/aicode-v2?id=3&mode=spark&autoOpenFigma=true']);assert.equal(draft.snapshot().canResume,false);

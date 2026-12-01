@@ -10,6 +10,8 @@ const DEFAULT_URL = 'https://www.figma.com/files';
 const FILES_URL = 'https://www.figma.com/files/recent';
 const NEW_DRAFT_URL = 'https://figma.new/';
 const DRAFT_SIGN_IN_MAX_AGE_MS = 120_000;
+const NAVIGATION_TIMEOUT_MS = 30_000;
+const PASSIVE_PARAMETERS = new Set(['p', 't']);
 const WEB_PREFERENCES = Object.freeze({ partition: PARTITION, nodeIntegration: false, nodeIntegrationInSubFrames: false, contextIsolation: true, sandbox: true, webSecurity: true, webviewTag: false, allowRunningInsecureContent: false });
 const under = (candidate, root) => candidate === root || candidate.startsWith(root + path.sep);
 
@@ -148,19 +150,66 @@ function normalizeBounds(value){if(!value||!['x','y','width','height'].every(k=>
 function permitsGesturePermission(permission,{trusted=false,visible=false,recentGesture=false,isMainFrame=false}={}){return trusted&&visible&&recentGesture&&isMainFrame&&['clipboard-read','clipboard-sanitized-write','fullscreen'].includes(permission);}
 function isTrustedLocalMainFrame(event,window,baseURL){try{const u=new URL(event.senderFrame?.url||'');return Boolean(window&&!window.isDestroyed()&&event.sender===window.webContents&&event.senderFrame===window.webContents.mainFrame&&u.origin===new URL(baseURL).origin&&!u.username&&!u.password);}catch{return false;}}
 
+function sameLoadTarget(left, right) {
+  if (!left || !right) return false;
+  function target(value) {
+    const url = new URL(value);
+    for (const key of PASSIVE_PARAMETERS) url.searchParams.delete(key);
+    url.searchParams.sort();
+    return url.href;
+  }
+  return target(left) === target(right);
+}
+
+function ownerAllowsFigma(value, baseURL, projectId) {
+  try {
+    const url = new URL(value);
+    if (url.origin !== baseURL.origin || url.username || url.password) return false;
+    const projectParam = url.pathname === '/aicode-v2' ? 'id' :
+      url.pathname === '/figma-workspace.html' ? 'projectId' : null;
+    if (!projectParam) return false;
+    const shownProject = url.searchParams.get(projectParam);
+    return !shownProject || shownProject === projectId;
+  } catch {
+    return false;
+  }
+}
+
 class FigmaHostManager {
-  constructor({window,root,baseURL,onStatus=()=>{},electron,fetch:fetcher=globalThis.fetch}){
+  constructor({window,root,baseURL,onStatus=()=>{},electron,fetch:fetcher=globalThis.fetch,navigationTimeoutMs=NAVIGATION_TIMEOUT_MS}){
     this.electron=electron||require('electron');this.window=window;this.ownerContents=window.webContents;this.root=root;this.baseURL=new URL(baseURL);this.fetch=fetcher;this.onStatus=onStatus;this.view=null;this.visible=false;this.loading=false;this.url=null;this.projectId=null;this.bounds=null;this.title='Figma';this.error=null;this.disposed=false;this.authWindows=new Set();this.gestures=new WeakMap();this.initialized=false;this.navigationGeneration=0;
     this.draftSignInUntil = 0;
     this.draftAuthRevision = 0;
-    this.resize=()=>this.applyBounds();this.navigation=(_event,_url,inPlace,mainFrame)=>{if(mainFrame&&!inPlace)this.hide();};this.navigated=()=>this.hide();
-    window.on('resize',this.resize);window.webContents.on('did-start-navigation',this.navigation);window.webContents.on('did-navigate',this.navigated);
+    this.navigationTimeoutMs = navigationTimeoutMs;
+    this.ownerNavigationURL = null;
+    this.viewAttached = false;
+    this.resize = () => this.applyBounds();
+    this.navigation = (details,url,inPlace,mainFrame) => {
+      if (!(details?.isMainFrame ?? mainFrame) || (details?.isSameDocument ?? inPlace)) return;
+      this.ownerNavigationURL = details?.url || url;
+      this.hide();
+    };
+    this.navigated = () => {
+      this.ownerNavigationURL = null;
+      this.hide();
+    };
+    this.ownerInPage = (_event,url,mainFrame) => {
+      if (mainFrame && !ownerAllowsFigma(url,this.baseURL,this.projectId)) this.hide();
+    };
+    this.ownerLoadFailed = (_event,_code,_description,url,mainFrame) => {
+      if (mainFrame && url === this.ownerNavigationURL) this.ownerNavigationURL = null;
+    };
+    window.on('resize',this.resize);
+    this.ownerContents.on('did-start-navigation',this.navigation);
+    this.ownerContents.on('did-navigate',this.navigated);
+    this.ownerContents.on('did-navigate-in-page',this.ownerInPage);
+    this.ownerContents.on('did-fail-load',this.ownerLoadFailed);
   }
-  status(){return{available:!this.disposed,mode:'remote-figma-web',visible:this.visible,loading:this.loading,url:this.url,...contextFromURL(this.url),title:this.title,error:this.error,projectId:this.projectId,bounds:this.view?.getBounds()||this.bounds};}
+  status(){return{available:!this.disposed,mode:'remote-figma-web',visible:this.viewAttached,loading:this.loading,url:this.url,...contextFromURL(this.url),title:this.title,error:this.error,projectId:this.projectId,bounds:this.view?.getBounds()||this.bounds};}
   emit(){if(!this.disposed)this.onStatus(this.status());}
   async getStatus() {
     if (this.disposed) return { state: 'unknown' };
-    this.initialize();
+    this.initializeSession();
     if (!this.accountProbe) {
       const revision = this.draftAuthRevision;
       this.accountProbe = probeFigmaAccount(this.electron.net, this.session)
@@ -177,7 +226,7 @@ class FigmaHostManager {
   }
   makeFigmaWindow(title, { show = true, width = 760, height = 860 } = {}) {
     if (this.disposed) throw new Error('Figma 网页宿主已关闭');
-    this.initialize();
+    this.initializeSession();
     return new this.electron.BrowserWindow({
       parent: this.window, title, width, height, show,
       webPreferences: { ...WEB_PREFERENCES, session: this.session },
@@ -266,8 +315,8 @@ class FigmaHostManager {
     try{if(!['local-network-access','loopback-network'].includes(name)||!contents||contents!==this.view?.webContents||!this.visible||!isFigmaNavigation(contents.getURL())||details?.isMainFrame!==false||origin&&origin!=='null')return false;
     return contents.mainFrame.framesInSubtree.some(frame=>opaqueChildFrame(frame,contents)&&(!details.requestingUrl||frame.url===details.requestingUrl));}catch{return false;}
   }
-  initialize(){
-    if(this.initialized)return;this.initialized=true;const {session,WebContentsView}=this.electron;this.session=session.fromPartition(PARTITION);
+  initializeSession(){
+    if(this.initialized)return;this.initialized=true;const {session}=this.electron;this.session=session.fromPartition(PARTITION);
     // Public HTTPS resources and WSS are left to Chromium's web security so
     // Figma CDNs, collaboration and federated login work normally. Loopback,
     // local network literals, file/custom schemes and insecure requests remain
@@ -281,7 +330,16 @@ class FigmaHostManager {
     this.session.setPermissionCheckHandler((contents,name,origin,details)=>this.bridgeNetworkPermission(contents,name,origin,details)||permission(contents,name,details?.requestingUrl||origin,details));
     this.download=(_event,item,contents)=>{if(this.disposed||contents!==this.view?.webContents||!this.visible||!isFigmaNavigation(contents.getURL())||!this.recent(contents,30000)){_event.preventDefault();return;}item.setSaveDialogOptions?.({title:'保存 Figma 导出',defaultPath:path.join(this.electron.app.getPath('downloads'),path.basename(item.getFilename()||'figma-export')),properties:['showOverwriteConfirmation']});};
     this.session.on('will-download',this.download);
-    this.view=new WebContentsView({webPreferences:{...WEB_PREFERENCES,session:this.session}});this.view.setBackgroundColor('#f5f5f5');this.view.setVisible(false);this.window.contentView.addChildView(this.view);const contents=this.view.webContents;this.trackGestures(contents);
+  }
+  initialize(){
+    if(this.view&&!this.view.webContents.isDestroyed())return;
+    if(this.view){
+      this.detachView();
+      this.view=null;
+    }
+    this.initializeSession();
+    const {WebContentsView}=this.electron;
+    this.view=new WebContentsView({webPreferences:{...WEB_PREFERENCES,session:this.session}});this.view.setBackgroundColor('#f5f5f5');this.view.setVisible(false);const contents=this.view.webContents;this.trackGestures(contents);
     contents.on('will-navigate',(event,url)=>{if(isFigmaNavigation(url)){this.requestedURL=url;return;}event.preventDefault();if(publicHTTPS(url)&&this.recent(contents))this.openAuthWindow(url);});
     contents.on('will-redirect',details=>{
       // Embedded frames can redirect while the editor is loading.
@@ -292,22 +350,97 @@ class FigmaHostManager {
       if(publicHTTPS(url))this.openAuthWindow(url);
     });
     this.configurePopups(contents);
-    contents.on('did-start-loading',()=>{this.loading=true;this.error=null;this.emit();});contents.on('did-stop-loading',()=>{if(contents.isLoadingMainFrame?.())return;this.loading=false;this.emit();});
-    const location=(_event,url)=>{if(!isFigmaNavigation(url)||this.loading&&url===this.previousURL&&url!==this.requestedURL)return;this.url=url;this.error=null;this.emit();};
+    contents.on('did-start-navigation',(details,url,inPlace,mainFrame)=>{
+      if(!(details?.isMainFrame??mainFrame)||(details?.isSameDocument??inPlace))return;
+      const next=details?.url||url;
+      if(!isFigmaNavigation(next)||this.loading&&sameLoadTarget(next,this.requestedURL))return;
+      this.beginNavigation(next);
+    });
+    contents.on('did-finish-load',()=>{
+      if(this.committedNavigation===this.navigationGeneration&&
+        (this.loading||this.timedOutNavigation===this.navigationGeneration))this.finishNavigation();
+    });
+    const location=(_event,url,httpStatus)=>{
+      if(!this.updateLocation(url))return;
+      if(httpStatus>=400){
+        this.finishNavigation(`Figma 页面加载失败（HTTP ${httpStatus}）。请重新打开或在 Figma 中查看。`);
+        return;
+      }
+      this.committedNavigation=this.navigationGeneration;
+      this.emit();
+    };
     contents.on('did-navigate',location);
-    contents.on('did-navigate-in-page',(event,url,isMainFrame)=>{if(isMainFrame)location(event,url);});
+    contents.on('did-navigate-in-page',(_event,url,isMainFrame)=>{
+      if(isMainFrame&&this.updateLocation(url))this.emit();
+    });
     contents.on('page-title-updated',(_event,title)=>{this.title=String(title).slice(0,200)||'Figma';this.emit();});
-    contents.on('did-fail-load',(_event,code,description,url,mainFrame)=>{if(!mainFrame||code===-3||url&&url!==this.requestedURL&&url!==this.url)return;this.loading=false;this.error=`Figma 加载失败 (${code})：${description}`;this.emit();});
-    contents.on('render-process-gone',(_event,details)=>{this.loading=false;this.error=`Figma 网页进程已退出：${details.reason}`;this.emit();});
+    contents.on('did-fail-load',(_event,code,description,url,mainFrame)=>{
+      if(!mainFrame||code===-3||url&&url!==this.requestedURL&&url!==this.url)return;
+      this.finishNavigation(`Figma 加载失败 (${code})：${description}`);
+    });
+    contents.on('render-process-gone',(_event,details)=>{
+      this.finishNavigation(`Figma 网页进程已退出：${details.reason}。请重新打开稿件。`);
+    });
     contents.on('will-prevent-unload',event=>{const choice=this.electron.dialog.showMessageBoxSync(this.window,{type:'question',title:'Figma 请求保留页面',message:'Figma 网页阻止了离开。',detail:'请确认更改已在 Figma 保存后再离开；也可以留在页面继续操作。',buttons:['留在 Figma','仍然离开'],defaultId:0,cancelId:0});if(choice===1)event.preventDefault();else this.closeDecision?.(false);});
   }
   configurePopups(contents,{reloadWorkspace=true}={}){contents.setWindowOpenHandler(({url})=>{if(this.disposed)return{action:'deny'};if(isFigmaNavigation(url)&&contextFromURL(url).fileKey){this.navigate(url);return{action:'deny'};}if(!publicHTTPS(url)||this.authWindows.size>=4)return{action:'deny'};return{action:'allow',overrideBrowserWindowOptions:{parent:this.window,width:620,height:820,title:'Figma 登录 · '+new URL(url).hostname,webPreferences:{...WEB_PREFERENCES,session:this.session}}};});contents.on('did-create-window',popup=>this.secureAuthWindow(popup,{reloadWorkspace}));}
   secureAuthWindow(popup,{reloadWorkspace=true}={}){if(this.disposed){popup.destroy();return;}this.authWindows.add(popup);const contents=popup.webContents;this.trackGestures(contents);this.configurePopups(contents,{reloadWorkspace});const navigation=(event,url)=>{if(!publicHTTPS(url))event.preventDefault();};contents.on('will-navigate',navigation);contents.on('will-redirect',event=>{if(event.isMainFrame)navigation(event,event.url);});const title=()=>{try{popup.setTitle('Figma 登录 · '+new URL(contents.getURL()).hostname);}catch{}};contents.on('did-navigate',title);contents.on('page-title-updated',event=>{event.preventDefault();title();});popup.on('closed',()=>{this.authWindows.delete(popup);if(reloadWorkspace&&!this.disposed&&this.visible&&!this.view?.webContents.isDestroyed())this.view.webContents.reload();});}
   openAuthWindow(url){if(!publicHTTPS(url)||this.authWindows.size>=4||this.disposed)return;const popup=new this.electron.BrowserWindow({parent:this.window,width:620,height:820,title:'Figma 登录 · '+new URL(url).hostname,webPreferences:{...WEB_PREFERENCES,session:this.session}});this.secureAuthWindow(popup);void popup.loadURL(url).catch(()=>{});}
-  navigate(url){if(this.disposed)throw new Error('Figma 网页宿主已关闭');this.initialize();if(!isFigmaNavigation(url))throw new Error('Figma 导航地址无效');const generation=++this.navigationGeneration;this.previousURL=this.url;this.requestedURL=url;this.url=url;this.loading=true;this.error=null;this.emit();void this.view.webContents.loadURL(url).catch(error=>{if(!this.disposed&&generation===this.navigationGeneration&&error.code!=='ERR_ABORTED'){this.loading=false;this.error=error.message;this.emit();}});}
+  beginNavigation(url) {
+    const generation=++this.navigationGeneration;
+    this.previousURL=this.url;
+    this.requestedURL=url;
+    this.initialNavigationURL=url;
+    this.url=url;
+    this.loading=true;
+    this.error=null;
+    this.timedOutNavigation=null;
+    clearTimeout(this.navigationTimer);
+    this.navigationTimer=setTimeout(()=>{
+      if(!this.disposed&&generation===this.navigationGeneration&&this.loading){
+        this.finishNavigation('Figma 页面加载超时。请检查网络后重新打开，或在 Figma 中查看。',generation);
+      }
+    },this.navigationTimeoutMs);
+    this.navigationTimer.unref?.();
+    this.applyBounds();
+    this.emit();
+    return generation;
+  }
+  updateLocation(url) {
+    if(!isFigmaNavigation(url)||this.loading&&url===this.previousURL&&url!==this.requestedURL)return false;
+    const requestedFile=contextFromURL(this.requestedURL).fileKey, actualFile=contextFromURL(url).fileKey;
+    if(this.loading&&requestedFile&&actualFile&&requestedFile!==actualFile)return false;
+    this.url=url;
+    return true;
+  }
+  finishNavigation(error=null,timedOutNavigation=null) {
+    clearTimeout(this.navigationTimer);
+    this.navigationTimer=null;
+    this.loading=false;
+    this.error=error;
+    this.timedOutNavigation=timedOutNavigation;
+    this.applyBounds();
+    this.emit();
+  }
+  navigate(url) {
+    if(this.disposed)throw new Error('Figma 网页宿主已关闭');
+    if(!isFigmaNavigation(url))throw new Error('Figma 导航地址无效');
+    this.initialize();
+    const generation=this.beginNavigation(url);
+    void this.view.webContents.loadURL(url).catch(error=>{
+      if(!this.disposed&&generation===this.navigationGeneration&&this.loading&&error.code!=='ERR_ABORTED'){
+        this.finishNavigation(error.message);
+      }
+    });
+  }
   show({url,bounds,projectId}={}) {
     if(this.disposed)throw new Error('Figma 网页宿主已关闭');
     const nextProject = projectId === undefined ? this.projectId : normalizeProjectId(projectId);
+    const ownerURL=this.ownerContents.getURL();
+    if (this.ownerNavigationURL) return this.hide();
+    if (!ownerAllowsFigma(ownerURL,this.baseURL,nextProject)) {
+      return ownerAllowsFigma(ownerURL,this.baseURL,this.projectId) ? this.status() : this.hide();
+    }
     const sameProject = nextProject === this.projectId;
     const resumeCurrent = sameProject && url === this.url && isFigmaNavigation(url);
     const nextURL = url ? (resumeCurrent ? url : normalizeFigmaURL(url)) : (sameProject && this.workspaceTarget || DEFAULT_URL);
@@ -318,13 +451,41 @@ class FigmaHostManager {
     this.visible = true;
     this.bounds = nextBounds;
     this.applyBounds();
-    if (nextURL !== this.url || !this.view.webContents.getURL() || this.error) this.navigate(nextURL);
+    const inFlight = this.loading && (sameLoadTarget(nextURL,this.initialNavigationURL) || sameLoadTarget(nextURL,this.requestedURL));
+    const loaded = sameLoadTarget(nextURL,this.url) && this.view.webContents.getURL();
+    if (!inFlight && (!loaded || this.error)) this.navigate(nextURL);
     this.emit();
     return this.status();
   }
-  hide(){this.visible=false;this.view?.setVisible(false);this.emit();return this.status();}
+  hide(){this.visible=false;this.detachView();this.emit();return this.status();}
   updateBounds(bounds){this.bounds=normalizeBounds(bounds);this.applyBounds();this.emit();return this.status();}
-  applyBounds(){if(!this.view||!this.bounds||this.disposed||this.window.isDestroyed())return;const[w,h]=this.window.getContentSize(),x=Math.max(0,Math.min(w,this.bounds.x)),y=Math.max(0,Math.min(h,this.bounds.y));this.view.setBounds({x,y,width:Math.max(1,Math.min(w-x,this.bounds.width)),height:Math.max(1,Math.min(h-y,this.bounds.height))});this.view.setVisible(this.visible&&this.bounds.width>1&&this.bounds.height>1&&x<w&&y<h);}
+  detachView(){
+    if(!this.viewAttached||!this.view)return;
+    this.viewAttached=false;
+    if(this.window.isDestroyed())return;
+    const contents=this.view.webContents;
+    const restoreFocus=!contents.isDestroyed()&&contents.isFocused?.();
+    this.view.setVisible(false);
+    this.window.contentView.removeChildView(this.view);
+    if(restoreFocus&&!this.ownerContents.isDestroyed())this.ownerContents.focus();
+  }
+  applyBounds(){
+    if(!this.view||!this.bounds||this.disposed||this.window.isDestroyed())return;
+    const [width,height]=this.window.getContentSize();
+    const x=Math.max(0,Math.min(width,this.bounds.x)),y=Math.max(0,Math.min(height,this.bounds.y));
+    if(!this.visible||this.error||this.ownerNavigationURL||
+      !ownerAllowsFigma(this.ownerContents.getURL(),this.baseURL,this.projectId)||
+      this.bounds.width<=1||this.bounds.height<=1||x>=width||y>=height){
+      this.detachView();
+      return;
+    }
+    this.view.setBounds({x,y,width:Math.min(width-x,this.bounds.width),height:Math.min(height-y,this.bounds.height)});
+    if(!this.viewAttached){
+      this.window.contentView.addChildView(this.view);
+      this.viewAttached=true;
+      this.view.setVisible(true);
+    }
+  }
   async openExternal(url){const target=normalizeFigmaURL(url||this.url||DEFAULT_URL);await this.electron.shell.openExternal(target);return{opened:true,url:target};}
   async revealBridgePlugin({projectId}={}){
     const id=normalizeProjectId(projectId??this.projectId),url=new URL('/__local/figma/metadata',this.baseURL);if(id!==null)url.searchParams.set('projectId',id);const response=await this.fetch(url,{headers:{Origin:this.baseURL.origin},signal:AbortSignal.timeout(10000)});const metadata=await response.json();if(!response.ok)throw new Error(metadata.error||'Figma 插件元数据不可用');
@@ -338,12 +499,12 @@ class FigmaHostManager {
     if(this.disposed||!this.hasLivePage())return Promise.resolve(true);
     const view=this.view,contents=view.webContents;let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});this.closeAttempt=promise;
     const cleanup=()=>{clearTimeout(timer);contents.removeListener('destroyed',destroyed);if(this.closeAttempt===promise)this.closeAttempt=null;this.closeDecision=null;};
-    const destroyed=()=>{cleanup();try{this.window.contentView.removeChildView(view);}catch{}if(this.view===view)this.view=null;this.visible=false;this.loading=false;this.emit();resolve(true);};
+    const destroyed=()=>{cleanup();if(this.view===view){this.detachView();this.view=null;}this.visible=false;this.loading=false;this.emit();resolve(true);};
     const timer=setTimeout(()=>{cleanup();reject(Object.assign(new Error('Figma 页面未完成关闭，窗口已保留；请确认网页状态后重试。'),{code:'FIGMA_CLOSE_FAILED'}));},timeoutMs);
     this.closeDecision=leave=>{if(leave)return;cleanup();resolve(false);};contents.once('destroyed',destroyed);
     try{contents.close({waitForBeforeUnload:true});}catch(error){cleanup();reject(Object.assign(error,{code:'FIGMA_CLOSE_FAILED'}));}
     return promise;
   }
-  dispose(){if(this.disposed)return;this.disposed=true;this.visible=false;if(this.draftWindow&&!this.draftWindow.isDestroyed())this.draftWindow.destroy();for(const popup of this.authWindows){try{popup.destroy();}catch{}}this.authWindows.clear();if(this.download)this.session?.removeListener('will-download',this.download);if(this.view){try{this.window.contentView.removeChildView(this.view);}catch{}if(!this.view.webContents.isDestroyed())this.view.webContents.close({waitForBeforeUnload:false});this.view=null;}this.window.removeListener('resize',this.resize);this.ownerContents.removeListener('did-start-navigation',this.navigation);this.ownerContents.removeListener('did-navigate',this.navigated);}
+  dispose(){if(this.disposed)return;this.disposed=true;this.visible=false;clearTimeout(this.navigationTimer);if(this.draftWindow&&!this.draftWindow.isDestroyed())this.draftWindow.destroy();for(const popup of this.authWindows){try{popup.destroy();}catch{}}this.authWindows.clear();if(this.download)this.session?.removeListener('will-download',this.download);if(this.view){this.detachView();if(!this.view.webContents.isDestroyed())this.view.webContents.close({waitForBeforeUnload:false});this.view=null;}this.window.removeListener('resize',this.resize);this.ownerContents.removeListener('did-start-navigation',this.navigation);this.ownerContents.removeListener('did-navigate',this.navigated);this.ownerContents.removeListener('did-navigate-in-page',this.ownerInPage);this.ownerContents.removeListener('did-fail-load',this.ownerLoadFailed);}
 }
 module.exports={FigmaHostManager,PARTITION,DEFAULT_URL,WEB_PREFERENCES,normalizeFigmaURL,isFigmaNavigation,allowsRemoteRequest,allowsFigmaThumbnailRequest,bridgeEndpoint,allowsBridgeRequest,allowsBridgeHeaders,contextFromURL,draftFromURL,normalizeBounds,normalizeProjectId,permitsGesturePermission,isTrustedLocalMainFrame};

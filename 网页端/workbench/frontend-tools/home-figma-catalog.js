@@ -20,6 +20,7 @@ export function createHomeFigmaDraft({native,request,origin,navigate,isHome,onCh
       navigate(route);
       draftURL=null;
       status('idle','');
+      return true;
     }catch(error){
       if(!active())return;
       status('idle',draftURL?'设计稿已在 Figma 创建。点击“继续打开”重试。':error?.message||'暂时无法在 Figma 新建设计稿，请重试。',true);
@@ -50,14 +51,17 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
   function feedback(text){if(controls)controls.notice.textContent=text;}
   function renderDraft(state=draft?.snapshot()){
     if(!state||!controls?.create||!host?.isConnected)return;
-    controls.create.disabled=state.phase!=='idle';
+    const pending=state.phase!=='idle';
+    controls.create.disabled=pending;
+    controls.grid.inert=pending;
+    controls.notice.hidden=pending;
     controls.create.textContent=state.phase==='creating'?'正在新建…':state.phase==='opening'?'正在打开…':state.canResume?'继续打开':'新建设计稿';
     controls.draftNotice.textContent=state.message;controls.draftNotice.dataset.kind=state.failed?'error':'info';
   }
   async function openFile(file,button){
-    if(opening)return;
-    const operation={controller:new AbortController(),accountId:latest.accountId};opening=operation;
-    button.disabled=true;feedback('正在打开“'+file.name+'”…');
+    if(opening||(draft&&draft.snapshot().phase!=='idle'))return;
+    const operation={controller:new AbortController(),accountId:latest.accountId,message:'正在打开“'+file.name+'”…'};opening=operation;
+    button.disabled=true;feedback(operation.message);
     try{
       const response=await requestFigmaCatalogOpen(file.url,{request,open:window.open.bind(window),desktop,signal:AbortSignal.any([operation.controller.signal,AbortSignal.timeout(25000)])});
       if(!response.ok){if(response.status===401)store.unauthorized();throw Error(catalogError(response.status));}
@@ -86,7 +90,7 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
     controls.refresh.textContent=state.phase==='loading'?'刷新中…':'刷新';
     controls.count.textContent=state.files.length?'· '+state.files.length:'';
     const catalogAuth=state.phase==='unauthorized'?401:state.phase==='unconfigured'?503:null;
-    controls.notice.textContent=desktop&&catalogAuth?catalogError(catalogAuth):state.message;
+    controls.notice.textContent=opening?.message||(desktop&&catalogAuth?catalogError(catalogAuth):state.message);
     controls.notice.dataset.kind=state.phase==='error'||state.phase==='unconfigured'?'error':'info';
     const files=state.files.filter(file=>file.name.toLocaleLowerCase().includes(query));
     controls.grid.replaceChildren(...files.map(card));
@@ -125,7 +129,11 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
       draftNotice.className='figma-catalog-notice';draftNotice.setAttribute('role','status');draftNotice.setAttribute('aria-live','polite');
       controls.add.classList.remove('catalog-primary');controls.add.before(create);controls.notice.before(draftNotice);
       controls.create=create;controls.draftNotice=draftNotice;
-      create.onclick=async()=>{if(opening)return;await draft.start();window.dispatchEvent(new Event('astrix-figma-web-refresh'));};
+      create.onclick=async()=>{
+        if(opening)return;
+        const opened=await draft.start();
+        if(!opened&&active&&home())window.dispatchEvent(new Event('astrix-figma-web-refresh'));
+      };
       renderDraft();
     }
     controls.search.oninput=render;controls.refresh.onclick=()=>void store.refresh({force:true});controls.team.onclick=()=>void store.refresh({force:true,team:true});
@@ -135,8 +143,9 @@ export function installHomeFigmaCatalog({request=window.fetch.bind(window),navig
   function reconcile(){queued=false;const next=document.querySelector('[data-astrix-figma-catalog]');if(next&&next!==host)mount(next);}
   function schedule(){if(!queued){queued=true;requestAnimationFrame(reconcile);}}
   new MutationObserver(schedule).observe(document.body,{childList:true,subtree:true});
-  const passive=()=>{if(active&&home()&&host?.isConnected)void store.refresh();};
-  const returning=()=>{if(active&&home()&&host?.isConnected)void store.refresh({force:figmaCatalogReturnNeedsRefresh(latest)});};
+  const canRefresh=()=>active&&home()&&host?.isConnected&&!opening&&(!draft||draft.snapshot().phase==='idle');
+  const passive=()=>{if(canRefresh())void store.refresh();};
+  const returning=()=>{if(canRefresh())void store.refresh({force:figmaCatalogReturnNeedsRefresh(latest)});};
   addEventListener('astrix-figma-session',event=>{store.setSession(event.detail,{refresh:active&&home()&&Boolean(host?.isConnected)});});
   addEventListener('focus',returning);document.addEventListener('visibilitychange',returning);addEventListener('popstate',schedule);
   const poll=setInterval(passive,60000);

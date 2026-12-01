@@ -8,6 +8,8 @@ let webLoginBusy=false,webLoginState='unknown';
 let designPane='layers',switchingPane=false;
 let disposed=false,directNative=window.m0LocalDesktop?.figmaHost||null,hostShown=false,hostPending=false,hostWanted=false,noticeTimer,contextKey='',savedURL='',pollFlight=null,directVersion=0,directInFlightVersion=0,persistTail=Promise.resolve();
 let nativeProbe=null;
+let nextBridgePoll=0;
+const nativeProbeTimeout=20000;
 const hostAcks=new Map();
 const query=extra=>{const params=new URLSearchParams(extra);if(projectId)params.set('projectId',projectId);return params.toString();};
 async function api(route,options={}){const response=await fetch(route,{...options,headers:{'content-type':'application/json',...options.headers}});const body=await response.json();if(!response.ok)throw Object.assign(Error(body.error?.message||body.error||`HTTP ${response.status}`),{status:response.status});return body;}
@@ -87,6 +89,17 @@ function nativeLocation(value,fileKey){
 function sameNativeLocation(left,right){
   return Boolean(left&&right&&left.fileKey===right.fileKey&&left.nodeId===right.nodeId);
 }
+function canonicalWorkspaceURL(value,selection){
+  const url=new URL(value);
+  url.hostname='www.figma.com';
+  if(selection&&!linkNodeId(url.searchParams.get('node-id'))){
+    url.searchParams.set('node-id',selection.nodeId.replace(':','-'));
+  }
+  url.hash='';
+  const preserved=new Set(['node-id','page-id','mode','viewport','scaling','content-scaling','hide-ui']);
+  for(const key of [...url.searchParams.keys()])if(!preserved.has(key))url.searchParams.delete(key);
+  return url.href;
+}
 function nativeLinkTarget(){
   const host=state.host;
   if(disposed||!state.native||state.online||!host?.available||host.mode!=='remote-figma-web'||host.loading||host.error||
@@ -136,12 +149,16 @@ async function syncNativeLink(force=false,{keepCurrent=false}={}){
   try{
     await persistURL(probe.url);
     if(!isCurrent())return;
-    const result=await api('/__local/figma/native-agent?'+query({nodeId:probe.nodeId}),{signal:probe.controller.signal});
+    const signal=AbortSignal.any([probe.controller.signal,AbortSignal.timeout(nativeProbeTimeout)]);
+    const result=await api('/__local/figma/native-agent?'+query({nodeId:probe.nodeId}),{signal});
     if(!isCurrent())return;
     probe.context=result.available===true?verifiedNativeContext(result.context,probe):null;
     if(!probe.context)probe.error='无法核对当前 Figma 页面或图层，请重新选择或刷新选区。';
   }catch(error){
-    if(isCurrent()&&error.name!=='AbortError'){probe.context=null;probe.error=error.message;}
+    if(isCurrent()&&error.name!=='AbortError'){
+      probe.context=null;
+      probe.error=error.name==='TimeoutError'?'聊天连接检查超时。画布可继续手动编辑，点击「刷新选区」重试。':error.message;
+    }
   }
   finally{
     if(nativeProbe===probe){probe.checking=false;renderSelection();}
@@ -164,7 +181,8 @@ function context(){
 function publishContext(){
   const value=state.online?context():nativeProbe?.context||context();
   const chat={fileOpen:Boolean(state.fileKey),online:state.online,writeState:chatWriteState,
-    checkingNative:!state.online&&nativeProbe?.checking===true};
+    checkingNative:!state.online&&nativeProbe?.checking===true,
+    nativeError:!state.online&&Boolean(nativeProbe?.error)};
   const key=JSON.stringify([value,chat]);
   if(key===contextKey)return;
   contextKey=key;
@@ -223,13 +241,10 @@ async function persistURL(url){
   persistTail=persistTail.catch(()=>{}).then(async()=>{
     const current=nativeLocation(state.url,state.fileKey);
     if(state.url!==url&&!sameNativeLocation(selection,current))return;
-    const binding=new URL(state.url);
-    if(current&&!linkNodeId(binding.searchParams.get('node-id'))){
-      binding.searchParams.set('node-id',current.nodeId.replace(':','-'));
-    }
-    if(savedURL===binding.href)return;
-    const saved=await api('/__local/figma/workspace?'+query(),{method:'PUT',body:JSON.stringify({url:binding.href})});
-    savedURL=saved.url||binding.href;
+    const binding=canonicalWorkspaceURL(state.url,current);
+    if(savedURL===binding)return;
+    const saved=await api('/__local/figma/workspace?'+query(),{method:'PUT',body:JSON.stringify({url:binding})});
+    savedURL=saved.url||binding;
   });return persistTail;
 }
 function setTargetURL(value,{persist=false}={}){
@@ -410,5 +425,14 @@ async function initialize(){
 }
 
 new ResizeObserver(()=>{if(directNative)void updateDirectHost();else emit('host-request',{action:'layout'});}).observe($('figma-native-host'));addEventListener('visibilitychange',()=>{if(document.hidden){if(directNative)void directNative.hide();else emit('host-request',{action:'hide'});}else if(!document.querySelector('dialog[open]'))void hostRequest('show');});addEventListener('pagehide',()=>{disposed=true;clearNativeLink();if(directNative)void directNative.hide();else emit('host-request',{action:'hide'});emit('context',{fileKey:'',sessionId:'',targetNodeIds:[]});});
-setInterval(()=>{if(!document.hidden)void poll();},500);setInterval(()=>void pollOAuth(),5000);addEventListener('focus',()=>void pollOAuth());void pollOAuth();void initialize();
+setInterval(()=>{
+  if(document.hidden||!state.ready)return;
+  const now=Date.now();
+  const waitingForPlugin=$('pair-dialog').open||Boolean(state.sessionId);
+  if(!state.online&&!waitingForPlugin&&now<nextBridgePoll)return;
+  nextBridgePoll=now+2500;
+  void poll();
+},500);
+setInterval(()=>{if(!document.hidden)void pollOAuth();},5000);
+addEventListener('focus',()=>void pollOAuth());void pollOAuth();void initialize();
 window.m0FigmaWorkspace=Object.freeze({getStatus:()=>({projectId,fileKey:state.fileKey,url:state.url,sessionId:state.sessionId,online:state.online,native:state.native,selection:structuredClone(state.selection),host:structuredClone(state.host),aiWrite:state.aiWrite,commandBusy:state.commandBusy,phase:state.phase,oauth:{configured:oauthSession.configured,authenticated:oauthSession.authenticated,user:oauthSession.user?{handle:oauthSession.user.name}:null}}),getContext:context});

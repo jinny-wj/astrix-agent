@@ -20,6 +20,7 @@ const SAFE_SESSION_ID = /^[A-Za-z0-9_-]{32,128}$/;
 const SAFE_TEAM_ID = /^\d{5,32}$/;
 const SAFE_PROJECT_ID = /^\d{5,32}$/;
 const MAX_SYNC_FILES = 60;
+const RECENT_CATALOG_VERIFICATION_MS = 60_000;
 const SYNC_METADATA_BATCH = 10;
 const SESSION_STORAGE_AAD = Buffer.from('design-studio:figma-oauth-sessions:v1');
 const oauthServerHandlers = new WeakMap();
@@ -35,6 +36,7 @@ function oauthScopes() {
 export function createFigmaOAuthMiddleware(options) {
     let catalogCandidates = options.getCatalogCandidates;
     const catalogBackoff = new Map();
+    const recentCatalogFiles = new Map();
     const namespace = options.cookieNamespace?.trim() ?? '';
     if (namespace && !/^[A-Za-z0-9_-]{1,80}$/.test(namespace)) {
         throw new Error('Invalid Figma OAuth cookie namespace.');
@@ -1596,8 +1598,8 @@ export function createFigmaOAuthMiddleware(options) {
         });
     }
 
-    // The catalog stores discovery URLs, never tokens or trusted cached file
-    // names. Every returned card is verified with this request's OAuth account.
+    // The catalog persists discovery URLs only. Every returned card is
+    // verified with this request's OAuth account.
     function catalogURL(value) {
         let url;
         try { url = new URL(typeof value === 'string' ? value.trim() : ''); } catch {}
@@ -1674,8 +1676,18 @@ export function createFigmaOAuthMiddleware(options) {
     }
     async function verifiedCatalogFile(context,response,value,source='saved') {
         const candidate=catalogURL(value);
-        const metadata=normalizeFileMetadata(candidate.key,await catalogFetch(context,response,`/v1/files/${encodeURIComponent(candidate.key)}/meta`));
+        const cacheKey=JSON.stringify([context.sessionId,context.accountId,candidate.key]);
+        let metadata;
+        try{
+            metadata=normalizeFileMetadata(candidate.key,await catalogFetch(context,response,`/v1/files/${encodeURIComponent(candidate.key)}/meta`));
+        }catch(error){
+            if([401,403,404].includes(error.status))recentCatalogFiles.delete(cacheKey);
+            throw error;
+        }
         assertCatalogLive(context,response);
+        recentCatalogFiles.delete(cacheKey);
+        if(recentCatalogFiles.size>=MAX_SYNC_FILES*4)recentCatalogFiles.delete(recentCatalogFiles.keys().next().value);
+        recentCatalogFiles.set(cacheKey,{metadata,expiresAt:Date.now()+RECENT_CATALOG_VERIFICATION_MS});
         // The URL is canonical and not copied from untrusted metadata fields.
         return {...metadata,url:candidate.url,accountId:context.accountId,source};
     }
@@ -1684,9 +1696,18 @@ export function createFigmaOAuthMiddleware(options) {
         for(const file of files){byKey.delete(file.key);byKey.set(file.key,{key:file.key,url:file.url,source:file.source});}
         writeCatalog(accountId,{...current,files:[...byKey.values()].slice(-MAX_SYNC_FILES)});
     }
-    async function resolveCatalogFile(request,response,value) {
+    async function resolveCatalogFile(request,response,value,{reuseRecent=false}={}) {
         const context=await catalogContext(request,response);
-        const file=await verifiedCatalogFile(context,response,value);
+        const candidate=catalogURL(value);
+        const cacheKey=JSON.stringify([context.sessionId,context.accountId,candidate.key]);
+        const recent=reuseRecent?recentCatalogFiles.get(cacheKey):undefined;
+        // The desktop card's click may immediately follow catalog verification.
+        // The same live OAuth session is still required, and the native editor
+        // separately checks access when opening the real Figma file.
+        assertCatalogLive(context,response);
+        const file=recent?.expiresAt>Date.now()
+            ? {...recent.metadata,url:candidate.url,accountId:context.accountId,source:'saved'}
+            : await verifiedCatalogFile(context,response,candidate.url);
         saveCatalogFiles(context.accountId,[file]);
         return {accountId:context.accountId,file};
     }
