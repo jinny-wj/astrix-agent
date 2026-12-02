@@ -14,6 +14,7 @@ function mockContents(){
   contents.loadURL=async url=>{assert.equal(url,target);loading=true;};
   contents.commit=url=>{current=url;loading=true;contents.emit('did-navigate',{},url,200,'OK');};
   contents.finish=()=>{loading=false;contents.emit('did-finish-load');};
+  contents.stop=()=>{loading=false;contents.emit('did-stop-loading');};
   return contents;
 }
 
@@ -36,6 +37,30 @@ test('a failed target main-frame load rejects while unrelated and subframe failu
   const failure=assert.rejects(navigation,error=>error instanceof Error);
   contents.emit('did-fail-load',{},-105,'ERR_NAME_NOT_RESOLVED',target,true);
   await failure;assert.deepEqual(contents.eventNames(),[],'failed navigation removes all temporary listeners');
+});
+
+test('a provisional cancellation rejects without waiting for a committed load failure',async()=>{
+  const contents=mockContents();
+  const cancelled=assert.rejects(navigateAndWait(contents,target,{timeoutMs:1000}),/ERR_ABORTED/);
+  contents.emit('did-fail-provisional-load',{},-3,'ERR_ABORTED',target,true);
+  await cancelled;
+  assert.deepEqual(contents.eventNames(),[]);
+});
+
+test('an early loadURL resolution and stop without commit release the target navigation',async()=>{
+  const contents=mockContents();
+  const navigation=navigateAndWait(contents,target,{timeoutMs:1000});
+  let settled=false;
+  navigation.then(()=>{settled=true;},()=>{settled=true;});
+  contents.stop();
+  await nextTurn();
+  assert.equal(settled,false);
+
+  contents.emit('did-start-navigation',{url:target,isMainFrame:true,isSameDocument:false});
+  const cancelled=assert.rejects(navigation,/was cancelled/);
+  contents.stop();
+  await cancelled;
+  assert.deepEqual(contents.eventNames(),[]);
 });
 
 test('timeout rejects a navigation without commit and cleans every listener',async()=>{

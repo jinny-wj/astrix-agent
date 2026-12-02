@@ -168,7 +168,9 @@ const enqueueLocalPage = createLocalNavigationQueue(async url => {
       !mainWindow.webContents.isCrashed()) return;
   navigationTrace('local-page-request', { url });
   navigationTarget = url;
-  activeSurface = 'none';surfaceRequest++;figmaHost?.hide();
+  const previousSurface = activeSurface;
+  const request = ++surfaceRequest;
+  activeSurface = 'none';
   if (originalEditor) originalEditor.allowNavigate = true;
   try {
     await originalEditor?.flush();
@@ -180,6 +182,8 @@ const enqueueLocalPage = createLocalNavigationQueue(async url => {
     if (activeSurface==='none') mainWindow.webContents.focus();
     navigationTrace('local-page-loaded', { url, actual: mainWindow.webContents.getURL() });
   } catch (error) {
+    figmaHost?.restoreFailedOwnerNavigation(url);
+    if (request === surfaceRequest && previousSurface === 'figma' && figmaHost?.visible) activeSurface = 'figma';
     navigationTrace('local-page-failed', { url, error: error.message });
     throw error;
   } finally {

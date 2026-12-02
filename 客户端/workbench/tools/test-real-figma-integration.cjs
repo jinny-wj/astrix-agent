@@ -3,7 +3,7 @@ const {getLayout}=require('../../../packages/astrix-workbench/layout.cjs');
 const layout=getLayout();
 // Real desktop host and recovered M0 shell. Plugin execution uses an explicitly
 // named Plugin API fixture, never an authenticated Figma account.
-const {app,session:electronSession}=require('electron');
+const {app,dialog,session:electronSession}=require('electron');
 const {mkdtempSync,rmSync}=require('node:fs'),os=require('node:os');
 const fs=require('node:fs/promises'),path=require('node:path');
 const checkDraftOpenRecovery=process.argv.includes('--draft-open-recovery');
@@ -13,7 +13,8 @@ const checkMotionBridgeOnly=checkMotionPluginOnly||process.argv.includes('--moti
 const checkChatWebpOnly=process.argv.includes('--chat-webp-replacement');
 const checkChatSvgOnly=process.argv.includes('--chat-svg-import');
 const checkChatImageOnly=checkChatWebpOnly||checkChatSvgOnly||process.argv.includes('--chat-image-replacement');
-const root=path.resolve(__dirname,'..'),port=checkChatImageOnly?4364:checkMotionBridgeOnly?4363:checkDraftHandoff?4362:4361,origin='http://127.0.0.1:'+port;
+const checkWorkbenchNavigation=process.argv.includes('--workbench-navigation-recovery');
+const root=path.resolve(__dirname,'..'),port=checkWorkbenchNavigation?4365:checkChatImageOnly?4364:checkMotionBridgeOnly?4363:checkDraftHandoff?4362:4361,origin='http://127.0.0.1:'+port;
 const checkDesignPanelsOnly=process.argv.includes('--design-panels');
 const checkStartupRecoveryOnly=process.argv.includes('--workspace-startup-recovery');
 const captureScreenshots=!checkDraftHandoff&&!process.argv.includes('--skip-screenshots');
@@ -29,9 +30,10 @@ process.env.M0_LOCAL_DATA_DIR=path.join(root,'.local-data/real-figma-integration
 const draftTestRoot=checkDraftHandoff?mkdtempSync(path.join(os.tmpdir(),'astrix-draft-handoff-')):null;
 const motionTestRoot=checkMotionBridgeOnly?mkdtempSync(path.join(os.tmpdir(),'astrix-motion-bridge-')):null;
 const imageTestRoot=checkChatImageOnly?mkdtempSync(path.join(os.tmpdir(),'astrix-chat-image-')):null;
-const isolatedRoot=draftTestRoot||motionTestRoot||imageTestRoot;
+const navigationTestRoot=checkWorkbenchNavigation?mkdtempSync(path.join(os.tmpdir(),'astrix-navigation-recovery-')):null;
+const isolatedRoot=draftTestRoot||motionTestRoot||imageTestRoot||navigationTestRoot;
 if(isolatedRoot){
-  Object.assign(process.env,{ASTRIX_PROFILE:checkChatImageOnly?'chat-image':checkMotionBridgeOnly?'motion-bridge':'draft-handoff',ASTRIX_PORT:String(port),
+  Object.assign(process.env,{ASTRIX_PROFILE:checkWorkbenchNavigation?'navigation-recovery':checkChatImageOnly?'chat-image':checkMotionBridgeOnly?'motion-bridge':'draft-handoff',ASTRIX_PORT:String(port),
     ASTRIX_STATE_ROOT:isolatedRoot,ASTRIX_PROFILE_ROOT:path.join(isolatedRoot,'profiles'),ASTRIX_DATA_DIR:path.join(isolatedRoot,'data'),
     ASTRIX_WORKSPACE:path.join(isolatedRoot,'workspace'),ASTRIX_DIAGNOSTICS_DIR:path.join(isolatedRoot,'diagnostics')});
   delete process.env.ASTRIX_URL;
@@ -40,6 +42,7 @@ if(isolatedRoot){
 }
 const report={mode:checkChatSvgOnly?'isolated-desktop-chat-svg-import':checkChatWebpOnly?'isolated-desktop-chat-webp-replacement':
   checkChatImageOnly?'isolated-desktop-chat-image-replacement':
+  checkWorkbenchNavigation?'isolated-desktop-navigation-recovery':
   checkMotionBridgeOnly?'isolated-desktop-motion-and-bridge-fixture':
   checkDraftHandoff?'signed-in-draft-handoff-fixture':'real-website-desktop-and-plugin-api-fixture',
   assertions:{},steps:[]};let win,finishing=false,pump,ui,plugin,fixtureGuestPull;
@@ -900,6 +903,67 @@ async function checkFigmaRendererRecovery(host){
   }finally{host.onStatus=deliver;}
   console.log('Step: isolated Figma renderer restarted on the same draft without replacing the workbench');
 }
+async function checkAbortedWorkbenchNavigation(host){
+  const owner=win.webContents;
+  const ownerURL=owner.getURL(),view=host.view,guestURL=view?.webContents.getURL();
+  const draft='切换页面失败后保留的聊天草稿';
+  const inputSelector='.input-box[contenteditable]';
+  const network=owner.session.webRequest;
+  const showErrorBox=dialog.showErrorBox;
+  const permitTestUnload=event=>event.preventDefault();
+  let navigationError;
+  await main(`document.querySelector(${JSON.stringify(inputSelector)}).textContent=${JSON.stringify(draft)}`);
+  dialog.showErrorBox=(title,message)=>{
+    if(title==='页面尚未切换')navigationError=message;
+    else showErrorBox(title,message);
+  };
+  owner.on('will-prevent-unload',permitTestUnload);
+  try{
+    for(const queued of [false,true]){
+      const destination=origin+'/__fixture_owner_navigation/'+(queued?'queued':'direct');
+      const filter={urls:[origin+'/__fixture_owner_navigation/*']};
+      let allowRequest,pendingLoad,loadError;
+      network.onBeforeRequest(filter,(details,callback)=>{
+        if(details.url===destination)allowRequest=callback;
+        else callback({});
+      });
+      try{
+        if(queued){
+          await main(`void window.open(${JSON.stringify(destination)},'_blank')`);
+        }else{
+          pendingLoad=owner.loadURL(destination).then(()=>null,error=>{loadError=error;return error;});
+        }
+        try{
+          await until(()=>allowRequest&&!host.status().visible,'Main-frame navigation hides the original native Figma view',7000);
+        }catch(error){
+          throw Error(error.message+' '+JSON.stringify({queued,held:Boolean(allowRequest),visible:host.status().visible,
+            loading:owner.isLoadingMainFrame(),loadError:loadError?.message,navigationError}),{cause:error});
+        }
+        owner.stop();
+        await until(()=>!owner.isLoadingMainFrame(),'The withheld main-frame request stops',6000);
+        allowRequest({});
+        allowRequest=null;
+        if(queued){
+          await until(()=>navigationError,'Astrix finishes its local navigation request',6000);
+        }else await pendingLoad;
+        if(owner.getURL()!==ownerURL)throw Error('The withheld main-frame navigation unexpectedly committed');
+        await until(()=>host.status().visible&&win.contentView.children.includes(view),
+          'Aborted navigation reattaches the existing native Figma view',6000);
+        const sameWorkspace=owner.getURL()===ownerURL&&host.view===view&&view.webContents.getURL()===guestURL&&
+          await main(`document.querySelector(${JSON.stringify(inputSelector)}).textContent===${JSON.stringify(draft)}`);
+        report.assertions[queued?'abortedAstrixNavigationRetainsFigmaAndChat':'abortedMainNavigationRetainsFigmaAndChat']=sameWorkspace;
+      }finally{
+        allowRequest?.({});
+        network.onBeforeRequest(filter,null);
+      }
+    }
+  }finally{
+    owner.removeListener('will-prevent-unload',permitTestUnload);
+    dialog.showErrorBox=showErrorBox;
+    if(owner.getURL()===ownerURL)await main(`document.querySelector(${JSON.stringify(inputSelector)}).textContent=''`);
+  }
+  console.log('Step: canceled main and Astrix navigation retained the native Figma canvas and unsent chat');
+}
 async function checkAuthorshipHeatmap(generated,title,authorshipQuery){
   selectFixtureLayers([generated]);
   await until(()=>main(`window.__astrixFigmaChatContext()?.targetNodeIds.join()===${JSON.stringify(generated.id)}`),
@@ -1550,6 +1614,11 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   report.assertions.realSelectionContext=await main(`window.__M0_FIGMA_CONTEXT__?.fileKey===${JSON.stringify(plugin.figma.fileKey)}&&window.__M0_FIGMA_CONTEXT__.targetNodeIds.includes('1:1')`);
   await checkChatSelection();
   await checkDesignPanelSwitch(host,remote);
+  if(checkWorkbenchNavigation){
+    await checkAbortedWorkbenchNavigation(host);
+    if(!Object.values(report.assertions).every(Boolean))throw Error('A workbench navigation recovery assertion failed');
+    return await finish(true);
+  }
   if(checkMotionBridgeOnly){
     await checkBridgeMotion(host);
     if(!Object.values(report.assertions).every(Boolean))throw Error('A Bridge motion integration assertion failed');

@@ -8,13 +8,17 @@ function navigateAndWait(contents, url, { timeoutMs = 20000, trace = () => {} } 
     let committed = false;
     let finished = false;
     let settled = false;
+    let currentNavigation = null;
     const matches = value => value === url;
     const cleanup = () => {
       clearTimeout(timer);
+      contents.removeListener('did-start-navigation', starting);
       contents.removeListener('did-navigate', navigated);
       contents.removeListener('did-navigate-in-page', navigatedInPage);
       contents.removeListener('did-finish-load', loaded);
       contents.removeListener('did-fail-load', failed);
+      contents.removeListener('did-fail-provisional-load', failed);
+      contents.removeListener('did-stop-loading', stopped);
       contents.removeListener('render-process-gone', rendererGone);
       contents.removeListener('destroyed', destroyed);
     };
@@ -25,6 +29,11 @@ function navigateAndWait(contents, url, { timeoutMs = 20000, trace = () => {} } 
       error ? reject(error) : resolve();
     };
     const check = () => { if (committed && finished && matches(contents.getURL())) settle(); };
+    function starting(details, legacyURL, inPlace, mainFrame) {
+      if ((details?.isMainFrame ?? mainFrame) && !(details?.isSameDocument ?? inPlace)) {
+        currentNavigation = {url:details?.url || legacyURL};
+      }
+    }
     function navigated(_event, actual) {
       if (!matches(actual)) return;
       committed = true;
@@ -46,15 +55,26 @@ function navigateAndWait(contents, url, { timeoutMs = 20000, trace = () => {} } 
     function failed(_event, code, description, actual, isMainFrame) {
       if (isMainFrame && matches(actual)) settle(new Error(`Local page failed to load (${code}): ${description}`));
     }
+    function stopped() {
+      const navigation = currentNavigation;
+      if (!matches(navigation?.url)) return;
+      setImmediate(() => {
+        if (settled || committed || currentNavigation !== navigation || contents.isDestroyed() || contents.isLoadingMainFrame()) return;
+        settle(new Error('Local page navigation was cancelled'));
+      });
+    }
     function destroyed() { settle(new Error('Local application window was closed during navigation')); }
     function rendererGone() {
       settle(Object.assign(new Error('Local renderer exited during navigation'), { code: 'LOCAL_RENDERER_GONE' }));
     }
     const timer = setTimeout(() => settle(new Error('Local page navigation timed out')), timeoutMs);
+    contents.on('did-start-navigation', starting);
     contents.on('did-navigate', navigated);
     contents.on('did-navigate-in-page', navigatedInPage);
     contents.on('did-finish-load', loaded);
     contents.on('did-fail-load', failed);
+    contents.on('did-fail-provisional-load', failed);
+    contents.on('did-stop-loading', stopped);
     contents.once('render-process-gone', rendererGone);
     contents.once('destroyed', destroyed);
     try {

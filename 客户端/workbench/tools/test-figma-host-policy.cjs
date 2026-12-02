@@ -1009,6 +1009,88 @@ test('owner navigation prevents stale status requests from restoring the remote 
   assert.deepEqual(view.webContents.loads,[url]);
 });
 
+test('a cancelled owner navigation restores the existing Figma view without asking the renderer to show it again',t=>{
+  const f=fixture(),owner=f.window.webContents;
+  t.after(()=>f.manager.dispose());
+  const design='http://127.0.0.1:4317/aicode-v2?id=1',home='http://127.0.0.1:4317/home';
+  const projects='http://127.0.0.1:4317/__local/projects',url='https://www.figma.com/design/FixtureKey/Fixture';
+  owner.url=design;
+  f.manager.show({url,bounds,projectId:'1'});
+  const view=f.manager.view;
+  commitOfficialNavigation(view,url);
+  assert.equal(f.manager.status().visible,true);
+
+  owner.emit('did-start-navigation',{url:home,isMainFrame:true,isSameDocument:false});
+  assert.equal(f.manager.show({url,bounds,projectId:'1'}).visible,false);
+  owner.emit('did-start-navigation',{url:projects,isMainFrame:true,isSameDocument:false});
+  owner.emit('did-fail-provisional-load',event(),-3,'ERR_ABORTED',home,true);
+  owner.emit('did-fail-provisional-load',event(),-3,'ERR_ABORTED',projects,false);
+  assert.equal(f.manager.status().visible,false);
+  owner.emit('did-fail-provisional-load',event(),-3,'ERR_ABORTED',projects,true);
+
+  assert.equal(f.manager.status().visible,true);
+  assert.equal(f.events.at(-1).visible,true);
+  assert.equal(f.manager.view,view);
+  assert.deepEqual(f.window.children,[view]);
+  assert.deepEqual(view.webContents.loads,[url]);
+});
+
+test('an explicit hide or a committed owner route prevents a late navigation failure from restoring Figma',t=>{
+  const f=fixture(),owner=f.window.webContents;
+  t.after(()=>f.manager.dispose());
+  const design='http://127.0.0.1:4317/aicode-v2?id=1',home='http://127.0.0.1:4317/home';
+  const url='https://www.figma.com/design/FixtureKey/Fixture';
+  owner.url=design;
+  f.manager.show({url,bounds,projectId:'1'});
+  const view=f.manager.view;
+  commitOfficialNavigation(view,url);
+
+  owner.emit('did-start-navigation',{url:home,isMainFrame:true,isSameDocument:false});
+  f.manager.hide();
+  owner.emit('did-fail-provisional-load',event(),-3,'ERR_ABORTED',home,true);
+  assert.equal(f.manager.status().visible,false);
+
+  assert.equal(f.manager.show({url,bounds,projectId:'1'}).visible,true);
+  owner.emit('did-start-navigation',{url:home,isMainFrame:true,isSameDocument:false});
+  commitOfficialNavigation(f.window,home);
+  owner.emit('did-fail-load',event(),-3,'ERR_ABORTED',home,true);
+  assert.equal(f.manager.status().visible,false);
+  assert.deepEqual(f.window.children,[]);
+  assert.deepEqual(view.webContents.loads,[url]);
+});
+
+test('an owner load that stops before commit restores only after the current navigation ends',async t=>{
+  const f=fixture(),owner=f.window.webContents;
+  t.after(()=>f.manager.dispose());
+  const home='http://127.0.0.1:4317/home',url='https://www.figma.com/design/FixtureKey/Fixture';
+  f.manager.show({url,bounds});
+  const view=f.manager.view;
+  commitOfficialNavigation(view,url);
+  const start=()=>owner.emit('did-start-navigation',{url:home,isMainFrame:true,isSameDocument:false});
+  const nextTurn=()=>new Promise(resolve=>setImmediate(resolve));
+
+  start();
+  owner.emit('did-stop-loading');
+  start();
+  await nextTurn();
+  assert.equal(f.manager.status().visible,false);
+  owner.isLoadingMainFrame=()=>true;
+  owner.emit('did-stop-loading');
+  await nextTurn();
+  assert.equal(f.manager.status().visible,false);
+  owner.isLoadingMainFrame=()=>false;
+  owner.emit('did-stop-loading');
+  await nextTurn();
+  assert.equal(f.manager.status().visible,true);
+
+  start();
+  owner.mainFrame={...owner.mainFrame};
+  owner.emit('did-stop-loading');
+  await nextTurn();
+  assert.equal(f.manager.status().visible,false);
+  assert.deepEqual(view.webContents.loads,[url]);
+});
+
 test('a stalled Figma renderer reveals the recovery UI and accepts a late successful load',t=>{
   const f=fixture({navigationTimeoutMs:20}),url='https://www.figma.com/design/FixtureKey/Fixture';
   t.after(()=>f.manager.dispose());

@@ -223,6 +223,8 @@ class FigmaHostManager {
     this.pendingDraftView = null;
     this.navigationTimeoutMs = navigationTimeoutMs;
     this.ownerNavigationURL = null;
+    this.ownerNavigationGeneration = 0;
+    this.ownerNavigationResume = null;
     this.viewAttached = false;
     this.recovering = false;
     this.canceledNavigation = false;
@@ -236,8 +238,13 @@ class FigmaHostManager {
     this.resize = () => this.applyBounds();
     this.navigation = (details,url,inPlace,mainFrame) => {
       if (!(details?.isMainFrame ?? mainFrame) || (details?.isSameDocument ?? inPlace)) return;
+      if (!this.ownerNavigationURL && this.visible) {
+        const frame=this.ownerContents.mainFrame;
+        this.ownerNavigationResume = {url:this.ownerContents.getURL(),frame,frameURL:frame?.url,projectId:this.projectId,view:this.view};
+      }
+      this.ownerNavigationGeneration++;
       this.ownerNavigationURL = details?.url || url;
-      this.hide();
+      this.hide({retainOwnerNavigation:true});
       this.updateDraftWindowVisibility();
     };
     this.navigated = () => {
@@ -251,16 +258,39 @@ class FigmaHostManager {
       this.updateDraftWindowVisibility();
     };
     this.ownerLoadFailed = (_event,_code,_description,url,mainFrame) => {
-      if (mainFrame && url === this.ownerNavigationURL) {
-        this.ownerNavigationURL = null;
-        this.updateDraftWindowVisibility();
-      }
+      if (mainFrame) this.restoreFailedOwnerNavigation(url);
+    };
+    this.ownerLoadStopped = () => {
+      const url=this.ownerNavigationURL,generation=this.ownerNavigationGeneration;
+      if (!url) return;
+      // A cancelled provisional navigation can stop without any failure event.
+      setImmediate(()=>{
+        if (!this.disposed && !this.ownerContents.isDestroyed() && generation===this.ownerNavigationGeneration &&
+            !this.ownerContents.isLoadingMainFrame()) this.restoreFailedOwnerNavigation(url);
+      });
     };
     window.on('resize',this.resize);
     this.ownerContents.on('did-start-navigation',this.navigation);
     this.ownerContents.on('did-navigate',this.navigated);
     this.ownerContents.on('did-navigate-in-page',this.ownerInPage);
     this.ownerContents.on('did-fail-load',this.ownerLoadFailed);
+    this.ownerContents.on('did-fail-provisional-load',this.ownerLoadFailed);
+    this.ownerContents.on('did-stop-loading',this.ownerLoadStopped);
+  }
+  restoreFailedOwnerNavigation(url) {
+    if (url !== this.ownerNavigationURL || this.disposed || this.window.isDestroyed() || this.ownerContents.isDestroyed()) return;
+    const resume = this.ownerNavigationResume;
+    this.ownerNavigationURL = null;
+    this.ownerNavigationResume = null;
+    if (resume && !this.closeAttempt && !this.ownerContents.isCrashed?.() && this.ownerContents.mainFrame === resume.frame &&
+        resume.frame?.url === resume.frameURL && this.ownerContents.getURL() === resume.url &&
+        ownerAllowsFigma(resume.url,this.baseURL,resume.projectId) &&
+        this.projectId === resume.projectId && this.view === resume.view) {
+      this.visible = true;
+      this.applyBounds();
+      this.emit();
+    }
+    this.updateDraftWindowVisibility();
   }
   status(){return{available:!this.disposed,mode:'remote-figma-web',visible:this.viewAttached,loading:this.loading,recovering:this.recovering,canceledNavigation:this.canceledNavigation,url:this.url,...contextFromURL(this.url),title:this.title,error:this.error,projectId:this.projectId,bounds:(this.hasLivePage()?this.view.getBounds():null)||this.bounds};}
   emit(){if(!this.disposed)this.onStatus(this.status());}
@@ -822,7 +852,7 @@ class FigmaHostManager {
     if(this.window.isDestroyed()||this.ownerContents.isDestroyed())return this.hide();
     const nextProject = projectId === undefined ? this.projectId : normalizeProjectId(projectId);
     const ownerURL=this.ownerContents.getURL();
-    if (this.ownerNavigationURL) return this.hide();
+    if (this.ownerNavigationURL) return this.status();
     if (!ownerAllowsFigma(ownerURL,this.baseURL,nextProject)) {
       return ownerAllowsFigma(ownerURL,this.baseURL,this.projectId) ? this.status() : this.hide();
     }
@@ -851,7 +881,10 @@ class FigmaHostManager {
     this.emit();
     return this.status();
   }
-  hide(){this.visible=false;this.heatmap.clear();this.detachView();this.emit();return this.status();}
+  hide({retainOwnerNavigation=false}={}){
+    if(!retainOwnerNavigation)this.ownerNavigationResume=null;
+    this.visible=false;this.heatmap.clear();this.detachView();this.emit();return this.status();
+  }
   updateBounds(bounds){this.bounds=normalizeBounds(bounds);this.applyBounds();this.emit();return this.status();}
   detachView(){
     this.heatmap.overlay.hide();
@@ -910,12 +943,12 @@ class FigmaHostManager {
     try{contents.close({waitForBeforeUnload:true});}catch(error){cleanup();reject(Object.assign(error,{code:'FIGMA_CLOSE_FAILED'}));}
     return promise;
   }
-  dispose(){if(this.disposed)return;this.disposed=true;this.visible=false;clearTimeout(this.navigationTimer);if(this.draftWindow&&!this.draftWindow.isDestroyed())this.draftWindow.destroy();this.releasePendingDraftView();for(const popup of this.authWindows){try{popup.destroy();}catch{}}this.authWindows.clear();if(this.download)this.session?.removeListener('will-download',this.download);
+  dispose(){if(this.disposed)return;this.disposed=true;this.visible=false;this.ownerNavigationResume=null;clearTimeout(this.navigationTimer);if(this.draftWindow&&!this.draftWindow.isDestroyed())this.draftWindow.destroy();this.releasePendingDraftView();for(const popup of this.authWindows){try{popup.destroy();}catch{}}this.authWindows.clear();if(this.download)this.session?.removeListener('will-download',this.download);
     const contents=this.view?.webContents;
     this.detachView();
     this.heatmap.dispose();
     this.view=null;
     if(contents&&!contents.isDestroyed())contents.close({waitForBeforeUnload:false});
-    this.window.removeListener('resize',this.resize);this.ownerContents.removeListener('did-start-navigation',this.navigation);this.ownerContents.removeListener('did-navigate',this.navigated);this.ownerContents.removeListener('did-navigate-in-page',this.ownerInPage);this.ownerContents.removeListener('did-fail-load',this.ownerLoadFailed);}
+    this.window.removeListener('resize',this.resize);this.ownerContents.removeListener('did-start-navigation',this.navigation);this.ownerContents.removeListener('did-navigate',this.navigated);this.ownerContents.removeListener('did-navigate-in-page',this.ownerInPage);this.ownerContents.removeListener('did-fail-load',this.ownerLoadFailed);this.ownerContents.removeListener('did-fail-provisional-load',this.ownerLoadFailed);this.ownerContents.removeListener('did-stop-loading',this.ownerLoadStopped);}
 }
 module.exports={FigmaHostManager,PARTITION,DEFAULT_URL,WEB_PREFERENCES,normalizeFigmaURL,isFigmaNavigation,allowsRemoteRequest,allowsFigmaThumbnailRequest,bridgeEndpoint,allowsBridgeRequest,allowsBridgeHeaders,contextFromURL,draftFromURL,normalizeBounds,normalizeProjectId,permitsGesturePermission,isTrustedLocalMainFrame};
