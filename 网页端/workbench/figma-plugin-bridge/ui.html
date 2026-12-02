@@ -77,7 +77,9 @@ async function confirmPairing(value,result){
 }
 function pairingFailed(connection,error,label){
   cancel(connection);
-  const instruction=error.status===409?'断开此端，重新运行插件后使用新的配对码':'请重新配对';
+  const instruction=error.code==='PAIRING_WRONG_FILE'?'请在 Astrix 当前稿件运行插件，同一配对码仍可使用'
+    :error.code==='PAIRING_BINDING_CHANGED'?'请为当前稿件重新生成配对码'
+    :error.status===409?'断开此端，重新运行插件后使用新的配对码':'请重新配对';
   status(connection,label+' · '+instruction);
   log(connection,label+'：'+(error.name==='AbortError'?'本机请求超时':error.message));
 }

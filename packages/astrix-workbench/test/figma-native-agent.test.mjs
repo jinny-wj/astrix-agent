@@ -142,7 +142,7 @@ test('an explicit page-only link requires a real page even when its numeric ID b
   const options={projectId:1,context:live,allowWrite:true,canWrite:()=>true};
   const nativeScope=await f.agent.createScope(options);
   assert.ok(nativeScope.tools.some(tool=>tool.function.name==='figma_create_layout'));
-  await assert.rejects(nativeScope.call('figma_update_nodes',{updates:[{nodeId:'1:2',name:'wrong'}]}),/未授权/);
+  await assert.rejects(nativeScope.call('figma_update_nodes',{updates:[{nodeId:'1:2',name:'wrong'}]}),/不一致/);
 
   const preview=await f.agent.inspect(1,'1:2',undefined,{previewOnly:true,resolveNode:async(binding,id,signal,options)=>{
     assert.equal(id,'1:2');
@@ -195,7 +195,7 @@ test('an empty official Figma page exposes image placement only for current atta
   assert.equal(context.pageId,'1:2');
   const options={projectId:1,context,allowWrite:true,canWrite:()=>true};
   const noImage=await f.agent.createScope(options);
-  const pageTools=['figma_get_context','figma_read_layers','figma_get_design_system','figma_create_layout','figma_update_design_system'];
+  const pageTools=['figma_get_context','figma_read_layers','figma_get_design_system','figma_update_nodes','figma_create_layout','figma_update_design_system'];
   assert.deepEqual(noImage.tools.map(tool=>tool.function.name),pageTools);
   const attached=[{id:'fixture-image',name:'Fixture.png',contentType:'image/png'}];
   const scope=await f.agent.createScope({...options,images:attached});
@@ -235,6 +235,181 @@ test('native page layout checks an explicit confirmation, the live target and th
   assert.match(approvals[0].targets[0].changes.join(' '),/Native card/);
   f.select('1-3');
   await assert.rejects(scope.call('figma_create_layout',args),/链接已变化/);
+});
+
+function sameTurnLayoutFixture(){
+  const fileKey='FixtureFigmaKey';
+  const fileUrl='https://www.figma.com/design/'+fileKey+'/Fixture';
+  const page={id:'0:1',type:'PAGE',name:'Original page',children:[]};
+  const document={id:'0:0',type:'DOCUMENT',children:[page]};
+  page.parent=document;
+  const neighbor={id:'1:1',type:'TEXT',name:'Existing text',characters:'Existing',parent:page};
+  page.children.push(neighbor);
+  const nodes=new Map([[page.id,page],[neighbor.id,neighbor]]);
+  let nextNode=2;
+  const attach=(parent,node)=>{
+    if(node.parent)node.parent.children=node.parent.children.filter(child=>child!==node);
+    parent.children.push(node);
+    node.parent=parent;
+  };
+  const build=(type,options,children=[])=>{
+    const node={id:'1:'+nextNode++,type,children:[],...options,fontName:{family:'Inter',style:'Regular'}};
+    nodes.set(node.id,node);
+    if(type==='PAGE')attach(document,node);
+    for(const child of children)attach(node,child.node);
+    return {node,set:change=>Object.assign(node,change)};
+  };
+  const figma={currentPage:page,getNodeByIdAsync:async id=>nodes.get(id),loadFontAsync:async()=>{},mixed:Symbol(),
+    async setCurrentPageAsync(next){this.currentPage=next;}};
+  const $fig={page:(options,children)=>build('PAGE',options,children),frame:(options,children)=>build('FRAME',options,children),
+    text:options=>build('TEXT',options),done:async()=>{},get:id=>({
+      append:child=>attach(nodes.get(id),child.node),set:change=>Object.assign(nodes.get(id),change),
+    })};
+  const binding={projectId:1,fileKey,url:fileUrl+'?page-id=0-1'};
+  const requests=[];
+  const mcp={async use(request){
+    assert.equal(request.fileKey,fileKey);
+    await request.beforeCall?.();
+    requests.push(request);
+    const result=await runInNewContext('(async()=>{'+request.code+'})()',{figma,$fig});
+    return JSON.parse(JSON.stringify(result));
+  }};
+  const agent=createFigmaNativeAgent({workspaceService:{get:async()=>binding},mcp});
+  return {mcp,agent,binding,fileUrl,page,nodes,neighbor,requests,attach};
+}
+
+const cardLayout={destination:'page',nodes:[
+  {type:'FRAME',name:'Card'},{type:'TEXT',name:'Title',parentIndex:0,text:'Draft title'},
+]};
+const editText=(nodeId,text)=>({updates:[{nodeId,text}]});
+
+test('a native turn can read and edit only its confirmed new layers on the original page',async()=>{
+  const f=sameTurnLayoutFixture(),approvals=[],writes=[];
+  const context=await f.agent.inspect(1,f.page.id);
+  let changeSelectionOnApproval=false;
+  const options={projectId:1,context,allowWrite:true,canWrite:()=>true,
+    confirmWrite:async details=>{
+      approvals.push(details);
+      if(changeSelectionOnApproval)f.binding.url=f.fileUrl+'?node-id=1-1&page-id=0-1';
+    },
+    onWrite:(details,authorship)=>writes.push({details,authorship}),
+  };
+  const scope=await f.agent.createScope(options);
+  await assert.rejects(scope.call('figma_update_nodes',editText('1:3','Before create')),/不一致/);
+  const args={...cardLayout,nodes:[...cardLayout.nodes,
+    {type:'PAGE',name:'Other page'},{type:'TEXT',name:'Other title',parentIndex:2,text:'On another page'},
+  ]};
+  const created=await scope.call('figma_create_layout',args);
+  const [frame,title,newPage,otherTitle]=created.data.nodes;
+  const read=await scope.call('figma_read_layers',{nodeId:title.id,depth:0});
+  assert.deepEqual([read.pageId,read.root.id,read.root.characters],[f.page.id,title.id,'Draft title']);
+  const dispatched=f.requests.length;
+  for(const id of [f.neighbor.id,newPage.id,otherTitle.id]){
+    await assert.rejects(scope.call('figma_read_layers',{nodeId:id}),/本轮确认/);
+    await assert.rejects(scope.call('figma_update_nodes',editText(id,'Outside')),/不一致/);
+  }
+  await assert.rejects(scope.forRole(true).call('figma_update_nodes',editText(title.id,'Read-only role')),/未授权/);
+  assert.equal(f.requests.length,dispatched);
+  assert.equal(approvals.length,1);
+
+  const update=await scope.call('figma_update_nodes',editText(title.id,'Revised title'));
+  assert.equal(update.acknowledged,true);
+  assert.equal(f.nodes.get(title.id).characters,'Revised title');
+  assert.equal(f.neighbor.characters,'Existing');
+  assert.equal(approvals[1].targets[0].name,'Title');
+  assert.deepEqual(writes.at(-1),{
+    details:{projectId:1,fileKey:f.binding.fileKey,nodeId:f.page.id,nodes:[{id:title.id,name:'Title'}]},
+    authorship:{operation:'edit',nodeIds:[title.id]},
+  });
+
+  const nextTurn=await f.agent.createScope(options);
+  await assert.rejects(nextTurn.call('figma_update_nodes',editText(title.id,'Next turn')),/不一致/);
+  const use=f.mcp.use;
+  f.mcp.use=async request=>{
+    await request.beforeCall();
+    return {rootParentId:f.page.id,nodes:[{id:f.page.id,parentId:f.page.id,type:'FRAME',name:'Invalid receipt'}]};
+  };
+  await assert.rejects(scope.call('figma_create_layout',{destination:'page',nodes:[{type:'FRAME',name:'Invalid receipt'}]}),/未确认/);
+  f.mcp.use=use;
+  await assert.rejects(scope.call('figma_update_nodes',{updates:[{nodeId:f.page.id,name:'Invalid receipt'}]}),/不一致/);
+  f.attach(f.page,f.nodes.get(title.id));
+  await assert.rejects(scope.call('figma_update_nodes',editText(title.id,'Moved')),/离开创建时/);
+  await assert.rejects(scope.call('figma_read_layers',{nodeId:title.id}),/有效读取结果/);
+  f.attach(f.nodes.get(frame.id),f.nodes.get(title.id));
+  changeSelectionOnApproval=true;
+  const beforeSwitch=f.requests.length;
+  await assert.rejects(scope.call('figma_update_nodes',editText(title.id,'Switched selection')),/链接已变化/);
+  assert.equal(f.requests.length,beforeSwitch);
+  assert.equal(f.nodes.get(title.id).characters,'Revised title');
+});
+
+test('right-side chat creates, checks and edits its new native Figma layer without Bridge',async t=>{
+  const f=sameTurnLayoutFixture();
+  const temporary=await fs.mkdtemp(path.join(os.tmpdir(),'astrix-native-follow-up-'));
+  const dataDir=path.join(temporary,'data');
+  const application=createWorkbenchApplication({surface:'desktop',dataDir,
+    workspaceRoot:path.join(temporary,'projects'),figmaCodexMcp:f.mcp});
+  const tool=(name,args)=>({content:null,tool_calls:[{
+    id:name,type:'function',function:{name,arguments:JSON.stringify(args)},
+  }]});
+  const results=[];
+  const model=http.createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req)raw+=chunk;
+    const {messages}=JSON.parse(raw);
+    let message;
+    if(messages[0].content.includes('需求预检器'))message={content:'{"ready":true,"questions":[]}'};
+    else{
+      const output=messages.filter(item=>item.role==='tool').map(item=>JSON.parse(item.content));
+      const titleId=output[0]?.data?.nodes?.find(node=>node.type==='TEXT')?.id;
+      if(output.length)results.push(output.at(-1));
+      if(!output.length)message=tool('figma_create_layout',cardLayout);
+      else if(output.length===1)message=tool('figma_read_layers',{nodeId:titleId,depth:0});
+      else if(output.length===2)message=tool('figma_update_nodes',{updates:[
+        {nodeId:titleId,name:'Final title',text:'Final text'},
+      ]});
+      else message={content:'已核对新卡片的标题。'};
+    }
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify({choices:[{message:{role:'assistant',...message}}]}));
+  });
+  const server=http.createServer(application.handle);
+  await Promise.all([model,server].map(service=>new Promise(resolve=>service.listen(0,'127.0.0.1',resolve))));
+  t.after(async()=>{
+    await application.close();
+    await Promise.all([model,server].map(service=>new Promise(resolve=>{
+      service.closeAllConnections();
+      service.close(resolve);
+    })));
+    await fs.rm(temporary,{recursive:true,force:true});
+  });
+  application.model.set({mode:'compatible',model:'fixture',baseUrl:`http://127.0.0.1:${model.address().port}/v1`,
+    allowFigmaWriteTools:true});
+  const project=application.api.createProject({projectName:'Native follow-up'},{figmaDraft:{
+    url:f.binding.url,fileKey:f.binding.fileKey,
+  }});
+  const sessionId='native-follow-up';
+  application.api.createSession({sessionId,projectId:project.id});
+  const base=`http://127.0.0.1:${server.address().port}`;
+  const native=await fetch(base+`/__local/figma/native-agent?projectId=${project.id}&nodeId=0:1`).then(response=>response.json());
+  assert.equal(native.context.targetKind,'page');
+  const response=await fetch(base+'/agent/chat',{method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({sessionId,projectId:project.id,requestId:'native-create-and-edit',figmaContext:native.context,
+      message:'在 Figma 新建卡片，再把刚创建的标题改成 Final text 并核对'})});
+  assert.equal(response.status,200);
+  const events=(await response.text()).split('\n\n').filter(line=>line.startsWith('data: ')).map(line=>JSON.parse(line.slice(6)));
+  assert.ok(events.some(event=>event.type==='RUN_FINISHED'));
+  assert.equal(results.length,3);
+  const titleId=results[0].data.nodes.find(node=>node.type==='TEXT').id;
+  assert.equal(results[1].root.id,titleId);
+  assert.equal(results[1].root.characters,'Draft title');
+  assert.equal(results[2].acknowledged,true);
+  assert.equal(results[2].data.nodeId,titleId);
+  assert.equal(f.nodes.get(titleId).characters,'Final text');
+  const writeEvents=events.filter(event=>event.name==='local-figma-result');
+  assert.deepEqual(writeEvents.at(-1).value.nodes,[{id:titleId,name:'Final title'}]);
+  const stored=JSON.parse(await fs.readFile(path.join(dataDir,'conversation-tasks',sessionId+'.json'),'utf8'));
+  assert.ok(stored.task.confirmedFigma.nodes.some(node=>node.id===titleId&&node.name==='Final title'));
 });
 
 function subtreeFixture(){

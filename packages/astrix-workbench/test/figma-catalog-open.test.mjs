@@ -191,6 +191,19 @@ test('native Figma draft opens once without OAuth and persists its binding with 
   assert.equal(saved.figmaUrl,URL);
   assert.equal(saved.figmaDraftFileKey,KEY);
   assert.equal(saved.figmaAccountId,undefined);
+
+  const pair=(body,requestOrigin=origin)=>fetch(origin+'/__local/figma/bridge/pair',{
+    method:'POST',headers:{origin:requestOrigin,'content-type':'application/json'},body:JSON.stringify(body),
+  });
+  const minted=await pair({action:'create',projectId:first.projectId,fileKey:'OtherFile_456'});
+  assert.equal(minted.status,200);
+  const {code}=await minted.json();
+  const wrong=await pair({code,fileKey:'OtherFile_456',sessionId:'other-plugin'},'null');
+  assert.equal(wrong.status,409);
+  assert.equal((await wrong.json()).code,'PAIRING_WRONG_FILE');
+  const correct=await pair({code,fileKey:KEY,sessionId:'draft-plugin'},'null');
+  assert.equal(correct.status,200);
+  assert.equal((await correct.json()).fileKey,KEY);
   assert.equal(reads,0);
 });
 

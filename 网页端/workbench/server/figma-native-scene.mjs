@@ -63,8 +63,8 @@ function tool(name,description,properties,required=[]){
 }
 
 export const readLayersTool=tool('figma_read_layers',
-  'Inspect the verified Figma page or selected layer and its descendants. Use depth 0 for the target only. Returns native node IDs, names, geometry, text and layout metadata. To edit named descendants of a selected container, read them first and use figma_edit_subtree in the same turn.',
-  {depth:depthType,limit:limitType});
+  'Inspect the verified Figma page or selected layer and its descendants. To verify a layer created on that page in this turn, pass its nodeId from the acknowledged layout. Use depth 0 for the target only. Returns native node IDs, names, geometry, text and layout metadata. To edit named descendants of a selected container, read the original selection first and use figma_edit_subtree.',
+  {nodeId:{type:'string'},depth:depthType,limit:limitType});
 export const editLayerTool=tool('figma_edit_layer',
   'Edit only the captured Figma layer, with the exact selected nodeId. Supports local x/y, rotation in degrees, single unbound solid stroke, text typography, and auto-layout. Pass fontFamily and fontStyle together when changing font. Omit unrequested properties. For resizing, text contents and fill colors use figma_update_nodes.',
   {nodeId:{type:'string'},...Object.fromEntries(Object.entries(editProperties).map(([key,[,schema]])=>[key,schema]))},
@@ -91,14 +91,15 @@ function checkValue(value,schema){
 export function targetInput(node){
   if(!node||!(node.type==='PAGE'?pageId:sceneId)(node.id)||typeof node.type!=='string'||node.type==='DOCUMENT')
     throw fail('请重新选择 Figma 页面或图层');
-  return {id:node.id,type:node.type,...(pageId(node.pageId)&&{pageId:node.pageId})};
+  return {id:node.id,type:node.type,...(pageId(node.pageId)&&{pageId:node.pageId}),
+    ...(sceneId(node.parentId)&&{parentId:node.parentId})};
 }
 
 // This function is included verbatim in both remote scripts. All agent input is
 // serialized as data and cannot choose another file or a different root.
 export async function verifiedTarget(input){
   const target=await figma.getNodeByIdAsync(input.id);
-  if(!target||target.id!==input.id||target.type!==input.type)return null;
+  if(!target||target.id!==input.id||target.type!==input.type||input.parentId&&target.parent?.id!==input.parentId)return null;
   let page=target;
   while(page&&page.type!=='PAGE')page=page.parent;
   if(!page||input.pageId&&page.id!==input.pageId)return null;
@@ -148,7 +149,8 @@ async function readScene(input){
 
 export function prepareFigmaLayerRead(args={},node){
   const target=targetInput(node);
-  if(!object(args)||Object.keys(args).some(key=>!['depth','limit'].includes(key)))throw fail('只可查看当前页面或选中图层');
+  if(!object(args)||Object.keys(args).some(key=>!['nodeId','depth','limit'].includes(key))||
+    (args.nodeId!==undefined&&args.nodeId!==target.id))throw fail('只可查看当前页面或选中图层');
   const {depth=2,limit=24}=args;
   if(!checkValue(depth,depthType)||!checkValue(limit,limitType))throw fail('查看深度需为 0 至 4，图层数需为 1 至 40');
   return {

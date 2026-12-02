@@ -225,20 +225,20 @@ function toPlan(args, target) {
     visited.add(index);
   }
   nodes.forEach((_, index) => checkDependencies(index));
-  return {parentId, parentType, nodes, childIndexes};
+  return {parentId, parentType, pageId:target.pageId, nodes, childIndexes};
 }
 
 function layoutProgram(input) {
   return `
 const input = ${JSON.stringify(input)};
 const destination = await figma.getNodeByIdAsync(input.parentId);
-if (!destination || destination.type !== input.parentType || destination.locked) throw Error('目标页面或容器已变化');
+if (!destination || destination.id !== input.parentId || destination.type !== input.parentType || destination.locked) throw Error('目标页面或容器已变化');
 let page = destination;
 while (page && page.type !== 'PAGE') {
   if (page.locked) throw Error('目标容器已锁定');
   page = page.parent;
 }
-if (!page) throw Error('无法验证目标页面');
+if (!page || input.pageId && page.id !== input.pageId) throw Error('无法验证目标页面');
 await figma.setCurrentPageAsync(page);
 const plans = [];
 function build(index) {
@@ -298,6 +298,7 @@ return {rootParentId:destination.id,nodes: plans.map((plan, index) => {
 
 export function prepareFigmaLayout(args, target) {
   const plan = toPlan(args, target);
+  const existingIds = new Set([plan.parentId, plan.pageId, target.node?.id]);
   const counts = Object.entries(plan.nodes.reduce((total, {type}) => {
     total[type] = (total[type] ?? 0) + 1;
     return total;
@@ -312,7 +313,7 @@ export function prepareFigmaLayout(args, target) {
         new Set(nodes.map(node => node?.id)).size !== nodes.length || !nodes.every((node, index) => {
           const planned = plan.nodes[index];
           const parentId = planned.parentIndex === undefined ? plan.parentId : nodes[planned.parentIndex]?.id;
-          return idPattern.test(node?.id || '') && node.type === planned.type && node.name === planned.options.name &&
+          return idPattern.test(node?.id || '') && !existingIds.has(node.id) && node.type === planned.type && node.name === planned.options.name &&
             (planned.clipsContent === undefined || node.clipsContent === planned.clipsContent) &&
             (planned.clipsContent !== true || ['width','height'].every(field=>
               planned.options[field]===undefined||Math.abs(node[field]-planned.options[field])<=0.02)) &&

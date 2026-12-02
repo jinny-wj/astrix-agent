@@ -639,6 +639,65 @@ test('opaque plugin pairs once with a local owner code, persisted tokens are has
   assert.equal((await f.request('selection',{fileKey:FILE,sessionId:SESSION,snapshot:snapshot()},{plugin:true})).status,401);
 });
 
+test('a bound project code remains usable in the right file after a wrong-file attempt',async t=>{
+  const f=await fixture(t,{resolveProjectFileKey:projectId=>{
+    assert.equal(projectId,'1');
+    return FILE;
+  }});
+  const created=await f.request('pair',{action:'create',projectId:1,fileKey:OTHER});
+  assert.equal(created.status,200);
+  const redeem=(fileKey,sessionId)=>f.request('pair',{code:created.data.code,fileKey,sessionId},{plugin:true});
+  const wrong=await redeem(OTHER,'other-fixture');
+  assert.equal(wrong.status,409);
+  assert.equal(wrong.data.code,'PAIRING_WRONG_FILE');
+  const otherUi=await createPluginUiHarness({plugin:plugin(OTHER),baseUrl:f.origin});
+  await otherUi.pair(created.data.code);
+  assert.match(otherUi.status,/同一配对码仍可使用/);
+  const accepted=await redeem(FILE,SESSION);
+  assert.equal(accepted.status,200);
+  assert.equal(accepted.data.fileKey,FILE);
+  assert.equal((await redeem(FILE,SESSION)).status,403);
+});
+
+test('pairing revalidates the current file binding before accepting a code',async t=>{
+  let fileKey=FILE;
+  const f=await fixture(t,{resolveProjectFileKey:()=>fileKey});
+  const mint=async()=>{
+    const response=await f.request('pair',{action:'create',projectId:1});
+    assert.equal(response.status,200);
+    return response.data.code;
+  };
+  const redeem=(code,key)=>f.request('pair',{code,fileKey:key,sessionId:SESSION},{plugin:true});
+  const oldCode=await mint();
+  fileKey=OTHER;
+  for(const key of [FILE,OTHER]){
+    const stale=await redeem(oldCode,key);
+    assert.equal(stale.status,409);
+    assert.equal(stale.data.code,'PAIRING_BINDING_CHANGED');
+  }
+  assert.equal((await redeem(await mint(),OTHER)).status,200);
+  fileKey=null;
+  assert.equal((await redeem(await mint(),FILE)).status,200);
+});
+
+test('overlapping redemptions can consume a bound code only once',async t=>{
+  let checks=0,release;
+  const pending=new Promise(resolve=>{release=resolve;});
+  const f=await fixture(t,{resolveProjectFileKey:async()=>{
+    checks++;
+    if(checks===1)return FILE;
+    if(checks===3)release();
+    await pending;
+    return FILE;
+  }});
+  const created=await f.request('pair',{action:'create',projectId:1});
+  assert.equal(created.status,200);
+  const results=await Promise.all([SESSION,'figma-session-two'].map(sessionId=>
+    f.request('pair',{code:created.data.code,fileKey:FILE,sessionId},{plugin:true})
+  ));
+  assert.deepEqual(results.map(result=>result.status).sort(),[200,403]);
+});
+
 test('every queued write, pull and acknowledgement is bound to its paired file, project and session',async t=>{
   const f=await fixture(t),one=await f.pair(),two=await f.pair({fileKey:OTHER,sessionId:'other-session',projectId:2});
   assert.equal((await f.command({fileKey:OTHER})).status,409);assert.equal((await f.command({projectId:2})).status,409);assert.equal((await f.command({selectionRevision:0})).status,409);assert.equal((await f.command({targets:[{nodeId:'outside',expectedType:'TEXT',patches:[{kind:'rename',value:'wrong'}]}]})).status,409);

@@ -43,6 +43,7 @@ const viewportCommandTimeoutMs=2500;
 const viewportTrackingLeaseMs=3000;
 const viewportPollAfterMs=150;
 const binding=(value,field)=>{if(typeof value!=='string'||!/^[-A-Za-z0-9_:]{1,256}$/.test(value))throw fail(field+' 无效');return value;};
+const publicBridgeErrorCodes=new Set(['SELECTION_REQUIRED','PAIRING_WRONG_FILE','PAIRING_BINDING_CHANGED']);
 const string=(value,field,max=500)=>{if(typeof value!=='string'||!value.trim()||value.length>max||value.includes('\0'))throw fail(field+' 无效');return value;};
 const number=(value,name,min,max)=>{if(typeof value!=='number'||!Number.isFinite(value)||value<min||value>max)throw fail(name+' 数值超出范围');return value;};
 const isObject=value=>value&&typeof value==='object'&&!Array.isArray(value);
@@ -729,7 +730,7 @@ function assetLayoutReceipt(result,command){
 
 /** Paired loopback transport. Only a Figma Plugin API execution receipt can
  * complete a command; accepting an HTTP command never represents a write. */
-export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeoutMs=45000,selectionTTL=15000,leaseMs=8000,onManualWrite}={}){
+export function createFigmaBridge({dataDir,port=4317,resolveProject,resolveProjectFileKey,commandTimeoutMs=45000,selectionTTL=15000,leaseMs=8000,onManualWrite}={}){
   if(!dataDir)throw Error('Figma bridge requires dataDir');
   if(!Number.isInteger(port)||port<1||port>65535)throw Error('Figma bridge requires a valid local port');
   const bridgePorts=[...new Set([4317,5273,port])],endpoints=bridgePorts.map(value=>`http://127.0.0.1:${value}`);
@@ -749,6 +750,10 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
     const id=String(project.id??project.projectId??projectId),directory=project.workspace||project.projectPath||'';
     const workspace=directory?await fs.realpath(directory):'';if(workspace&&!(await fs.stat(workspace)).isDirectory())throw fail('项目工作区不是目录',409);
     return {projectId:id,projectKey:sha(id+'\0'+workspace),projectName:project.projectName||project.name||id};
+  }
+  async function projectFileKey(projectId){
+    const fileKey=await resolveProjectFileKey?.(projectId);
+    return fileKey==null||fileKey===''?null:binding(fileKey,'当前 Figma 文件标识');
   }
   async function preparePlugin(){
     if(pluginPreparation)return pluginPreparation;
@@ -941,9 +946,11 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
   async function pair(body,owner){
     if(owner){
       if(body.action==='create'){
-        const project=await scope(body.projectId);const code=randomBytes(6).toString('hex').toUpperCase(),expiresAt=Date.now()+300000;
+        const project=await scope(body.projectId);
+        const fileKey=await projectFileKey(project.projectId);
+        const code=randomBytes(6).toString('hex').toUpperCase(),expiresAt=Date.now()+300000;
         for(const [key,value]of codes)if(value.expiresAt<Date.now())codes.delete(key);if(codes.size>=50)throw fail('待使用配对码过多',429);
-        codes.set(sha(code),{...project,expiresAt});return {code,expiresAt,...await preparePlugin()};
+        codes.set(sha(code),{...project,fileKey,expiresAt});return {code,expiresAt,...await preparePlugin()};
       }
       if(body.action==='revoke'){
         const project=await scope(body.projectId);await update(state=>{const value=state.pairings.find(item=>item.id===body.pairingId&&item.projectKey===project.projectKey);if(!value)throw fail('配对不存在',404);value.revoked=true;});
@@ -960,7 +967,15 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       for(const [key,value]of sessions)if(value.pairingId===old.id)sessions.delete(key);for(const value of commands.values())if(value.pairingId===old.id&&value.command.sessionId!==body.sessionId)complete(value,'cancelled');
       return {token:body.token,pairingId:old.id,projectId:old.projectId,fileKey:body.fileKey,sessionId:body.sessionId};
     }
-    const key=sha(String(body.code||'').replace(/[-\s]/g,'').toUpperCase()),code=codes.get(key);if(!code||code.expiresAt<Date.now())throw fail('配对码无效、已使用或已过期',403);
+    const key=sha(String(body.code||'').replace(/[-\s]/g,'').toUpperCase()),code=codes.get(key);
+    if(!code||code.expiresAt<Date.now())throw fail('配对码无效、已使用或已过期',403);
+    const project=await scope(code.projectId);
+    const fileKey=await projectFileKey(project.projectId);
+    if(codes.get(key)!==code||code.expiresAt<Date.now())throw fail('配对码无效、已使用或已过期',403);
+    if(project.projectKey!==code.projectKey||fileKey!==code.fileKey)
+      throw fail('Astrix 项目或绑定稿件已变化，请为当前稿件重新生成配对码',409,{code:'PAIRING_BINDING_CHANGED'});
+    if(fileKey&&body.fileKey!==fileKey)
+      throw fail('当前插件打开了其他稿件。请在 Astrix 当前绑定的稿件中运行插件，再使用同一配对码',409,{code:'PAIRING_WRONG_FILE'});
     codes.delete(key);const token=randomBytes(32).toString('hex'),item={id:randomUUID(),tokenHash:sha(token),fileKey:body.fileKey,sessionId:body.sessionId,projectId:code.projectId,projectKey:code.projectKey,createdAt:Date.now(),revoked:false};
     await update(state=>{if(state.pairings.length>=200)throw fail('配对记录已满，请先撤销旧配对',429);state.pairings.push(item);});
     return {token,pairingId:item.id,projectId:item.projectId,fileKey:item.fileKey,sessionId:item.sessionId};
@@ -1140,7 +1155,7 @@ export function createFigmaBridge({dataDir,port=4317,resolveProject,commandTimeo
       }
       if(route.startsWith('results/')&&req.method==='GET'&&owner)return send(await result(input,route.slice(8)));
       throw fail('桥接接口或方法不存在',404);
-    }catch(error){return send({error:error.message,...(error.commandId&&{commandId:error.commandId}),...(error.code==='SELECTION_REQUIRED'&&{code:error.code})},error.status||400);}
+    }catch(error){return send({error:error.message,...(error.commandId&&{commandId:error.commandId}),...(publicBridgeErrorCodes.has(error.code)&&{code:error.code})},error.status||400);}
   }
   function close(){closed=true;for(const record of commands.values())complete(record,'cancelled');codes.clear();sessions.clear();}
   return {handle,close,preparePlugin,pluginDirectory,getContext,execute};

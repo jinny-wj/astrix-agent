@@ -58,7 +58,8 @@ const chat=createChatService({getModelConfig:model.get,files,getWorkspace:()=>ap
 api=createM0Api({dataDir,workspaceRoot,port,getModelConfig:model.get,chatHandler:(req,res,url,body,context)=>chat.handle({req,res,url,body,api:context.api})});
 const preview=createPreview({getWorkspace:()=>api?.state.workspace||workspaceRoot});
 const canvas=createCanvasService({api,getWorkspace:()=>api.state.workspace||workspaceRoot});
-figmaBridge=createFigmaBridge({dataDir,port,resolveProject:projectId=>api.findProject(projectId),onManualWrite:figmaAuthorship.record});
+figmaBridge=createFigmaBridge({dataDir,port,resolveProject:projectId=>api.findProject(projectId),
+  resolveProjectFileKey:async projectId=>(await figmaWorkspace.get(projectId)).fileKey,onManualWrite:figmaAuthorship.record});
 figmaWorkspace=createFigmaWorkspace({api,canvas,bridge:figmaBridge,port,dataDir});
 const figmaMcp=surface==='desktop'?(options.figmaCodexMcp||createFigmaCodexMcp()):null;
 if(figmaMcp)nativeFigmaAgent=createFigmaNativeAgent({workspaceService:figmaWorkspace,mcp:figmaMcp});
