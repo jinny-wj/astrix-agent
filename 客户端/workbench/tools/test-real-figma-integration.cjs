@@ -28,10 +28,12 @@ const checkWebCaptureImages=checkWebCaptureBackground||checkWebCaptureGif||proce
 const checkPublicWebCapture=checkWebCaptureRegion||checkWebCaptureImages||checkWebCaptureVectors||checkWebCaptureWebp||process.argv.includes('--web-capture');
 process.env.M0_LOCAL_PROFILE='real-figma-integration';process.env.M0_LOCAL_PORT=String(port);
 process.env.M0_LOCAL_DATA_DIR=path.join(root,'.local-data/real-figma-integration');process.env.M0_LOCAL_WORKSPACE=path.join(process.env.M0_LOCAL_DATA_DIR,'workspace');delete process.env.M0_LOCAL_URL;
-const draftTestRoot=checkDraftHandoff?mkdtempSync(path.join(os.tmpdir(),'astrix-draft-handoff-')):null;
-const motionTestRoot=checkMotionBridgeOnly?mkdtempSync(path.join(os.tmpdir(),'astrix-motion-bridge-')):null;
-const imageTestRoot=checkChatImageOnly?mkdtempSync(path.join(os.tmpdir(),'astrix-chat-image-')):null;
-const navigationTestRoot=checkWorkbenchNavigation?mkdtempSync(path.join(os.tmpdir(),'astrix-navigation-recovery-')):null;
+const parentTemporary=process.env.ASTRIX_FIGMA_TEST_TEMP_BASE;
+const testTemporary=parentTemporary||os.tmpdir();
+const draftTestRoot=checkDraftHandoff?mkdtempSync(path.join(testTemporary,'astrix-draft-handoff-')):null;
+const motionTestRoot=checkMotionBridgeOnly?mkdtempSync(path.join(testTemporary,'astrix-motion-bridge-')):null;
+const imageTestRoot=checkChatImageOnly?mkdtempSync(path.join(testTemporary,'astrix-chat-image-')):null;
+const navigationTestRoot=checkWorkbenchNavigation?mkdtempSync(path.join(testTemporary,'astrix-navigation-recovery-')):null;
 const isolatedRoot=draftTestRoot||motionTestRoot||imageTestRoot||navigationTestRoot;
 if(isolatedRoot){
   Object.assign(process.env,{ASTRIX_PROFILE:checkWorkbenchNavigation?'navigation-recovery':checkChatImageOnly?'chat-image':checkMotionBridgeOnly?'motion-bridge':'draft-handoff',ASTRIX_PORT:String(port),
@@ -39,7 +41,19 @@ if(isolatedRoot){
     ASTRIX_WORKSPACE:path.join(isolatedRoot,'workspace'),ASTRIX_DIAGNOSTICS_DIR:path.join(isolatedRoot,'diagnostics')});
   delete process.env.ASTRIX_URL;
   delete process.env.ASTRIX_INSTANCE_ID;
-  process.once('exit',()=>rmSync(isolatedRoot,{recursive:true,force:true}));
+  if(!parentTemporary)process.once('exit',()=>{
+    for(let attempt=1;attempt<=3;attempt++){
+      try{
+        rmSync(isolatedRoot,{recursive:true,force:true,maxRetries:2,retryDelay:50});
+        return;
+      }catch(error){
+        // Scan again if an Electron helper wrote a file after the first pass.
+        if(error.code==='ENOTEMPTY'&&attempt<3)continue;
+        console.warn('Could not clean the isolated Figma test directory:',error.message);
+        return;
+      }
+    }
+  });
 }
 const report={mode:checkChatSvgOnly?'isolated-desktop-chat-svg-import':checkChatWebpOnly?'isolated-desktop-chat-webp-replacement':
   checkChatImageOnly?'isolated-desktop-chat-image-replacement':
