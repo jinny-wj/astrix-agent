@@ -18,6 +18,7 @@ test('opening a Figma URL waits for its own host response and ignores the previo
     .replace(/^import .* from .*figma-file-path\.mjs';\n/m,'');
   const location=new URL('http://127.0.0.1:4317/figma-workspace.html?projectId=12');
   const window={},elements=new Map(),messages=[],saves=[];
+  let completeLocate;
   const scope={
     window,parent:{postMessage:message=>messages.push(message)},location,URL,URLSearchParams,AbortController,AbortSignal,...figmaFilePath,
     document:{
@@ -27,9 +28,11 @@ test('opening a Figma URL waits for its own host response and ignores the previo
       },
       querySelectorAll:()=>[],
     },
-    addEventListener(){},dispatchEvent(){},setTimeout:()=>0,clearTimeout(){},CustomEvent:class {},
+    addEventListener(){},dispatchEvent(){},
+    setTimeout(run,ms){if(ms===750)completeLocate=run;return 0;},clearTimeout(){},CustomEvent:class {},
     fetch(url,options){
       if(url.startsWith('/__local/figma/bridge/status?'))return Response.json({sessions:[]});
+      if(url.startsWith('/__local/figma/native-agent?'))return Response.json({available:false});
       assert.match(url,/^\/__local\/figma\/workspace\?/);
       return new Promise(resolve=>saves.push({url:JSON.parse(options.body).url,resolve}));
     },
@@ -74,14 +77,24 @@ test('opening a Figma URL waits for its own host response and ignores the previo
   const focus=scope.workspaceCheck.focus(result);
   await settle();
   const selected='https://www.figma.com/design/current/Fixture?node-id=I22-3%3B51-7%3BI2-8';
-  assert.equal(saves[1].url,selected);
+  const pendingFile='https://www.figma.com/design/current/Fixture';
+  assert.equal(saves[1].url,pendingFile);
   scope.workspaceCheck.receive({...oldStatus,fileKey:'current',url:target});
-  assert.equal(scope.workspaceCheck.current(),selected);
-  saves[1].resolve(Response.json({url:selected}));
+  assert.equal(scope.workspaceCheck.current(),pendingFile);
+  saves[1].resolve(Response.json({url:pendingFile}));
   await focus;
   const focusedRequest=messages.filter(message=>message.payload.action==='show').at(-1);
   assert.equal(focusedRequest.payload.url,selected);
   assert.notEqual(focusedRequest.payload.workspaceOpenId,message.payload.workspaceOpenId);
+  const focusedStatus={...oldStatus,fileKey:'current',url:selected,nodeId:result.nodeId,mode:'remote-figma-web',visible:true};
+  scope.workspaceCheck.receive({...focusedStatus,workspaceOpenId:focusedRequest.payload.workspaceOpenId,loading:true,visible:false});
+  scope.workspaceCheck.receive(focusedStatus);
+  assert.equal(saves.length,2);
+  assert.equal(typeof completeLocate,'function');
+  completeLocate();
+  await settle();
+  assert.equal(saves[2].url,selected);
+  saves[2].resolve(Response.json({url:selected}));
 });
 
 test('chat result locators replay validated events, update names and stay inside the active project',()=>{

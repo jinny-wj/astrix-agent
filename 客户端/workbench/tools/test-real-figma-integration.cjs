@@ -7,7 +7,8 @@ const {app,dialog,session:electronSession}=require('electron');
 const {mkdtempSync,rmSync}=require('node:fs'),os=require('node:os');
 const fs=require('node:fs/promises'),path=require('node:path');
 const checkDraftOpenRecovery=process.argv.includes('--draft-open-recovery');
-const checkDraftHandoff=checkDraftOpenRecovery||process.argv.includes('--draft-handoff');
+const checkNativeChatLocator=process.argv.includes('--native-chat-locator');
+const checkDraftHandoff=checkDraftOpenRecovery||checkNativeChatLocator||process.argv.includes('--draft-handoff');
 const checkMotionPluginOnly=process.argv.includes('--motion-plugin');
 const checkMotionBridgeOnly=checkMotionPluginOnly||process.argv.includes('--motion-bridge');
 const checkChatWebpOnly=process.argv.includes('--chat-webp-replacement');
@@ -86,6 +87,8 @@ function installDraftFixture(){
   const fileKey='AstrixDraftHandoffFixture001',draftURL=`https://www.figma.com/design/${fileKey}/Astrix-Test-Draft`;
   const blockedKey='AstrixDraftBlockedFixture002',nextKey='AstrixDraftFollowingFixture003';
   const blockedURL='https://www.figma.com/design/'+blockedKey,nextURL='https://www.figma.com/design/'+nextKey;
+  const locatorPreviousURL=draftURL+'?viewport=12%2C18%2C1&scaling=contain&mode=design&node-id=0-1';
+  const locatorTargetURL=draftURL+'?mode=design&node-id=7-2';
   const drafts=new Map([[draftURL,'draft']]);
   if(checkDraftOpenRecovery){drafts.set(blockedURL,'blocked');drafts.set(nextURL,'following');}
   const requests=[],navigations=[];
@@ -105,7 +108,9 @@ function installDraftFixture(){
     electronSession.defaultSession.protocol.handle('https',deny);
     partition.protocol.handle('https',async incoming=>{
       const {method,url}=incoming;
-      const route=url===filesURL?'files':url===shortcutURL?'shortcut':drafts.get(url);
+      const locatorRoute=checkNativeChatLocator&&
+        (url===locatorPreviousURL?'locator-page':url===locatorTargetURL?'locator-target':null);
+      const route=url===filesURL?'files':url===shortcutURL?'shortcut':locatorRoute||drafts.get(url);
       // The fixture intentionally denies everything else in this isolated partition.
       // A bad route must never reach the network or create a real Figma draft.
       if(!route||method!=='GET')return deny();
@@ -124,14 +129,19 @@ function installDraftFixture(){
       // editor reuses an existing view and receives an HTTP failure on open.
       if(route==='blocked'&&requests.filter(request=>request.route===route).length>1)return deny();
       const title=route==='draft'?'Astrix draft handoff fixture':'Figma signed-in fixture';
+      // The first result click loads the requested node URL, then the simulated
+      // editor replaces it with the previous page after startup.
+      const resetLocator=route==='locator-target'&&requests.filter(request=>request.route===route).length===1;
       const html=`<!doctype html><meta charset="utf-8"><title>${title}</title>
-        <link rel="icon" href="data:,"><main data-draft-fixture="${route}">${title}</main>`;
+        <link rel="icon" href="data:,"><main data-draft-fixture="${route}">${title}</main>
+        ${resetLocator?`<script>addEventListener('load',()=>setTimeout(()=>history.replaceState(null,'',${JSON.stringify(locatorPreviousURL)}),280))</script>`:''}`;
       return new Response(html,{headers:{...headers,'content-type':'text/html; charset=utf-8'}});
     });
     await partition.cookies.set({url:filesURL,...fixtureCookie,path:'/',
       secure:true,httpOnly:true,sameSite:'lax'});
   });
-  return {ready,shortcutURL,draftURL,fileKey,blockedKey,nextKey,nextURL,requests,navigations,usesPartition:contents=>contents.session===partition};
+  return {ready,shortcutURL,draftURL,fileKey,blockedKey,nextKey,nextURL,locatorPreviousURL,locatorTargetURL,
+    requests,navigations,usesPartition:contents=>contents.session===partition};
 }
 const draftFixture=checkDraftHandoff?installDraftFixture():null;
 if(draftFixture){
@@ -238,6 +248,91 @@ async function checkFailedDraftOpenRecovery(){
     afterNext.some(entry=>entry.fileKey===nextKey&&entry.projectId===host.status().projectId)&&
     requests.filter(request=>request.route==='shortcut').length===3;
   if(!Object.values(report.assertions).every(Boolean))throw Error('A Figma draft recovery assertion failed');
+}
+
+async function checkNativeChatResultLocator(){
+  const {fileKey,locatorPreviousURL,locatorTargetURL,requests}=draftFixture,{projectId}=report;
+  const workspacePath='/__local/figma/workspace?projectId='+encodeURIComponent(projectId);
+  // The draft fixture has no MCP account. Match the real inspection endpoint
+  // using the actually persisted local binding, without bypassing the locator,
+  // navigation IPC, local storage or either renderer's context validation.
+  await frame(`(()=>{
+    const workspacePath=${JSON.stringify(workspacePath)},upstream=window.fetch.bind(window);
+    const trace=window.fixtureNativeLocator={reads:[],writes:[],hosts:[]};
+    addEventListener('message',event=>{
+      if(event.origin!==location.origin||event.source!==parent||event.data?.source!=='m0-local-figma-parent'||
+        event.data.type!=='host-status')return;
+      const {url,visible,loading}=event.data.payload;
+      trace.hosts.push({url,visible,loading});
+    });
+    window.fetch=async(input,options={})=>{
+      const url=new URL(input,location.href);
+      if(url.pathname==='/__local/figma/workspace'&&options.method==='PUT'){
+        trace.writes.push(JSON.parse(options.body).url);
+      }
+      if(url.pathname!=='/__local/figma/native-agent')return upstream(input,options);
+      const id=url.searchParams.get('nodeId');
+      trace.reads.push(id);
+      const binding=await upstream(workspacePath,{signal:options.signal}).then(response=>response.json());
+      if(new URL(binding.url).searchParams.get('node-id')?.replaceAll('-',':')!==id)
+        return Response.json({available:false});
+      const page=id==='0:1';
+      return Response.json({available:true,context:{source:'native-link',projectId:binding.projectId,
+        fileKey:binding.fileKey,url:binding.url,pageId:'0:1',targetKind:page?'page':'selection',
+        pageName:'Fixture page',targetNodeIds:page?[]:[id],nodes:page?[]:[{id,name:'Fixture result',type:'TEXT'}]}});
+    };
+    document.getElementById('file-url').value=${JSON.stringify(locatorPreviousURL)};
+    document.getElementById('open-form').requestSubmit();
+  })()`);
+  const chatTarget=()=>main('window.__astrixFigmaChatContext()');
+  await until(async()=>(await chatTarget())?.targetKind==='page','Previous page verified and attached to the composer',10000);
+  await main(`(()=>{
+    const child=document.querySelector('[data-m0-figma-workspace-frame]').contentWindow;
+    window.fixtureNativeLocatorTargets=[];
+    addEventListener('message',event=>{
+      if(event.origin===location.origin&&event.source===child&&event.data?.source==='m0-local-figma'&&event.data.type==='context'){
+        window.fixtureNativeLocatorTargets.push(...(event.data.payload.targetNodeIds||[]));
+      }
+    });
+  })()`);
+  const clickReference=()=>main(`(()=>{
+    const [reference]=window.__astrixFigmaResultReferences([{name:'local-figma-result',value:{
+      projectId:${JSON.stringify(projectId)},fileKey:${JSON.stringify(fileKey)},source:'native-link',
+      nodes:[{id:'7:2',name:'Fixture result'}],
+    }}]);
+    if(!reference)throw Error('Missing fixture chat result');
+    window.__astrixFocusFigmaReference(reference);
+  })()`);
+  const trace=()=>frame('window.fixtureNativeLocator');
+  await clickReference();
+  await until(()=>frame(`(()=>{
+    const notice=document.getElementById('notice');
+    return !notice.hidden&&notice.textContent.includes('Figma 未定位到该图层');
+  })()`),'Report when Figma returns to the original page instead of locating the result',10000);
+  await until(async()=>(await chatTarget())?.targetKind==='page','Original page restored in chat after the failed locator',10000);
+  const failed=await trace(),firstBinding=await request(workspacePath),composerTargets=await main('window.fixtureNativeLocatorTargets');
+  const unanchored=new URL(locatorPreviousURL);
+  unanchored.searchParams.delete('node-id');
+  report.assertions.nativeLocatorReleasesPreviousAnchor=
+    failed.writes.includes(unanchored.href)&&failed.writes.at(-1)===locatorPreviousURL;
+  report.assertions.nativeLocatorWithholdsRemappedResult=firstBinding.url===locatorPreviousURL&&
+    failed.hosts.some(host=>host.url===locatorTargetURL&&host.visible&&!host.loading)&&
+    !failed.writes.some(url=>new URL(url).searchParams.get('node-id')==='7-2')&&failed.reads.every(id=>id==='0:1')&&
+    !composerTargets.includes('7:2');
+  if(!report.assertions.nativeLocatorWithholdsRemappedResult||!report.assertions.nativeLocatorReleasesPreviousAnchor)
+    console.log('Unconfirmed locator trace: '+JSON.stringify({binding:firstBinding.url,...failed,composerTargets}));
+
+  await clickReference();
+  const exact=await until(async()=>{
+    const target=await chatTarget();
+    return target?.targetNodeIds?.join()==='7:2'?target:null;
+  },'Stable exact node is verified and attached to the composer',10000);
+  const succeeded=await trace(),finalBinding=await request(workspacePath);
+  report.assertions.nativeLocatorConfirmsStableResult=exact.url===locatorTargetURL&&finalBinding.url===locatorTargetURL&&
+    succeeded.writes.filter(url=>url===locatorTargetURL).length===1&&
+    succeeded.reads.filter(id=>id==='7:2').length===1&&
+    requests.filter(request=>request.route==='locator-target'&&request.signedIn).length===2;
+  if(!Object.values(report.assertions).every(Boolean))throw Error('A native chat-result locator assertion failed');
 }
 
 const designPanels=()=>frame(`(()=>{
@@ -1552,6 +1647,7 @@ app.once('browser-window-created',(_event,created)=>{win=created;win.webContents
   if(checkDraftHandoff){
     await checkDraftCreationHandoff();
     if(checkDraftOpenRecovery)await checkFailedDraftOpenRecovery();
+    if(checkNativeChatLocator)await checkNativeChatResultLocator();
     return await finish(true);
   }
   const project=await request('/api/project/v2/create',{projectName:'真实 Figma 接线验收',mode:'design'}),session=await request('/api/session/v2/create',{projectId:project.id});report.projectId=project.id;

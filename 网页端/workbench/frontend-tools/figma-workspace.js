@@ -9,7 +9,7 @@ let webLoginBusy=false,webLoginState='unknown';
 let designPane='layers',switchingPane=false;
 let disposed=false,directNative=window.m0LocalDesktop?.figmaHost||null,hostShown=false,hostPending=false,hostWanted=false,noticeTimer,contextKey='',savedURL='',pollFlight=null,directVersion=0,directInFlightVersion=0,persistTail=Promise.resolve();
 let nativeProbe=null;
-let pendingOpen=null,openSequence=0;
+let pendingOpen=null,nativeLocate=null,openSequence=0;
 let selectionExport=null,assetDialogTarget=null,exportStatusTimer;
 let motionPanel=null,authorshipPanel=null,heatmapPanel=null,webCapturePanel=null,webCaptureCancelFlight=null;
 let canvasHeatmap=null,canvasHeatmapSubscription=null;
@@ -20,6 +20,9 @@ const prototypeLabels=Object.freeze({NAVIGATE:'点击跳转',OVERLAY:'打开浮�
 let nextBridgePoll=0;
 const nativeProbeTimeout=20000;
 const nativeProbeRetryDelay=1200;
+// Leave time for the desktop host's 30-second navigation deadline.
+const nativeLocateTimeout=45000;
+const nativeLocateSettleTime=750;
 const hostAcks=new Map();
 const query=extra=>{const params=new URLSearchParams(extra);if(projectId)params.set('projectId',projectId);return params.toString();};
 async function api(route,options={}){const response=await fetch(route,{...options,headers:{'content-type':'application/json',...options.headers}});const body=await response.json();if(!response.ok)throw Object.assign(Error(body.error?.message||body.error||`HTTP ${response.status}`),{status:response.status});return body;}
@@ -110,7 +113,7 @@ function canonicalWorkspaceURL(value){
 function needsBridgeChoice(){return !state.sessionId&&state.sessions.filter(session=>session.online&&session.fileKey===state.fileKey).length>1;}
 function nativeLinkTarget(){
   const host=state.host;
-  if(disposed||!serviceAvailable||pendingOpen||!state.native||state.online||needsBridgeChoice()||!host?.available||host.mode!=='remote-figma-web'||host.loading||host.error||
+  if(disposed||!serviceAvailable||pendingOpen||nativeLocate||!state.native||state.online||needsBridgeChoice()||!host?.available||host.mode!=='remote-figma-web'||host.loading||host.error||
      String(host.projectId)!==String(projectId)||!state.fileKey||host.fileKey!==state.fileKey||host.url!==state.url)return null;
   const target=nativeLocation(host.url,host.fileKey);
   return target&&target.targetId===normalizeFigmaNodeId(host.nodeId)?{...target,url:host.url}:null;
@@ -196,7 +199,7 @@ function refreshWrittenLink(receipt){
 }
 function context(){
   const selection=state.selection;
-  if(pendingOpen||!serviceAvailable||!state.online||!state.fileKey||!state.sessionId||!Array.isArray(selection?.nodes))return{projectId,fileKey:'',sessionId:'',targetNodeIds:[]};
+  if(pendingOpen||nativeLocate||!serviceAvailable||!state.online||!state.fileKey||!state.sessionId||!Array.isArray(selection?.nodes))return{projectId,fileKey:'',sessionId:'',targetNodeIds:[]};
   return{
     projectId,fileKey:state.fileKey,sessionId:state.sessionId,pageId:selection.pageId,selectionRevision:selection.revision,
     targetNodeIds:selection.nodes.map(node=>node.id||node.nodeId).filter(Boolean),
@@ -240,11 +243,12 @@ function renderExportControls(){
   $('export-figma-svg').disabled=!canDownload;
 }
 function publishContext(){
-  const value=pendingOpen?{projectId,fileKey:'',sessionId:'',targetNodeIds:[]}:
+  const pendingTarget=Boolean(pendingOpen||nativeLocate);
+  const value=pendingTarget?{projectId,fileKey:'',sessionId:'',targetNodeIds:[]}:
     state.online?context():nativeProbe?.context||context();
-  const chat={fileOpen:Boolean(state.fileKey),online:!pendingOpen&&state.online,writeState:chatWriteState,
+  const chat={fileOpen:Boolean(state.fileKey),online:!pendingTarget&&state.online,writeState:chatWriteState,
     chooseBridge:needsBridgeChoice(),
-    checkingNative:Boolean(pendingOpen)||!state.online&&nativeProbe?.checking===true,
+    checkingNative:pendingTarget||!state.online&&nativeProbe?.checking===true,
     nativeError:!state.online&&Boolean(nativeProbe?.error)};
   const key=JSON.stringify([value,chat]);
   if(key===contextKey)return;
@@ -257,16 +261,17 @@ function renderSelection(){
   const nodes=state.selection?.nodes||[],linkedContext=state.online?null:nativeProbe?.context;
   const linkedNode=linkedContext?.nodes?.[0],linkedPage=linkedContext?.targetKind==='page';
   const readOnlyLink=linkedContext?.readOnly===true,chooseBridge=needsBridgeChoice();
+  const locating=Boolean(nativeLocate);
   $('bridge-status').textContent=state.online?'写入插件已连接':readOnlyLink?'Figma 图层已引用':linkedContext?'Figma 联动已连接':'写入插件未连接';
   $('bridge-status').title=linkedContext?'当前页面或图层已通过 Figma 官方接口验证。':'当前稿件的 Astrix Figma Bridge 连接状态。';
   $('ai-status').title='聊天写入设置适用于已验证的连接。';
-  $('selection-title').textContent=state.online?(nodes.length?`已选择 ${nodes.length} 个图层`:'写入插件已连接 · 尚未选择图层')
+  $('selection-title').textContent=locating?'正在定位 Figma 图层':state.online?(nodes.length?`已选择 ${nodes.length} 个图层`:'写入插件已连接 · 尚未选择图层')
     :chooseBridge?'请选择当前 Figma 会话':linkedNode?'已引用链接中的 Figma 图层':linkedPage?'已连接当前 Figma 页面':nativeProbe?.checking?'正在核对 Figma 图层链接':nativeProbe?.error?'当前图层联动未就绪':'当前稿件未连接写入插件';
-  $('selection-summary').textContent=state.online?(nodes.map(node=>node.name||node.id||node.nodeId).join(' · ')||'请在真实 Figma 中选择要操作的图层。')
+  $('selection-summary').textContent=locating?'等 Figma 确认目标图层。':state.online?(nodes.map(node=>node.name||node.id||node.nodeId).join(' · ')||'请在真实 Figma 中选择要操作的图层。')
     :chooseBridge?'这份稿件有多个插件连接，请选中当前使用的会话。':linkedNode?[linkedNode.name||linkedNode.id,readOnlyLink&&nativeProbe.context.writeMessage].filter(Boolean).join(' · '):
       linkedPage?'在右侧聊天中创建画框、图层和组件，或导入图片与 SVG。':nativeProbe?.checking?'核对后会显示页面或图层名称。':nativeProbe?.error||'在目标文件运行插件并输入一次性配对码。';
-  $('edit-selection').disabled=Boolean(pendingOpen)||!state.online||!nodes.length||!projectId||state.commandBusy;
-  $('generate-krn').disabled=Boolean(pendingOpen)||!state.online||nodes.length!==1||!projectId||state.commandBusy;
+  $('edit-selection').disabled=Boolean(pendingOpen)||locating||!state.online||!nodes.length||!projectId||state.commandBusy;
+  $('generate-krn').disabled=Boolean(pendingOpen)||locating||!state.online||nodes.length!==1||!projectId||state.commandBusy;
   renderExportControls();
   renderMotionControls();
   renderAuthorshipControls();
@@ -359,14 +364,48 @@ function setTargetURL(value,{persist=false}={}){
 }
 function saveConfirmedHostURL(){
   const host=state.host;
-  if(!serviceAvailable||pendingOpen||!host?.fileKey||host.url!==state.url||host.loading||host.error)return;
+  if(!serviceAvailable||pendingOpen||nativeLocate||!host?.fileKey||host.url!==state.url||host.loading||host.error)return;
   void persistURL(host.url).catch(error=>{
     if(!disposed&&serviceAvailable&&host.url===state.url)notice(error.message,true);
   });
 }
+function clearNativeLocate(){
+  if(!nativeLocate)return;
+  clearTimeout(nativeLocate.timeout);
+  clearTimeout(nativeLocate.settleTimer);
+  nativeLocate=null;
+}
+function finishNativeLocate(attempt,failed){
+  if(nativeLocate!==attempt)return;
+  clearNativeLocate();
+  if(pendingOpen?.locate===attempt)pendingOpen=null;
+  if(failed&&(attempt.match!==false||state.host?.fileKey!==attempt.fileKey))setTargetURL(attempt.previousURL);
+  saveConfirmedHostURL();
+  void syncNativeLink();
+  renderSelection();
+  if(failed)notice('Figma 未定位到该图层，请在左侧画布选中它。',true);
+}
+function observeNativeLocate(status){
+  const attempt=nativeLocate;
+  if(!serviceAvailable||!attempt||pendingOpen||String(status?.projectId)!==attempt.projectId)return;
+  if(status.error||status.canceledNavigation===true){finishNativeLocate(attempt,true);return;}
+  const ready=status.available&&status.mode==='remote-figma-web'&&status.visible===true&&!status.loading&&
+    status.url&&status.url===state.url;
+  const location=ready?nativeLocation(status.url,status.fileKey):null;
+  const match=status.fileKey===attempt.fileKey&&state.fileKey===attempt.fileKey&&
+    location?.nodeId===attempt.nodeId&&normalizeFigmaNodeId(status.nodeId)===attempt.nodeId;
+  // Loading acknowledgements and intermediate URL changes do not confirm a
+  // selection. Give the editor a moment to apply or remap its startup link.
+  const next=ready?match:undefined;
+  if(next===attempt.match)return;
+  attempt.match=next;
+  clearTimeout(attempt.settleTimer);
+  if(next!==undefined)attempt.settleTimer=setTimeout(()=>finishNativeLocate(attempt,!next),nativeLocateSettleTime);
+}
 function updateHostStatus(status){
   if(!state.ready||!status||disposed)return;
   if(status.projectId!==undefined&&status.projectId!==null&&String(status.projectId)!==String(projectId))return;
+  if(status.workspaceOpenId!==undefined&&status.workspaceOpenId!==pendingOpen?.id)return;
   const acknowledgingOpen=Boolean(pendingOpen);
   const retainedCanvas=status.canceledNavigation===true&&status.visible===true&&!status.loading&&!status.error;
   if(acknowledgingOpen){
@@ -375,6 +414,12 @@ function updateHostStatus(status){
       status={available:status.available,error:'未能打开指定的 Figma 稿件，请重新打开。',projectId};
     }
     pendingOpen=null;
+  }
+  if(nativeLocate&&status.fileKey&&status.fileKey!==nativeLocate.fileKey){
+    state.host=status;
+    if(status.visible===true&&!status.loading)finishNativeLocate(nativeLocate,true);
+    else observeNativeLocate(status);
+    return;
   }
   const previousError=state.host?.error;
   state.host=status;
@@ -400,6 +445,7 @@ function updateHostStatus(status){
     $('host-description').textContent='正在打开真实 Figma 页面。';
     if($('notice').textContent===previousError){clearTimeout(noticeTimer);$('notice').hidden=true;}
   }
+  observeNativeLocate(status);
 }
 function setChatWriteState(next){
   chatWriteState=next;
@@ -441,6 +487,13 @@ function applyDesktopServiceStatus(status){
   if(!available){
     serviceInitRetried=false;
     cancelBridgePoll();
+    if(nativeLocate){
+      if(pendingOpen?.locate===nativeLocate&&!pendingOpen.dispatched)finishNativeLocate(nativeLocate,true);
+      else{
+        clearTimeout(nativeLocate.settleTimer);
+        nativeLocate.match=undefined;
+      }
+    }
     clearNativeLink();
     state.online=false;
     state.selection=null;
@@ -457,6 +510,7 @@ function applyDesktopServiceStatus(status){
   }
   if(changed||chatWriteState==='unavailable')void checkChatWriteSettings();
   if(!changed)return;
+  observeNativeLocate(state.host);
   saveConfirmedHostURL();
   void pollOAuth();
   void poll();
@@ -529,9 +583,9 @@ async function focusReference(reference){
     if(disposed||pendingOpen||reference.fileKey!==state.fileKey)return;
     try{
       const url=new URL(canonicalWorkspaceURL(state.url));
-      url.searchParams.delete('page-id');
+      for(const key of ['page-id','viewport','scaling','content-scaling'])url.searchParams.delete(key);
       url.searchParams.set('node-id',linkedId.replaceAll(':','-'));
-      await openWorkspaceURL(url.href);
+      await openWorkspaceURL(url.href,{locateNodeId:linkedId});
     }catch(error){notice(error.message,true);}
     return;
   }
@@ -571,16 +625,36 @@ addEventListener('message',event=>{
   if(type==='host-status')updateHostStatus(payload);
   if(type==='host-error')notice(payload?.message||'Figma 操作失败',true);
 });
-async function openWorkspaceURL(value){
+async function openWorkspaceURL(value,{locateNodeId}={}){
   if(!serviceAvailable)return;
   let attempt;
   try{
     const {url,fileKey}=parseURL(value);
-    attempt={id:++openSequence,fileKey,previousURL:pendingOpen?.previousURL||state.url,dispatched:false};
+    const previousURL=pendingOpen?.previousURL||nativeLocate?.previousURL||state.url;
+    clearNativeLocate();
+    if(locateNodeId){
+      const locate={projectId:String(projectId),fileKey,nodeId:locateNodeId,previousURL};
+      locate.timeout=setTimeout(()=>finishNativeLocate(locate,true),nativeLocateTimeout);
+      nativeLocate=locate;
+    }
+    attempt={id:++openSequence,fileKey,previousURL,dispatched:false,locate:nativeLocate};
     pendingOpen=attempt;
-    setTargetURL(url);
-    renderSelection();
-    await persistURL(url);
+    if(attempt.locate){
+      // Release the old server-side write target before requesting a new one.
+      // Until Figma confirms the node, keep just the existing file bound.
+      const fileURL=new URL(canonicalWorkspaceURL(previousURL));
+      fileURL.searchParams.delete('page-id');
+      fileURL.searchParams.delete('node-id');
+      setTargetURL(fileURL.href);
+      renderSelection();
+      await persistURL(fileURL.href);
+      if(disposed||pendingOpen!==attempt)return;
+      setTargetURL(url);
+    }else{
+      setTargetURL(url);
+      renderSelection();
+      await persistURL(url);
+    }
     if(disposed||pendingOpen!==attempt)return;
     if(state.native){
       attempt.dispatched=true;
@@ -592,6 +666,10 @@ async function openWorkspaceURL(value){
     }
     void poll();
   }catch(error){
+    if(attempt?.locate&&nativeLocate===attempt.locate){
+      finishNativeLocate(attempt.locate,true);
+      return;
+    }
     if(attempt&&pendingOpen===attempt){
       pendingOpen=null;
       if(!attempt.dispatched&&attempt.previousURL){
@@ -1041,7 +1119,7 @@ $('figma-motion-dialog').onclose=()=>{
 const authorshipOperations=Object.freeze({create:'创建',edit:'编辑',write:'写入'});
 const authorshipSources=Object.freeze({'native-link':'Figma 官方连接',bridge:'写入插件'});
 function activeWorkspaceFile(){
-  return !disposed&&serviceAvailable&&!pendingOpen&&state.ready&&designPane==='layers'&&!document.hidden&&projectId?state.fileKey:'';
+  return !disposed&&serviceAvailable&&!pendingOpen&&!nativeLocate&&state.ready&&designPane==='layers'&&!document.hidden&&projectId?state.fileKey:'';
 }
 function isCurrentAuthorship(panel){
   return authorshipPanel===panel&&panel.projectId===projectId&&panel.fileKey===activeWorkspaceFile();
@@ -2368,6 +2446,7 @@ addEventListener('visibilitychange',()=>{
 });
 addEventListener('pagehide',()=>{
   disposed=true;
+  clearNativeLocate();
   cancelBridgePoll();
   cancelChatWriteCheck();
   selectionExport?.controller.abort();
